@@ -296,6 +296,7 @@ void render_map_preview(const libresource::bsp::Map& map,
 #else
     constexpr std::uint32_t width = 960;
     constexpr std::uint32_t height = 540;
+    std::cout << "\nПодготавливаю геометрию и ресурсы карты...\n" << std::flush;
     const auto map_pakfile = map.lump_bytes(40);
     ScopedBspPakfileMount pakfile_mount(files);
     pakfile_mount.mount(map_pakfile);
@@ -307,15 +308,19 @@ void render_map_preview(const libresource::bsp::Map& map,
         std::cerr << "warning: static props omitted from preview: " << static_props_error << '\n';
     libresource::model::append_placed_models(mesh, placed_models);
     const auto textures = libresource::model::load_scene_material_texture_sets(mesh, files);
+    std::cout << "Ресурсы готовы; создаю Vulkan renderer...\n" << std::flush;
     const libresource::render::VulkanContext context;
     const libresource::render::OffscreenRenderer renderer(context);
     constexpr std::array<float, 4> yaws{45.0F, 135.0F, 225.0F, 315.0F};
     std::array<libresource::render::RgbaImage, 4> views;
-    for (std::size_t i = 0; i < views.size(); ++i)
+    for (std::size_t i = 0; i < views.size(); ++i) {
+        std::cout << "[" << i + 1 << "/5] Рендер ракурса " << i + 1 << "/4...\n" << std::flush;
         views[i] = renderer.render(mesh, textures.base, textures.secondary, textures.alpha_test,
-                                 textures.alpha_test_reference, textures.translucent, width, height, true, yaws[i]);
+                                   textures.alpha_test_reference, textures.translucent, width, height, true, yaws[i]);
+    }
+    std::cout << "[5/5] Рендер albedo-диагностики...\n" << std::flush;
     const auto albedo_image = renderer.render(mesh, textures.base, textures.secondary, textures.alpha_test,
-                                                 textures.alpha_test_reference, textures.translucent, width, height, false, yaws[0]);
+                                               textures.alpha_test_reference, textures.translucent, width, height, false, yaws[0]);
     const auto view_sheet = compose_four_views(views);
     auto albedo_path = output_path;
     albedo_path.replace_filename(output_path.stem().string() + "_albedo" + output_path.extension().string());
@@ -427,6 +432,7 @@ void inspect_map(libresource::filesystem::GameFileSystem& files, const std::stri
                 return;
             }
             if (key == Key::preview) {
+                std::cout << "\nR нажата — запрос принят, запускаю генерацию предпросмотра.\n" << std::flush;
                 const auto preview_directory = std::filesystem::current_path() / "libresource-previews";
                 const auto preview_path = preview_directory /
                     (std::filesystem::path(game_path).stem().string() + "_preview.ppm");
