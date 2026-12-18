@@ -2,10 +2,11 @@
 
 LibreSource is an **independent, open-source compatibility engine project** targeting games built on Valve's Source engine, with Half-Life 2 as a long-term compatibility target. The renderer direction is Vulkan. The project is inspired by the scope of projects such as OpenXRay: implement original engine code and load data from the user's own game installation.
 
-This is early-stage software, **not a playable game engine yet**, and it cannot launch Half-Life 2. Implemented so far: VPK v1/v2 archive reading, a loose-file/VPK game search path, Source VBSP metadata/entities/geometry parsing, and an optional Vulkan GPU bootstrap plus a first offscreen BSP renderer.
+This is early-stage software, **not a playable game engine yet**, and it cannot launch Half-Life 2. Implemented so far: a launchable keyboard-driven terminal menu with UI sounds, VPK v1/v2 archive reading, a loose-file/VPK game search path, Source VBSP metadata/entities/geometry parsing, and an optional Vulkan GPU bootstrap plus a first offscreen BSP renderer.
 
 ## Current capabilities
 
+- Launch a keyboard-driven terminal menu with `libresource launch <game-path>` (or `./run.sh <game-path>` / `run.bat <game-path>` to configure, build and launch). The launcher accepts either a game folder containing `gameinfo.txt` or a parent install folder with a game folder directly below it. Menu navigation plays short synthesized UI tones; when recognized UI WAVs are present in mounted game files, the menu uses those instead. This is an early launch shell, not the game's original VGUI menu, and it does not yet start a playable map.
 - Mount a game directory and read loose files or VPK assets. Loose files win over archives within a mount, game paths are case-insensitive, and path traversal is rejected.
 - Parse Source VBSP maps (versions 17–21): validate the header and lump bounds, report lump sizes/record counts, parse entity key/value text, inspect worldspawn metadata, and resolve face-to-material names from the BSP texture lumps. With liblzma available at build time, Source LZMA-compressed lumps are decoded transparently with output-size and dictionary safety limits.
 - Decode Source visibility-lump PVS/PAS RLE rows and map visible clusters back to faces through BSP leaves. `bsp-render --cluster` can exclude faces outside a selected cluster's PVS.
@@ -22,7 +23,7 @@ Flagged/compressed game-lump payloads are not decoded; static-prop records are c
 
 ## Build and tests
 
-Requirements: CMake 3.20+ and a C++20 compiler. Vulkan is optional for the data tools; install the Vulkan SDK to build the GPU bootstrap. `bsp-render` additionally requires `glslc`, normally included with the Vulkan SDK. liblzma and zlib are optional; when found at configure time, they enable Source BSP lump decompression and deflated BSP pakfile assets, respectively. Stored BSP pakfile assets need no zlib.
+Requirements: CMake 3.20+ and a C++20 compiler. The launch menu audio backend (miniaudio 0.11.26) is included in the repository, so no separate audio SDK is required. Vulkan is optional for the data tools; install the Vulkan SDK to build the GPU bootstrap. `bsp-render` additionally requires `glslc`, normally included with the Vulkan SDK. liblzma and zlib are optional; when found at configure time, they enable Source BSP lump decompression and deflated BSP pakfile assets, respectively. Stored BSP pakfile assets need no zlib.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -36,6 +37,12 @@ ctest --test-dir build --output-on-failure
 Use files from your own installation; no game assets are included.
 
 ```sh
+# Easiest launch: configure/build if needed, then open the LibreSource menu
+./run.sh "/path/to/steamapps/common/Half-Life 2"
+# On Windows, use run.bat instead
+# Or, after building once, launch the menu directly
+./build/libresource launch "/path/to/steamapps/common/Half-Life 2"
+
 # Find Source VPK directory archives below a game folder
 ./build/libresource scan "/path/to/steamapps/common/Half-Life 2"
 
@@ -74,10 +81,11 @@ Use files from your own installation; no game assets are included.
 ## Development roadmap
 
 1. **Game data foundation** — VPK edge cases, filesystem search-path compatibility, broader VTF coverage, and broader game-lump readers (Source LZMA lump decode and BSP ZIP pakfile access are implemented).
-2. **Interactive Vulkan renderer** — window/platform layer, surface, swapchain, present loop, resize/device-loss handling, and an orbit/free-look camera. (Offscreen pipeline smoke-test exists.)
-3. **First map rendering** — BSP visibility and geometry, lightmaps, basic materials and textures.
-4. **Assets and runtime** — extend static model extraction into skeletal model rendering, materials and animation; then audio, input, physics, scripts and game-specific behavior.
-5. **Compatibility testing** — use legally obtained user data and build reproducible map/asset test cases.
+2. **Launchable shell** — accept a user game path, detect a Source game folder, open a keyboard-driven menu and provide UI sounds. A terminal prototype is now implemented; next is a graphical menu and useful launch actions.
+3. **Interactive Vulkan renderer** — window/platform layer, surface, swapchain, present loop, resize/device-loss handling, and an orbit/free-look camera. (Offscreen pipeline smoke-test exists.)
+4. **First playable map preview** — connect the menu to BSP visibility and geometry, lightmaps, basic materials and textures.
+5. **Assets and runtime** — extend static model extraction into skeletal model rendering, materials and animation; then game-specific audio, input, physics, scripts and behavior.
+6. **Compatibility testing** — use legally obtained user data and build reproducible map/asset test cases.
 
 The goal is incremental, testable compatibility rather than a claim of immediate or complete Source compatibility.
 

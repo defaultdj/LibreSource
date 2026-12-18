@@ -40,8 +40,10 @@ Bytes stored_zip(const std::string& path, const Bytes& data, std::uint16_t metho
         stream.avail_in = static_cast<uInt>(data.size());
         stream.next_out = reinterpret_cast<Bytef*>(compressed.data());
         stream.avail_out = static_cast<uInt>(compressed.size());
-        assert(deflateInit2(&stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY) == Z_OK);
-        assert(deflate(&stream, Z_FINISH) == Z_STREAM_END);
+        const int init_result = deflateInit2(&stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY);
+        assert(init_result == Z_OK);
+        const int compress_result = deflate(&stream, Z_FINISH);
+        assert(compress_result == Z_STREAM_END);
         compressed.resize(stream.total_out);
         deflateEnd(&stream);
     }

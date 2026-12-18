@@ -1,3 +1,4 @@
+#include "libresource/app/launch_menu.hpp"
 #include "libresource/bsp/map.hpp"
 #include "libresource/bsp/pakfile.hpp"
 #include "libresource/bsp/geometry.hpp"
@@ -38,6 +39,7 @@ namespace {
 void usage() {
     std::cerr << "LibreSource developer tools\n"
               << "Usage:\n"
+              << "  libresource launch <game-directory-or-install-root>\n"
               << "  libresource scan <game-directory>\n"
               << "  libresource asset-cat <game-directory> <game-relative-path>\n"
               << "  libresource vpk-info <*_dir.vpk>\n"
@@ -194,6 +196,10 @@ int main(int argc, char** argv) {
     try {
         if (argc < 2) { usage(); return 2; }
         const std::string command = argv[1];
+        if (command == "launch") {
+            if (argc != 3) { usage(); return 2; }
+            return libresource::app::launch_menu(argv[2]);
+        }
         if (command == "vulkan-info") {
             if (argc != 2) { usage(); return 2; }
 #ifdef LIBRESOURCE_HAS_VULKAN

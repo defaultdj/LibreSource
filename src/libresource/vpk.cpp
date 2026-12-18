@@ -154,7 +154,12 @@ std::optional<std::vector<std::uint8_t>> Archive::read(std::string_view game_pat
         auto base = directory_path_.string();
         const auto marker = base.rfind("_dir.vpk");
         if (marker == std::string::npos) throw std::runtime_error("multi-archive VPK must use the _dir.vpk filename");
-        base.replace(marker, 8, "_" + (found->archive_index < 10 ? std::string("00") : found->archive_index < 100 ? std::string("0") : std::string()) + std::to_string(found->archive_index) + ".vpk");
+        std::string archive_filename = "_";
+        if (found->archive_index < 10) archive_filename += "00";
+        else if (found->archive_index < 100) archive_filename += '0';
+        archive_filename += std::to_string(found->archive_index);
+        archive_filename += ".vpk";
+        base.replace(marker, 8, archive_filename);
         const auto data = load(base);
         if (found->offset > data.size() || found->length > data.size() - found->offset)
             throw std::runtime_error("VPK entry exceeds archive bounds: " + found->path);

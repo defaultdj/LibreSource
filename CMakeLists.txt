@@ -83,8 +83,26 @@ if(LIBRESOURCE_ENABLE_VULKAN)
     endif()
 endif()
 
-add_executable(libresource src/main.cpp)
-target_link_libraries(libresource PRIVATE libresource_core)
+add_library(libresource_audio STATIC
+    src/audio/miniaudio_impl.cpp
+    src/audio/menu_audio.cpp
+)
+target_include_directories(libresource_audio PUBLIC include PRIVATE third_party/miniaudio)
+target_compile_features(libresource_audio PUBLIC cxx_std_20)
+set_target_properties(libresource_audio PROPERTIES CXX_EXTENSIONS OFF)
+find_package(Threads REQUIRED)
+target_link_libraries(libresource_audio PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+if(UNIX AND NOT APPLE)
+    target_link_libraries(libresource_audio PRIVATE m)
+endif()
+if(MSVC)
+    set_source_files_properties(src/audio/miniaudio_impl.cpp PROPERTIES COMPILE_OPTIONS "/w")
+else()
+    set_source_files_properties(src/audio/miniaudio_impl.cpp PROPERTIES COMPILE_OPTIONS "-w")
+endif()
+
+add_executable(libresource src/main.cpp src/app/launch_menu.cpp)
+target_link_libraries(libresource PRIVATE libresource_core libresource_audio)
 
 if(LIBRESOURCE_BUILD_TESTS)
     enable_testing()
@@ -93,4 +111,13 @@ if(LIBRESOURCE_BUILD_TESTS)
         target_link_libraries(libresource_${test_name}_tests PRIVATE libresource_core)
         add_test(NAME libresource_${test_name}_tests COMMAND libresource_${test_name}_tests)
     endforeach()
+    set(LIBRESOURCE_LAUNCH_FIXTURE "${CMAKE_CURRENT_BINARY_DIR}/launch-menu-fixture")
+    file(MAKE_DIRECTORY "${LIBRESOURCE_LAUNCH_FIXTURE}/hl2")
+    file(WRITE "${LIBRESOURCE_LAUNCH_FIXTURE}/hl2/gameinfo.txt" "\"GameInfo\" { \"game\" \"Launch Menu Test Game\" }\n")
+    add_test(NAME libresource_launch_menu_install_root
+        COMMAND libresource launch "${LIBRESOURCE_LAUNCH_FIXTURE}")
+    add_test(NAME libresource_launch_menu_game_folder
+        COMMAND libresource launch "${LIBRESOURCE_LAUNCH_FIXTURE}/hl2")
+    set_tests_properties(libresource_launch_menu_install_root libresource_launch_menu_game_folder PROPERTIES
+        PASS_REGULAR_EXPRESSION "Launch Menu Test Game")
 endif()
