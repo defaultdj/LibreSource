@@ -1,0 +1,70 @@
+cmake_minimum_required(VERSION 3.20)
+project(LibreSource VERSION 0.1.0 LANGUAGES CXX)
+
+option(LIBRESOURCE_BUILD_TESTS "Build LibreSource tests" ON)
+option(LIBRESOURCE_ENABLE_VULKAN "Build the Vulkan device bootstrap when the SDK is available" ON)
+
+add_library(libresource_core
+    src/libresource/vpk.cpp
+    src/libresource/filesystem.cpp
+    src/libresource/bsp.cpp
+    src/libresource/bsp_geometry.cpp
+    src/libresource/material.cpp
+    src/libresource/vtf.cpp
+)
+target_include_directories(libresource_core PUBLIC include)
+target_compile_features(libresource_core PUBLIC cxx_std_20)
+set_target_properties(libresource_core PROPERTIES CXX_EXTENSIONS OFF)
+if(MSVC)
+    target_compile_options(libresource_core PRIVATE /W4 /permissive-)
+else()
+    target_compile_options(libresource_core PRIVATE -Wall -Wextra -Wpedantic -Wconversion)
+endif()
+
+if(LIBRESOURCE_ENABLE_VULKAN)
+    find_package(Vulkan QUIET)
+    if(Vulkan_FOUND)
+        target_sources(libresource_core PRIVATE src/render/vulkan_context.cpp)
+        target_link_libraries(libresource_core PUBLIC Vulkan::Vulkan)
+        target_compile_definitions(libresource_core PUBLIC LIBRESOURCE_HAS_VULKAN=1)
+        find_program(LIBRESOURCE_GLSLC NAMES glslc)
+        if(LIBRESOURCE_GLSLC)
+            set(LIBRESOURCE_SHADER_OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders")
+            file(MAKE_DIRECTORY "${LIBRESOURCE_SHADER_OUTPUT_DIR}")
+            foreach(shader IN ITEMS map.vert map.frag)
+                add_custom_command(
+                    OUTPUT "${LIBRESOURCE_SHADER_OUTPUT_DIR}/${shader}.spv"
+                    COMMAND "${LIBRESOURCE_GLSLC}" --target-env=vulkan1.0
+                            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}"
+                            -o "${LIBRESOURCE_SHADER_OUTPUT_DIR}/${shader}.spv"
+                    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}"
+                    VERBATIM
+                )
+                list(APPEND LIBRESOURCE_SHADER_OUTPUTS "${LIBRESOURCE_SHADER_OUTPUT_DIR}/${shader}.spv")
+            endforeach()
+            add_custom_target(libresource_shaders DEPENDS ${LIBRESOURCE_SHADER_OUTPUTS})
+            add_dependencies(libresource_core libresource_shaders)
+            target_sources(libresource_core PRIVATE src/render/offscreen_renderer.cpp)
+            target_compile_definitions(libresource_core
+                PUBLIC LIBRESOURCE_HAS_VULKAN_RENDERER=1
+                PRIVATE LIBRESOURCE_SHADER_DIR="${LIBRESOURCE_SHADER_OUTPUT_DIR}"
+            )
+        else()
+            message(STATUS "glslc not found; Vulkan device bootstrap enabled, BSP Vulkan rendering disabled")
+        endif()
+    else()
+        message(STATUS "Vulkan SDK not found; building data tools without the Vulkan backend")
+    endif()
+endif()
+
+add_executable(libresource src/main.cpp)
+target_link_libraries(libresource PRIVATE libresource_core)
+
+if(LIBRESOURCE_BUILD_TESTS)
+    enable_testing()
+    foreach(test_name IN ITEMS vpk filesystem bsp material vtf)
+        add_executable(libresource_${test_name}_tests tests/${test_name}_tests.cpp)
+        target_link_libraries(libresource_${test_name}_tests PRIVATE libresource_core)
+        add_test(NAME libresource_${test_name}_tests COMMAND libresource_${test_name}_tests)
+    endforeach()
+endif()

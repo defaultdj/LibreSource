@@ -1,0 +1,65 @@
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <span>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace libresource::bsp {
+
+inline constexpr std::size_t kLumpCount = 64;
+
+struct LumpInfo {
+    std::uint32_t offset{};
+    std::uint32_t length{};
+    std::int32_t version{};
+    std::uint32_t four_cc{};
+    std::string name;
+    std::uint32_t record_size{};
+    [[nodiscard]] std::uint32_t record_count() const noexcept {
+        return record_size == 0 ? 0 : length / record_size;
+    }
+    [[nodiscard]] std::uint32_t trailing_bytes() const noexcept {
+        return record_size == 0 ? 0 : length % record_size;
+    }
+};
+
+struct Entity {
+    std::unordered_map<std::string, std::string> properties;
+    [[nodiscard]] std::string value(const std::string& key) const;
+};
+
+struct MaterialReference {
+    std::string name;
+    std::string game_path;
+    std::uint32_t face_count{};
+};
+
+// Read-only parser for Valve Source BSP files (VBSP). The parser exposes lump
+// metadata and entity key/value data; it does not decompress compressed lumps.
+class Map {
+public:
+    static Map open(const std::filesystem::path& file);
+
+    [[nodiscard]] std::uint32_t version() const noexcept { return version_; }
+    [[nodiscard]] std::int32_t revision() const noexcept { return revision_; }
+    [[nodiscard]] const std::array<LumpInfo, kLumpCount>& lumps() const noexcept { return lumps_; }
+    [[nodiscard]] const std::vector<Entity>& entities() const noexcept { return entities_; }
+    [[nodiscard]] std::span<const std::uint8_t> lump_bytes(std::size_t index) const;
+    [[nodiscard]] std::vector<MaterialReference> materials() const;
+    [[nodiscard]] const std::filesystem::path& file_path() const noexcept { return file_path_; }
+
+private:
+    std::filesystem::path file_path_;
+    std::uint32_t version_{};
+    std::int32_t revision_{};
+    std::array<LumpInfo, kLumpCount> lumps_{};
+    std::vector<Entity> entities_;
+    std::vector<std::uint8_t> file_bytes_;
+};
+
+} // namespace libresource::bsp

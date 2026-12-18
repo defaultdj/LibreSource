@@ -1,0 +1,83 @@
+#include "libresource/texture/vtf.hpp"
+
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+void set16(std::vector<std::uint8_t>& bytes, std::size_t offset, std::uint16_t value) {
+    bytes.at(offset) = static_cast<std::uint8_t>(value);
+    bytes.at(offset + 1) = static_cast<std::uint8_t>(value >> 8U);
+}
+void set32(std::vector<std::uint8_t>& bytes, std::size_t offset, std::uint32_t value) {
+    for (unsigned shift = 0; shift < 32; shift += 8) bytes.at(offset + shift / 8) = static_cast<std::uint8_t>(value >> shift);
+}
+void require(bool condition, const char* message) {
+    if (!condition) throw std::runtime_error(message);
+}
+std::vector<std::uint8_t> header(std::uint16_t width, std::uint16_t height, std::int32_t format, std::uint8_t mip_count = 1) {
+    std::vector<std::uint8_t> bytes(80, 0);
+    bytes[0] = 'V'; bytes[1] = 'T'; bytes[2] = 'F'; bytes[3] = 0;
+    set32(bytes, 4, 7); set32(bytes, 8, 2); set32(bytes, 12, 80);
+    set16(bytes, 16, width); set16(bytes, 18, height); set16(bytes, 24, 1);
+    set32(bytes, 52, static_cast<std::uint32_t>(format));
+    bytes[56] = mip_count;
+    set32(bytes, 57, 0xffffffffU);
+    set16(bytes, 63, 1);
+    return bytes;
+}
+}
+
+int main() {
+    try {
+        auto rgba_file = header(2, 1, 0);
+        rgba_file.insert(rgba_file.end(), {255, 0, 0, 255, 0, 255, 0, 128});
+        const auto rgba = libresource::texture::decode_vtf(rgba_file);
+        require(rgba.width == 2 && rgba.height == 1, "RGBA VTF dimensions are wrong");
+        require(rgba.pixels == std::vector<std::uint8_t>({255, 0, 0, 255, 0, 255, 0, 128}), "RGBA VTF decode failed");
+
+        auto bgra_file = header(1, 1, 12);
+        bgra_file.insert(bgra_file.end(), {10, 20, 30, 40});
+        const auto bgra = libresource::texture::decode_vtf(bgra_file);
+        require(bgra.pixels == std::vector<std::uint8_t>({30, 20, 10, 40}), "BGRA channel order is wrong");
+
+        auto dxt1_file = header(4, 4, 13);
+        dxt1_file.insert(dxt1_file.end(), {0x00, 0xf8, 0x00, 0x00, 0, 0, 0, 0});
+        const auto dxt1 = libresource::texture::decode_vtf(dxt1_file);
+        require(dxt1.pixels[0] == 255 && dxt1.pixels[1] == 0 && dxt1.pixels[2] == 0 && dxt1.pixels[3] == 255,
+                "DXT1 solid-red block decode failed");
+
+        auto lowres_file = header(4, 4, 13);
+        set32(lowres_file, 57, 13); lowres_file[61] = 4; lowres_file[62] = 4;
+        lowres_file.insert(lowres_file.end(), 8, 0xaa); // thumbnail precedes high-resolution image
+        lowres_file.insert(lowres_file.end(), {0x00, 0xf8, 0x00, 0x00, 0, 0, 0, 0});
+        const auto lowres = libresource::texture::decode_vtf(lowres_file);
+        require(lowres.pixels[0] == 255 && lowres.pixels[1] == 0, "VTF low-resolution payload was not skipped");
+
+        auto dxt5_file = header(4, 4, 15);
+        dxt5_file.insert(dxt5_file.end(), {255, 0, 0, 0, 0, 0, 0, 0, 0x00, 0xf8, 0x00, 0x00, 0, 0, 0, 0});
+        const auto dxt5 = libresource::texture::decode_vtf(dxt5_file);
+        require(dxt5.pixels[0] == 255 && dxt5.pixels[3] == 255, "DXT5 block decode failed");
+
+        auto mip_file = header(8, 8, 0, 2);
+        mip_file.insert(mip_file.end(), 4U * 4U * 4U, 0xee); // first stored mip is 4x4
+        mip_file.insert(mip_file.end(), 8U * 8U * 4U, 0x42); // top mip
+        const auto mip = libresource::texture::decode_vtf(mip_file);
+        require(mip.pixels.front() == 0x42, "VTF mip ordering was not handled");
+
+        auto invalid = rgba_file;
+        invalid[0] = 'X';
+        bool rejected = false;
+        try { (void)libresource::texture::decode_vtf(invalid); }
+        catch (const std::runtime_error&) { rejected = true; }
+        require(rejected, "invalid VTF signature was not rejected");
+        std::cout << "VTF tests passed\n";
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "VTF test failed: " << error.what() << '\n';
+        return 1;
+    }
+}

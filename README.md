@@ -1,1 +1,71 @@
 # LibreSource
+
+LibreSource is an **independent, open-source compatibility engine project** targeting games built on Valve's Source engine, with Half-Life 2 as a long-term compatibility target. The renderer direction is Vulkan. The project is inspired by the scope of projects such as OpenXRay: implement original engine code and load data from the user's own game installation.
+
+This is early-stage software, **not a playable game engine yet**, and it cannot launch Half-Life 2. Implemented so far: VPK v1/v2 archive reading, a loose-file/VPK game search path, Source VBSP metadata/entities/geometry parsing, and an optional Vulkan GPU bootstrap plus a first offscreen BSP renderer.
+
+## Current capabilities
+
+- Mount a game directory and read loose files or VPK assets. Loose files win over archives within a mount, game paths are case-insensitive, and path traversal is rejected.
+- Parse Source VBSP maps (versions 17–21): validate the header and lump bounds, report lump sizes/record counts, parse entity key/value text, inspect worldspawn metadata, and resolve face-to-material names from the BSP texture lumps.
+- Parse VMT/KeyValues material scripts, including comments, nested objects, escaped strings and UTF-8 BOMs; `bsp-materials` resolves the referenced VMT files through the mounted game search path and reports shader/base-texture metadata.
+- Decode common VTF v7.0–7.2 single-frame 2D images: RGBA/BGRA/BGRX8888, RGB/BGR888 and DXT1/DXT3/DXT5. `material-preview` follows a VMT `$basetexture` through the game search path and writes a PPM preview.
+- Reconstruct face polygons from BSP vertices, edges, surfedges and faces, validate the surfedge loops, fan-triangulate them, and export the result as Wavefront OBJ. Faces retain their `texinfo` grouping. Displacements are currently represented by their coarse boundary polygon.
+- Bootstrap Vulkan when the Vulkan SDK is found: create an instance, select a GPU with a graphics queue, and create a logical device.
+- When both Vulkan and `glslc` are available, render triangulated BSP geometry offscreen through a Vulkan graphics pipeline and write a PPM image (`bsp-render`). The first view is isometric with a neutral flat material; this is a renderer smoke-test, not the interactive game renderer.
+- Inspect VPK archives and safely write one requested asset's bytes to stdout. The tools never execute or extract game content automatically.
+
+Compressed BSP lumps are identified but not decompressed yet. Interactive BSP rendering, VPK CRC verification, Source materials/models/lightmaps, audio, input, physics, scripting, networking, and game-specific runtime behavior remain future work.
+
+## Build and tests
+
+Requirements: CMake 3.20+ and a C++20 compiler. Vulkan is optional for the data tools; install the Vulkan SDK to build the GPU bootstrap. `bsp-render` additionally requires `glslc`, normally included with the Vulkan SDK.
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+ctest --test-dir build --output-on-failure
+./build/libresource vulkan-info
+```
+
+## Developer commands
+
+Use files from your own installation; no game assets are included.
+
+```sh
+# Find Source VPK directory archives below a game folder
+./build/libresource scan "/path/to/steamapps/common/Half-Life 2"
+
+# Read an asset through the mounted loose-file + VPK search path
+./build/libresource asset-cat "/path/to/steamapps/common/Half-Life 2" "materials/console/console01.vmt"
+
+# Inspect a VPK directly or print an individual VPK asset to stdout
+./build/libresource vpk-info "/path/to/hl2/pak01_dir.vpk"
+./build/libresource vpk-cat "/path/to/hl2/pak01_dir.vpk" "materials/console/console01.vmt"
+
+# Inspect Source BSP lumps and entity text
+./build/libresource bsp-info "/path/to/hl2/maps/d1_trainstation_01.bsp"
+./build/libresource bsp-entities "/path/to/hl2/maps/d1_trainstation_01.bsp"
+./build/libresource bsp-materials "/path/to/steamapps/common/Half-Life 2" "/path/to/hl2/maps/d1_trainstation_01.bsp"
+./build/libresource material-preview "/path/to/steamapps/common/Half-Life 2" "materials/brick/brickwall001a.vmt" ./brick.ppm
+./build/libresource vtf-convert "/path/to/hl2/materials/brick/brickwall001a.vtf" ./brick.ppm
+./build/libresource bsp-obj "/path/to/hl2/maps/d1_trainstation_01.bsp" ./d1_trainstation_01.obj
+# Requires Vulkan SDK plus glslc; writes an offscreen PPM image
+./build/libresource bsp-render "/path/to/hl2/maps/d1_trainstation_01.bsp" ./d1_trainstation_01.ppm 1280 720
+```
+
+## Development roadmap
+
+1. **Game data foundation** — VPK edge cases, filesystem search-path compatibility, broader VTF coverage, BSP compressed-lump support, pakfile and game-lump readers.
+2. **Interactive Vulkan renderer** — window/platform layer, surface, swapchain, present loop, resize/device-loss handling, and an orbit/free-look camera. (Offscreen pipeline smoke-test exists.)
+3. **First map rendering** — BSP visibility and geometry, lightmaps, basic materials and textures.
+4. **Assets and runtime** — models, animation, audio, input, physics, scripts and game-specific behavior.
+5. **Compatibility testing** — use legally obtained user data and build reproducible map/asset test cases.
+
+The goal is incremental, testable compatibility rather than a claim of immediate or complete Source compatibility.
+
+## Compatibility and legal scope
+
+LibreSource is unaffiliated with Valve. "Source" and "Half-Life" are used only to describe intended compatibility. This repository contains no Valve source code, proprietary SDK code, game assets, or copyrighted game data. Users must supply game files they are entitled to use. The project will use original code and independently researched/documented formats; compatibility does not imply endorsement or authorization by Valve.
+
+See `LICENSE` for the project license.
