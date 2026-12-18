@@ -50,6 +50,12 @@ int main() {
         require(dxt1.pixels[0] == 255 && dxt1.pixels[1] == 0 && dxt1.pixels[2] == 0 && dxt1.pixels[3] == 255,
                 "DXT1 solid-red block decode failed");
 
+        auto dxt1_cutout_file = header(4, 4, 13);
+        dxt1_cutout_file.insert(dxt1_cutout_file.end(), {0, 0, 0x00, 0xf8, 0x03, 0, 0, 0});
+        const auto dxt1_cutout = libresource::texture::decode_vtf(dxt1_cutout_file);
+        require(dxt1_cutout.pixels[3] == 0 && dxt1_cutout.pixels[7] == 255,
+                "DXT1 transparent selector was not preserved for alpha-tested materials");
+
         auto lowres_file = header(4, 4, 13);
         set32(lowres_file, 57, 13); lowres_file[61] = 4; lowres_file[62] = 4;
         lowres_file.insert(lowres_file.end(), 8, 0xaa); // thumbnail precedes high-resolution image
