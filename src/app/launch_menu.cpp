@@ -282,9 +282,14 @@ void render_map_preview(const libresource::bsp::Map& map,
     const auto textures = libresource::model::load_scene_material_textures(mesh, files);
     const libresource::render::VulkanContext context;
     const libresource::render::OffscreenRenderer renderer(context);
-    const auto image = renderer.render(mesh, textures, width, height);
+    const auto image = renderer.render(mesh, textures, width, height, true);
+    auto albedo_path = output_path;
+    albedo_path.replace_filename(output_path.stem().string() + "_albedo" + output_path.extension().string());
+    const auto albedo_image = renderer.render(mesh, textures, width, height, false);
     std::filesystem::create_directories(output_path.parent_path());
     write_preview_ppm(output_path, image);
+    write_preview_ppm(albedo_path, albedo_image);
+    std::cout << "\nAlbedo-only diagnostic (no vertex lighting): " << albedo_path.string() << '\n';
 #endif
 }
 
@@ -375,7 +380,7 @@ void inspect_map(libresource::filesystem::GameFileSystem& files, const std::stri
         if (!message.empty()) std::cout << "World message: " << message << '\n';
         if (static_props_error.empty()) std::cout << "Static props: " << static_props.size() << '\n';
         else std::cout << "Static props: не удалось прочитать — " << static_props_error << '\n';
-        std::cout << "\nE — экспортировать геометрию мира в OBJ   R — render preview   Q/Esc/Enter — назад\n" << std::flush;
+        std::cout << "\nE — экспортировать геометрию мира в OBJ   R — render preview + albedo diagnostic   Q/Esc/Enter — назад\n" << std::flush;
         for (;;) {
             const auto key = read_key();
             if (key == Key::quit || key == Key::back || key == Key::enter) {

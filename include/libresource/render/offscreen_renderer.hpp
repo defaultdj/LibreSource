@@ -23,7 +23,8 @@ class OffscreenRenderer {
 public:
     explicit OffscreenRenderer(const VulkanContext& context) : context_(context) {}
     [[nodiscard]] RgbaImage render(const bsp::TriangleMesh& mesh, std::span<const texture::RgbaTexture> textures,
-                                   std::uint32_t width, std::uint32_t height) const;
+                                   std::uint32_t width, std::uint32_t height,
+                                   bool apply_vertex_lighting = true) const;
 
 private:
     const VulkanContext& context_;

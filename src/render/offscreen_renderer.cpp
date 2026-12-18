@@ -163,7 +163,8 @@ struct GpuVertex { std::array<float, 3> position; std::array<float, 2> uv; std::
 } // namespace
 
 RgbaImage OffscreenRenderer::render(const bsp::TriangleMesh& mesh, std::span<const texture::RgbaTexture> textures,
-                                    std::uint32_t width, std::uint32_t height) const {
+                                    std::uint32_t width, std::uint32_t height,
+                                    bool apply_vertex_lighting) const {
     if (width == 0 || height == 0 || width > 4096 || height > 4096)
         throw std::runtime_error("render dimensions must be between 1 and 4096 pixels");
     if (mesh.indices.size() > std::numeric_limits<std::uint32_t>::max())
@@ -222,7 +223,9 @@ RgbaImage OffscreenRenderer::render(const bsp::TriangleMesh& mesh, std::span<con
         const float clip_x = static_cast<float>((point.x - center_x) * pixels_per_unit * 2.0 / width);
         const float clip_y = static_cast<float>(-(point.y - center_y) * pixels_per_unit * 2.0 / height);
         const float clip_z = static_cast<float>(0.05 + 0.9 * (max_depth - point.depth) / depth_span);
-        gpu_vertices.push_back({{clip_x, clip_y, clip_z}, mesh.vertices[i].uv, mesh.vertices[i].light});
+        const std::array<float, 3> vertex_light = apply_vertex_lighting
+            ? mesh.vertices[i].light : std::array<float, 3>{1.0F, 1.0F, 1.0F};
+        gpu_vertices.push_back({{clip_x, clip_y, clip_z}, mesh.vertices[i].uv, vertex_light});
     }
 
     const auto device = context_.device();
