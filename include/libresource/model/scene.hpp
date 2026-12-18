@@ -40,9 +40,11 @@ void write_scene_obj(const bsp::TriangleMesh& world, const std::vector<PlacedMod
 struct SceneMaterialTextures {
     std::vector<texture::RgbaTexture> base;
     std::vector<std::optional<texture::RgbaTexture>> secondary;
+    std::vector<std::uint8_t> alpha_test;
+    std::vector<float> alpha_test_reference;
 };
 
-// Loads diffuse maps and optional $basetexture2 maps for WorldVertexTransition materials.
+// Loads diffuse maps, optional $basetexture2 maps, and basic VMT alpha-test settings.
 [[nodiscard]] SceneMaterialTextures load_scene_material_texture_sets(
     const bsp::TriangleMesh& scene, filesystem::GameFileSystem& game_files);
 // Convenience loader for clients that only need a single diffuse image per material.

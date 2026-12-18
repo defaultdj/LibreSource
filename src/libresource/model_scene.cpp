@@ -93,6 +93,33 @@ std::optional<std::string> find_vmt_diffuse_path(
     return find_vmt_diffuse_path(game_files, include->value, visited, depth + 1, no_texture_reason);
 }
 
+std::optional<std::string> find_vmt_scalar_property(
+    filesystem::GameFileSystem& game_files, const std::string& vmt_path, const std::string& property_name,
+    std::unordered_set<std::string>& visited, unsigned depth) {
+    if (depth > 16) throw std::runtime_error("VMT include nesting exceeds 16 levels");
+    const auto normalized_path = normalize_material_script_path(vmt_path);
+    if (!visited.insert(lower_ascii(normalized_path)).second)
+        throw std::runtime_error("cyclic VMT include: " + normalized_path);
+    const auto vmt_bytes = game_files.read(normalized_path);
+    if (!vmt_bytes) throw std::runtime_error("VMT is missing: " + normalized_path);
+    std::string source(vmt_bytes->begin(), vmt_bytes->end());
+    if (const auto nul = source.find('\0'); nul != std::string::npos) source.resize(nul);
+    const auto parsed = material::KeyValues::parse(source);
+    const auto* replacements = parsed.find("replace");
+    if (replacements && replacements->is_object()) {
+        const auto normalized_property = lower_ascii(property_name);
+        const auto replacement = std::find_if(replacements->children.begin(), replacements->children.end(),
+            [&](const material::KeyValue& entry) { return lower_ascii(entry.key) == normalized_property; });
+        if (replacement != replacements->children.end() && !replacement->is_object() && !replacement->value.empty())
+            return replacement->value;
+    }
+    if (const auto* property = parsed.find(property_name);
+        property && !property->is_object() && !property->value.empty()) return property->value;
+    const auto* include = parsed.find("include");
+    if (!include || include->is_object() || include->value.empty()) return std::nullopt;
+    return find_vmt_scalar_property(game_files, include->value, property_name, visited, depth + 1);
+}
+
 std::optional<std::string> find_vmt_secondary_texture_path(
     filesystem::GameFileSystem& game_files, const std::string& vmt_path,
     std::unordered_set<std::string>& visited, unsigned depth) {
@@ -153,6 +180,30 @@ std::optional<texture::RgbaTexture> load_vmt_base_texture2(
     const auto base_texture_path = find_vmt_secondary_texture_path(game_files, vmt_path, visited, 0);
     if (!base_texture_path) return std::nullopt;
     return load_vtf_texture_path(game_files, *base_texture_path, nullptr, resolved_vtf_path);
+}
+
+struct MaterialAlphaSettings {
+    std::uint8_t test{};
+    float reference{0.5F};
+};
+
+MaterialAlphaSettings load_vmt_alpha_settings(
+    filesystem::GameFileSystem& game_files, const std::string& vmt_path) {
+    MaterialAlphaSettings settings;
+    std::unordered_set<std::string> visited;
+    if (const auto value = find_vmt_scalar_property(game_files, vmt_path, "$alphatest", visited, 0)) {
+        const auto normalized = lower_ascii(*value);
+        settings.test = normalized == "1" || normalized == "true" || normalized == "yes";
+    }
+    visited.clear();
+    if (const auto value = find_vmt_scalar_property(game_files, vmt_path, "$alphatestreference", visited, 0)) {
+        std::size_t parsed_chars = 0;
+        const float reference = std::stof(*value, &parsed_chars);
+        if (parsed_chars != value->size() || !std::isfinite(reference) || reference < 0.0F || reference > 1.0F)
+            throw std::runtime_error("VMT $alphatestreference must be between 0 and 1");
+        settings.reference = reference;
+    }
+    return settings;
 }
 
 void write_texture_ppm(const std::filesystem::path& path, const texture::RgbaTexture& image) {
@@ -357,10 +408,13 @@ SceneMaterialTextures load_scene_material_texture_sets(
     auto& images = result.base;
     images.reserve(scene.materials.size());
     result.secondary.reserve(scene.materials.size());
+    result.alpha_test.reserve(scene.materials.size());
+    result.alpha_test_reference.reserve(scene.materials.size());
     std::size_t textured_count = 0;
     std::size_t untextured_count = 0;
     std::size_t decode_fallback_count = 0;
     std::size_t secondary_texture_count = 0;
+    std::size_t alpha_test_count = 0;
     std::vector<std::size_t> face_counts(scene.materials.size(), 0);
     std::vector<std::size_t> triangle_counts(scene.materials.size(), 0);
     for (const auto& face : scene.faces) {
@@ -374,6 +428,17 @@ SceneMaterialTextures load_scene_material_texture_sets(
         const auto& material_slot = scene.materials[material_index];
         const auto usage = " [" + std::to_string(face_counts[material_index]) + " faces, " +
             std::to_string(triangle_counts[material_index]) + " triangles]";
+        MaterialAlphaSettings alpha_settings;
+        if (!material_slot.vmt_path.empty()) {
+            try { alpha_settings = load_vmt_alpha_settings(game_files, material_slot.vmt_path); }
+            catch (const std::exception& error) {
+                std::cerr << "warning: " << material_slot.name << " alpha-test settings: " << error.what()
+                          << " (using opaque fallback)\n";
+            }
+        }
+        result.alpha_test.push_back(alpha_settings.test);
+        result.alpha_test_reference.push_back(alpha_settings.reference);
+        if (alpha_settings.test) ++alpha_test_count;
         if (material_slot.vmt_path.empty()) {
             images.push_back(texture::RgbaTexture{1, 1, 0, {255, 255, 255, 255}});
             result.secondary.push_back(std::nullopt);

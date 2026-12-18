@@ -166,17 +166,19 @@ VkShaderModule shader_module(VkDevice device, const std::string& path) {
 
 struct ScreenPoint { double x, y, depth; };
 struct GpuVertex { std::array<float, 3> position; std::array<float, 2> uv; std::array<float, 3> light; float blend_alpha; };
+struct MaterialPushConstants { float alpha_test_enabled; float alpha_test_reference; };
 } // namespace
 
 RgbaImage OffscreenRenderer::render(const bsp::TriangleMesh& mesh, std::span<const texture::RgbaTexture> textures,
                                     std::uint32_t width, std::uint32_t height,
                                     bool apply_vertex_lighting, float view_yaw_degrees) const {
-    return render(mesh, textures, {}, width, height, apply_vertex_lighting, view_yaw_degrees);
+    return render(mesh, textures, {}, {}, {}, width, height, apply_vertex_lighting, view_yaw_degrees);
 }
 
 RgbaImage OffscreenRenderer::render(
     const bsp::TriangleMesh& mesh, std::span<const texture::RgbaTexture> textures,
     std::span<const std::optional<texture::RgbaTexture>> secondary_textures,
+    std::span<const std::uint8_t> alpha_test, std::span<const float> alpha_test_reference,
     std::uint32_t width, std::uint32_t height, bool apply_vertex_lighting,
     float view_yaw_degrees) const {
     if (width == 0 || height == 0 || width > 4096 || height > 4096)
@@ -201,6 +203,13 @@ RgbaImage OffscreenRenderer::render(
         throw std::runtime_error("one decoded texture is required for each BSP material slot");
     if (!secondary_textures.empty() && secondary_textures.size() != active_textures.size())
         throw std::runtime_error("secondary material textures must match the base-texture slot count");
+    if (!alpha_test.empty() && alpha_test.size() != active_textures.size())
+        throw std::runtime_error("alpha-test settings must match the base-texture slot count");
+    if (!alpha_test_reference.empty() && alpha_test_reference.size() != active_textures.size())
+        throw std::runtime_error("alpha-test references must match the base-texture slot count");
+    for (const float reference : alpha_test_reference)
+        if (!std::isfinite(reference) || reference < 0.0F || reference > 1.0F)
+            throw std::runtime_error("alpha-test reference must be a finite value between 0 and 1");
     for (const auto& texture_image : active_textures) {
         if (texture_image.width == 0 || texture_image.height == 0 || texture_image.width > 16384 || texture_image.height > 16384 ||
             static_cast<std::uint64_t>(texture_image.width) * texture_image.height * 4 != texture_image.pixels.size())
@@ -490,10 +499,16 @@ RgbaImage OffscreenRenderer::render(
     vkUpdateDescriptorSets(device, static_cast<std::uint32_t>(descriptor_writes.size()),
                           descriptor_writes.data(), 0, nullptr);
 
+    VkPushConstantRange material_push_range{};
+    material_push_range.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    material_push_range.offset = 0;
+    material_push_range.size = sizeof(MaterialPushConstants);
     VkPipelineLayoutCreateInfo layout_info{};
     layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
     layout_info.setLayoutCount = 1;
     layout_info.pSetLayouts = &resources.descriptor_layout;
+    layout_info.pushConstantRangeCount = 1;
+    layout_info.pPushConstantRanges = &material_push_range;
     check(vkCreatePipelineLayout(device, &layout_info, nullptr, &resources.pipeline_layout), "vkCreatePipelineLayout");
     VkGraphicsPipelineCreateInfo pipeline_info{};
     pipeline_info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
@@ -624,6 +639,11 @@ RgbaImage OffscreenRenderer::render(
         const auto material_index = face.material_index < resources.descriptor_sets.size() ? face.material_index : 0U;
         vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, resources.pipeline_layout,
                                 0, 1, &resources.descriptor_sets[material_index], 0, nullptr);
+        const float alpha_test_enabled = !alpha_test.empty() && alpha_test[material_index] != 0 ? 1.0F : 0.0F;
+        const float alpha_reference = alpha_test_reference.empty() ? 0.5F : alpha_test_reference[material_index];
+        const MaterialPushConstants material_settings{alpha_test_enabled, alpha_reference};
+        vkCmdPushConstants(command, resources.pipeline_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                           sizeof(material_settings), &material_settings);
         vkCmdDrawIndexed(command, face.index_count, 1, face.first_index, 0, 0);
     }
     vkCmdEndRenderPass(command);

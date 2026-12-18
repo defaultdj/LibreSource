@@ -312,8 +312,10 @@ void render_map_preview(const libresource::bsp::Map& map,
     constexpr std::array<float, 4> yaws{45.0F, 135.0F, 225.0F, 315.0F};
     std::array<libresource::render::RgbaImage, 4> views;
     for (std::size_t i = 0; i < views.size(); ++i)
-        views[i] = renderer.render(mesh, textures.base, textures.secondary, width, height, true, yaws[i]);
-    const auto albedo_image = renderer.render(mesh, textures.base, textures.secondary, width, height, false, yaws[0]);
+        views[i] = renderer.render(mesh, textures.base, textures.secondary, textures.alpha_test,
+                                 textures.alpha_test_reference, width, height, true, yaws[i]);
+    const auto albedo_image = renderer.render(mesh, textures.base, textures.secondary, textures.alpha_test,
+                                                 textures.alpha_test_reference, width, height, false, yaws[0]);
     const auto view_sheet = compose_four_views(views);
     auto albedo_path = output_path;
     albedo_path.replace_filename(output_path.stem().string() + "_albedo" + output_path.extension().string());

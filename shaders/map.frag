@@ -5,6 +5,10 @@ layout(location = 0) in vec2 textureUv;
 layout(location = 1) in vec3 lightColor;
 layout(location = 2) in float blendAlpha;
 layout(location = 0) out vec4 outColor;
+layout(push_constant) uniform MaterialSettings {
+    float alphaTestEnabled;
+    float alphaTestReference;
+} materialSettings;
 void main() {
     vec4 base = texture(baseTexture, textureUv);
     vec4 base2 = texture(secondaryTexture, textureUv);
@@ -15,5 +19,8 @@ void main() {
     // This ambient floor is a bring-up aid, not Source's final lighting model.
     vec3 previewLighting = max(lightColor, vec3(0.0)) * 0.88 + vec3(0.12);
     vec3 lit = linearBase * previewLighting;
-    outColor = vec4(pow(lit, vec3(1.0 / 2.2)), mix(base2.a, base.a, alpha));
+    float outputAlpha = mix(base2.a, base.a, alpha);
+    if (materialSettings.alphaTestEnabled > 0.5 && outputAlpha < materialSettings.alphaTestReference)
+        discard;
+    outColor = vec4(pow(lit, vec3(1.0 / 2.2)), outputAlpha);
 }

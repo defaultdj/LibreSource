@@ -280,7 +280,8 @@ int main(int argc, char** argv) {
             const auto texture_images = libresource::model::load_scene_material_texture_sets(mesh, filesystem);
             const libresource::render::VulkanContext context;
             const libresource::render::OffscreenRenderer renderer(context);
-            const auto image = renderer.render(mesh, texture_images.base, texture_images.secondary, width, height);
+            const auto image = renderer.render(mesh, texture_images.base, texture_images.secondary,
+                                                texture_images.alpha_test, texture_images.alpha_test_reference, width, height);
             write_ppm(argv[4], image.width, image.height, image.pixels);
             std::cout << "Rendered " << mesh.stats.triangles << " BSP triangles to " << argv[4] << '\n';
             return 0;
@@ -323,7 +324,8 @@ int main(int argc, char** argv) {
             const auto texture_images = libresource::model::load_scene_material_texture_sets(mesh, game_files);
             const libresource::render::VulkanContext context;
             const libresource::render::OffscreenRenderer renderer(context);
-            const auto image = renderer.render(mesh, texture_images.base, texture_images.secondary, width, height);
+            const auto image = renderer.render(mesh, texture_images.base, texture_images.secondary,
+                                                texture_images.alpha_test, texture_images.alpha_test_reference, width, height);
             write_ppm(argv[4], image.width, image.height, image.pixels);
             std::cout << "Rendered scene: " << mesh.stats.triangles << " triangles including "
                       << placed_models.size() << " static prop instances to " << argv[4] << '\n';

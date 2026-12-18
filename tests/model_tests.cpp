@@ -163,6 +163,8 @@ int main() {
     write(dir / "materials/models/test/blue.vtf", blue_vtf);
     { std::ofstream vmt(dir / "materials/models/test/transition.vmt");
       vmt << R"(WorldVertexTransition { "$basetexture" "models/test/red" "$basetexture2" "models/test/blue" })"; }
+    { std::ofstream vmt(dir / "materials/models/test/alpha_test.vmt");
+      vmt << R"(Patch { "include" "materials/models/test/red.vmt" "replace" { "$alphatest" "1" "$alphatestreference" "0.3" } })"; }
     auto render_mesh = empty_world;
     libresource::model::append_placed_models(render_mesh, {placed});
     const auto render_textures = libresource::model::load_scene_material_textures(render_mesh, game_files);
@@ -176,6 +178,11 @@ int main() {
            transition_textures.secondary[0].has_value());
     assert(transition_textures.base[0].pixels[0] == 255 && transition_textures.base[0].pixels[2] == 0 &&
            transition_textures.secondary[0]->pixels[0] == 0 && transition_textures.secondary[0]->pixels[2] == 255);
+    libresource::bsp::TriangleMesh alpha_test_mesh;
+    alpha_test_mesh.materials.push_back({"alpha_test", "materials/models/test/alpha_test.vmt"});
+    const auto alpha_test_textures = libresource::model::load_scene_material_texture_sets(alpha_test_mesh, game_files);
+    assert(alpha_test_textures.alpha_test == std::vector<std::uint8_t>{1} &&
+           alpha_test_textures.alpha_test_reference == std::vector<float>{0.3F});
     { std::ofstream vmt(dir / "materials/models/test/no_diffuse.vmt");
       vmt << R"(LightmappedGeneric { "$surfaceprop" "concrete" })"; }
     { std::ofstream vmt(dir / "materials/models/test/render_target.vmt");
