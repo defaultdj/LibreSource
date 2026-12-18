@@ -314,24 +314,26 @@ void inspect_map(libresource::filesystem::GameFileSystem& files, const std::stri
             const auto output_path = output_directory / filename;
             const auto map_pakfile = map.lump_bytes(40);
             std::vector<libresource::model::PlacedModel> placed_models;
+            std::size_t texture_count = 0;
             {
                 ScopedBspPakfileMount pakfile_mount(files);
                 try { pakfile_mount.mount(map_pakfile); }
                 catch (const std::exception& error) {
-                    std::cerr << "warning: cannot mount map pakfile while exporting props: " << error.what() << '\n';
+                    std::cerr << "warning: cannot mount map pakfile while exporting scene assets: " << error.what() << '\n';
                 }
                 if (static_props_error.empty())
                     placed_models = libresource::model::load_static_prop_models(files, static_props);
                 else std::cerr << "warning: static props omitted: " << static_props_error << '\n';
+                texture_count = libresource::model::export_textured_scene_obj(mesh, placed_models, files, output_path);
             }
-            libresource::model::write_scene_obj(mesh, placed_models, output_path);
             audio.play_cue(libresource::audio::MenuCue::confirm);
             auto material_path = output_path;
             material_path.replace_extension(".mtl");
             std::cout << "\nЭкспортированы " << mesh.stats.triangles << " world triangles и "
                       << placed_models.size() << '/' << static_props.size() << " prop instances:\n  "
                       << output_path.string() << "\n  " << material_path.string()
-                      << "\nТекстуры в этой версии меню не извлекаются; MTL содержит material slots.\n" << std::flush;
+                      << "\nVTF textures exported to PPM: " << texture_count
+                      << " (материалы без доступных текстур остаются незатекстурированными).\n" << std::flush;
             pause_for_key();
             return;
         }

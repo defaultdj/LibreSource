@@ -148,6 +148,27 @@ int main() {
     assert(mtl_contents.find("newmtl mdl_red") != std::string::npos);
     assert(mtl_contents.find("map_Kd scene_textures/red.ppm") != std::string::npos);
 
+    std::filesystem::create_directories(dir / "materials" / "models" / "test");
+    { std::ofstream vmt(dir / "materials/models/test/red.vmt"); vmt << R"(VertexLitGeneric { "$basetexture" "models/test/red" })"; }
+    Bytes vtf(80, 0);
+    vtf[0] = 'V'; vtf[1] = 'T'; vtf[2] = 'F'; vtf[3] = 0;
+    put_u32(vtf, 4, 7); put_u32(vtf, 8, 2); put_u32(vtf, 12, 80);
+    put_u16(vtf, 16, 1); put_u16(vtf, 18, 1); put_u16(vtf, 24, 1);
+    put_u32(vtf, 52, 0); vtf[56] = 1; put_u32(vtf, 57, 0xffffffffU); put_u16(vtf, 63, 1);
+    vtf.insert(vtf.end(), {255, 0, 0, 255});
+    write(dir / "materials/models/test/red.vtf", vtf);
+    const auto textured_scene_path = dir / "textured_scene.obj";
+    const auto texture_count = libresource::model::export_textured_scene_obj(empty_world, {placed}, game_files,
+                                                                              textured_scene_path);
+    assert(texture_count == 1);
+    std::ifstream textured_mtl(dir / "textured_scene.mtl");
+    const std::string textured_mtl_contents((std::istreambuf_iterator<char>(textured_mtl)), std::istreambuf_iterator<char>());
+    assert(textured_mtl_contents.find("map_Kd textured_scene_textures/texture_0.ppm") != std::string::npos);
+    std::ifstream texture_ppm(dir / "textured_scene_textures" / "texture_0.ppm", std::ios::binary);
+    std::string actual_header(11, '\0');
+    texture_ppm.read(actual_header.data(), static_cast<std::streamsize>(actual_header.size()));
+    assert(actual_header == "P6\n1 1\n255\n");
+
     bool rejected = false;
     auto vtx = std::filesystem::path(dir / "tiny.dx90.vtx");
     Bytes bad(1, 0);

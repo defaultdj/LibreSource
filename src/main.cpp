@@ -100,26 +100,6 @@ void write_ppm(const std::filesystem::path& path, std::uint32_t width, std::uint
     if (!output) throw std::runtime_error("failed while writing PPM file: " + path.string());
 }
 
-libresource::texture::RgbaTexture load_vmt_base_texture(
-    libresource::filesystem::GameFileSystem& filesystem, const std::string& vmt_path) {
-    const auto vmt_bytes = filesystem.read(vmt_path);
-    if (!vmt_bytes) throw std::runtime_error("VMT is missing: " + vmt_path);
-    std::string source(vmt_bytes->begin(), vmt_bytes->end());
-    if (const auto nul = source.find('\0'); nul != std::string::npos) source.resize(nul);
-    const auto material = libresource::material::KeyValues::parse(source);
-    auto base_texture = material.base_texture();
-    if (base_texture.empty()) throw std::runtime_error("VMT has no $basetexture");
-    std::replace(base_texture.begin(), base_texture.end(), '\\', '/');
-    if (base_texture.starts_with("materials/")) base_texture.erase(0, 10);
-    std::string lower = base_texture;
-    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (lower.ends_with(".vtf")) base_texture.resize(base_texture.size() - 4);
-    const auto vtf_path = "materials/" + base_texture + ".vtf";
-    const auto vtf_bytes = filesystem.read(vtf_path);
-    if (!vtf_bytes) throw std::runtime_error("VTF is missing: " + vtf_path);
-    return libresource::texture::decode_vtf(*vtf_bytes);
-}
-
 #ifdef LIBRESOURCE_HAS_VULKAN_RENDERER
 libresource::texture::RgbaTexture load_material_texture(
     libresource::filesystem::GameFileSystem& filesystem, const libresource::bsp::MaterialSlot& slot) {
@@ -427,30 +407,12 @@ int main(int argc, char** argv) {
             const auto world = libresource::bsp::build_triangle_mesh(map, visibility_cluster);
             const auto static_props = map.static_props(visibility_cluster);
             const auto placed_models = libresource::model::load_static_prop_models(game_files, static_props);
-            std::set<std::string> material_paths;
-            for (const auto& material : world.materials) if (!material.vmt_path.empty()) material_paths.insert(material.vmt_path);
-            for (const auto& prop : placed_models)
-                for (const auto& mesh : prop.model->meshes)
-                    if (!mesh.material_vmt_path.empty()) material_paths.insert(mesh.material_vmt_path);
             const std::filesystem::path output_path(argv[4]);
-            const auto texture_directory = output_path.parent_path() / (output_path.stem().string() + "_textures");
-            std::unordered_map<std::string, std::string> diffuse_texture_files;
-            std::size_t texture_index = 0;
-            for (const auto& vmt_path : material_paths) {
-                try {
-                    const auto texture = load_vmt_base_texture(game_files, vmt_path);
-                    std::filesystem::create_directories(texture_directory);
-                    const auto filename = "texture_" + std::to_string(texture_index++) + ".ppm";
-                    write_ppm(texture_directory / filename, texture.width, texture.height, texture.pixels);
-                    diffuse_texture_files.emplace(vmt_path, (texture_directory.filename() / filename).generic_string());
-                } catch (const std::exception& error) {
-                    std::cerr << "warning: no diffuse texture for " << vmt_path << ": " << error.what() << '\n';
-                }
-            }
-            libresource::model::write_scene_obj(world, placed_models, output_path, diffuse_texture_files);
+            const auto texture_count = libresource::model::export_textured_scene_obj(
+                world, placed_models, game_files, output_path);
             std::cout << "Exported BSP world and " << placed_models.size() << '/' << static_props.size()
                       << " static props to " << argv[4] << " (" << world.stats.triangles << " world triangles, "
-                      << diffuse_texture_files.size() << " material textures)";
+                      << texture_count << " material textures)";
             if (visibility_cluster) std::cout << " [PVS cluster " << *visibility_cluster << ']';
             std::cout << '\n';
             return 0;

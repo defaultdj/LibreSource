@@ -4,6 +4,7 @@
 #include "libresource/model/studio_model.hpp"
 
 #include <array>
+#include <cstddef>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -32,5 +33,10 @@ void append_placed_models(bsp::TriangleMesh& world, const std::vector<PlacedMode
 void write_scene_obj(const bsp::TriangleMesh& world, const std::vector<PlacedModel>& props,
                      const std::filesystem::path& output_path,
                      const std::unordered_map<std::string, std::string>& diffuse_texture_files = {});
+
+// Resolves simple VMT $basetexture links, decodes supported VTFs to PPM, and writes OBJ/MTL.
+[[nodiscard]] std::size_t export_textured_scene_obj(
+    const bsp::TriangleMesh& world, const std::vector<PlacedModel>& props,
+    filesystem::GameFileSystem& game_files, const std::filesystem::path& output_path);
 
 } // namespace libresource::model

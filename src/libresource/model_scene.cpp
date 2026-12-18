@@ -1,6 +1,8 @@
 #include "libresource/model/scene.hpp"
 
 #include "libresource/filesystem/game_filesystem.hpp"
+#include "libresource/material/keyvalues.hpp"
+#include "libresource/texture/vtf.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -11,6 +13,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
@@ -43,6 +46,41 @@ std::string bsp_material_id(std::size_t index, const bsp::MaterialSlot& material
 }
 std::string model_material_id(const Mesh& mesh) {
     return "mdl_" + safe_name(mesh.material_name.empty() ? "unassigned" : mesh.material_name);
+}
+
+texture::RgbaTexture load_vmt_base_texture(filesystem::GameFileSystem& game_files, const std::string& vmt_path) {
+    const auto vmt_bytes = game_files.read(vmt_path);
+    if (!vmt_bytes) throw std::runtime_error("VMT is missing: " + vmt_path);
+    std::string source(vmt_bytes->begin(), vmt_bytes->end());
+    if (const auto nul = source.find('\0'); nul != std::string::npos) source.resize(nul);
+    const auto material = material::KeyValues::parse(source);
+    auto base_texture = material.base_texture();
+    if (base_texture.empty()) throw std::runtime_error("VMT has no $basetexture");
+    std::replace(base_texture.begin(), base_texture.end(), '\\', '/');
+    if (base_texture.starts_with("materials/")) base_texture.erase(0, 10);
+    std::string lowercase = base_texture;
+    std::transform(lowercase.begin(), lowercase.end(), lowercase.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    if (lowercase.ends_with(".vtf")) base_texture.resize(base_texture.size() - 4);
+    const auto vtf_path = "materials/" + base_texture + ".vtf";
+    const auto vtf_bytes = game_files.read(vtf_path);
+    if (!vtf_bytes) throw std::runtime_error("VTF is missing: " + vtf_path);
+    return texture::decode_vtf(*vtf_bytes);
+}
+
+void write_texture_ppm(const std::filesystem::path& path, const texture::RgbaTexture& image) {
+    const auto expected = static_cast<std::uint64_t>(image.width) * image.height * 4;
+    if (image.width == 0 || image.height == 0 || expected != image.pixels.size())
+        throw std::runtime_error("decoded texture has an invalid pixel buffer");
+    std::ofstream output(path, std::ios::binary);
+    if (!output) throw std::runtime_error("cannot create PPM texture: " + path.string());
+    output << "P6\n" << image.width << ' ' << image.height << "\n255\n";
+    for (std::size_t i = 0; i < image.pixels.size(); i += 4) {
+        output.put(static_cast<char>(image.pixels[i]));
+        output.put(static_cast<char>(image.pixels[i + 1]));
+        output.put(static_cast<char>(image.pixels[i + 2]));
+    }
+    if (!output) throw std::runtime_error("failed while writing PPM texture: " + path.string());
 }
 }
 
@@ -224,6 +262,37 @@ void write_scene_obj(const bsp::TriangleMesh& world, const std::vector<PlacedMod
         }
     }
     if (!out) throw std::runtime_error("failed while writing OBJ file: " + output_path.string());
+}
+
+std::size_t export_textured_scene_obj(const bsp::TriangleMesh& world, const std::vector<PlacedModel>& props,
+                                      filesystem::GameFileSystem& game_files,
+                                      const std::filesystem::path& output_path) {
+    std::set<std::string> material_paths;
+    for (const auto& material : world.materials)
+        if (!material.vmt_path.empty()) material_paths.insert(material.vmt_path);
+    for (const auto& prop : props) {
+        if (!prop.model) continue;
+        for (const auto& mesh : prop.model->meshes)
+            if (!mesh.material_vmt_path.empty()) material_paths.insert(mesh.material_vmt_path);
+    }
+
+    const auto texture_directory = output_path.parent_path() / (output_path.stem().string() + "_textures");
+    std::unordered_map<std::string, std::string> diffuse_texture_files;
+    std::size_t texture_index = 0;
+    for (const auto& vmt_path : material_paths) {
+        try {
+            const auto image = load_vmt_base_texture(game_files, vmt_path);
+            std::filesystem::create_directories(texture_directory);
+            const auto filename = "texture_" + std::to_string(texture_index++) + ".ppm";
+            write_texture_ppm(texture_directory / filename, image);
+            diffuse_texture_files.emplace(vmt_path,
+                (texture_directory.filename() / filename).generic_string());
+        } catch (const std::exception& error) {
+            std::cerr << "warning: no diffuse texture for " << vmt_path << ": " << error.what() << '\n';
+        }
+    }
+    write_scene_obj(world, props, output_path, diffuse_texture_files);
+    return diffuse_texture_files.size();
 }
 
 } // namespace libresource::model
