@@ -17,6 +17,12 @@ struct RgbaImage {
     std::vector<std::uint8_t> pixels;
 };
 
+struct OrbitCamera {
+    float yaw_degrees{45.0F};
+    float elevation_degrees{35.26439F};
+    float zoom{1.0F};
+};
+
 // Small offscreen Vulkan renderer used for BSP bring-up and regression images.
 // The renderer uses a fixed neutral material and an inspection view. BSP
 // displacement grids are reconstructed and can blend a secondary texture via
@@ -37,6 +43,13 @@ public:
                                    std::uint32_t width, std::uint32_t height,
                                    bool apply_vertex_lighting = true,
                                    float view_yaw_degrees = 45.0F) const;
+    [[nodiscard]] RgbaImage render(const bsp::TriangleMesh& mesh, std::span<const texture::RgbaTexture> textures,
+                                   std::span<const std::optional<texture::RgbaTexture>> secondary_textures,
+                                   std::span<const std::uint8_t> alpha_test,
+                                   std::span<const float> alpha_test_reference,
+                                   std::span<const std::uint8_t> translucent,
+                                   std::uint32_t width, std::uint32_t height,
+                                   bool apply_vertex_lighting, const OrbitCamera& camera) const;
 
 private:
     const VulkanContext& context_;

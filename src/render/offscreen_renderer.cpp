@@ -182,11 +182,24 @@ RgbaImage OffscreenRenderer::render(
     std::span<const std::optional<texture::RgbaTexture>> secondary_textures,
     std::span<const std::uint8_t> alpha_test, std::span<const float> alpha_test_reference,
     std::span<const std::uint8_t> translucent, std::uint32_t width, std::uint32_t height,
-    bool apply_vertex_lighting,
-    float view_yaw_degrees) const {
+    bool apply_vertex_lighting, float view_yaw_degrees) const {
+    return render(mesh, textures, secondary_textures, alpha_test, alpha_test_reference, translucent,
+                  width, height, apply_vertex_lighting, OrbitCamera{view_yaw_degrees, 35.26439F, 1.0F});
+}
+
+RgbaImage OffscreenRenderer::render(
+    const bsp::TriangleMesh& mesh, std::span<const texture::RgbaTexture> textures,
+    std::span<const std::optional<texture::RgbaTexture>> secondary_textures,
+    std::span<const std::uint8_t> alpha_test, std::span<const float> alpha_test_reference,
+    std::span<const std::uint8_t> translucent, std::uint32_t width, std::uint32_t height,
+    bool apply_vertex_lighting, const OrbitCamera& camera) const {
     if (width == 0 || height == 0 || width > 4096 || height > 4096)
         throw std::runtime_error("render dimensions must be between 1 and 4096 pixels");
-    if (!std::isfinite(view_yaw_degrees)) throw std::runtime_error("camera yaw must be finite");
+    if (!std::isfinite(camera.yaw_degrees)) throw std::runtime_error("camera yaw must be finite");
+    if (!std::isfinite(camera.elevation_degrees) || camera.elevation_degrees < 1.0F || camera.elevation_degrees > 89.0F)
+        throw std::runtime_error("camera elevation must be between 1 and 89 degrees");
+    if (!std::isfinite(camera.zoom) || camera.zoom < 0.05F || camera.zoom > 32.0F)
+        throw std::runtime_error("camera zoom must be between 0.05 and 32");
     if (mesh.indices.size() > std::numeric_limits<std::uint32_t>::max())
         throw std::runtime_error("mesh has too many indices for Vulkan drawIndexed");
     const auto pixel_count = static_cast<std::uint64_t>(width) * height;
@@ -234,9 +247,10 @@ RgbaImage OffscreenRenderer::render(
     double min_x = std::numeric_limits<double>::infinity(), max_x = -min_x;
     double min_y = min_x, max_y = -min_x, min_depth = min_x, max_depth = -min_x;
     constexpr double pi = 3.14159265358979323846;
-    constexpr double sin_elevation = 0.5773502691896258;
-    constexpr double cos_elevation = 0.8164965809277260;
-    const double yaw = static_cast<double>(view_yaw_degrees) * pi / 180.0;
+    const double elevation = static_cast<double>(camera.elevation_degrees) * pi / 180.0;
+    const double sin_elevation = std::sin(elevation);
+    const double cos_elevation = std::cos(elevation);
+    const double yaw = static_cast<double>(camera.yaw_degrees) * pi / 180.0;
     const double sin_yaw = std::sin(yaw);
     const double cos_yaw = std::cos(yaw);
     for (const auto& vertex : mesh.vertices) {
@@ -254,7 +268,7 @@ RgbaImage OffscreenRenderer::render(
     const double world_width = std::max(max_x - min_x, 1.0);
     const double world_height = std::max(max_y - min_y, 1.0);
     const double pixels_per_unit = std::min(static_cast<double>(width) * 0.8 / world_width,
-                                            static_cast<double>(height) * 0.8 / world_height);
+                                            static_cast<double>(height) * 0.8 / world_height) * camera.zoom;
     const double center_x = (min_x + max_x) * 0.5;
     const double center_y = (min_y + max_y) * 0.5;
     const double depth_span = std::max(max_depth - min_depth, 1.0);

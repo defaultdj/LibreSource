@@ -15,6 +15,9 @@
 #ifdef LIBRESOURCE_HAS_VULKAN_RENDERER
 #include "libresource/render/offscreen_renderer.hpp"
 #endif
+#ifdef LIBRESOURCE_HAS_SDL3_VIEWER
+#include "libresource/app/sdl_viewer.hpp"
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -57,6 +60,7 @@ void usage() {
               << "  libresource bsp-scene-obj <game-directory> <map.bsp> <output.obj> [--cluster id]\n"
               << "  libresource bsp-render <game-directory> <map.bsp> <output.ppm> [width height] [--cluster id]\n"
               << "  libresource bsp-render-scene <game-directory> <map.bsp> <output.ppm> [width height] [--cluster id]\n"
+              << "  libresource bsp-view <game-directory> <map.bsp>\n"
               << "  libresource vulkan-info\n";
 }
 
@@ -332,6 +336,40 @@ int main(int argc, char** argv) {
             std::cout << "Rendered scene: " << mesh.stats.triangles << " triangles including "
                       << placed_models.size() << " static prop instances to " << argv[4] << '\n';
             return 0;
+#endif
+        }
+        if (command == "bsp-view") {
+            if (argc != 4) { usage(); return 2; }
+#if !defined(LIBRESOURCE_HAS_VULKAN_RENDERER)
+            std::cerr << "Interactive BSP viewing requires the Vulkan SDK and glslc at configure time.\n";
+            return 2;
+#elif !defined(LIBRESOURCE_HAS_SDL3_VIEWER)
+            std::cerr << "Interactive BSP viewing requires SDL3 development files at configure time.\\n";
+            return 2;
+#else
+            libresource::filesystem::GameFileSystem game_files;
+            game_files.mount_game_directory(argv[2]);
+            const auto map = libresource::bsp::Map::open(argv[3]);
+            const auto map_pakfile = map.lump_bytes(40);
+            if (!map_pakfile.empty()) game_files.mount_bsp_pakfile(map_pakfile);
+            auto mesh = libresource::bsp::build_triangle_mesh(map);
+            const auto static_props = map.static_props();
+            const auto placed_models = libresource::model::load_static_prop_models(game_files, static_props);
+            libresource::model::append_placed_models(mesh, placed_models);
+            const auto texture_images = libresource::model::load_scene_material_texture_sets(mesh, game_files);
+            std::cout << "Loaded " << mesh.stats.triangles << " triangles (including "
+                      << placed_models.size() << '/' << static_props.size() << " static props).\n"
+                      << "Controls: drag with left mouse button to orbit, wheel to zoom, R resets, Esc closes.\n";
+            const libresource::render::VulkanContext context;
+            const libresource::render::OffscreenRenderer renderer(context);
+            const auto title = std::filesystem::path(argv[3]).filename().string() + " — LibreSource viewer";
+            return libresource::app::run_sdl_viewer(title,
+                [&renderer, &mesh, &texture_images](std::uint32_t width, std::uint32_t height,
+                                                    const libresource::render::OrbitCamera& camera) {
+                    return renderer.render(mesh, texture_images.base, texture_images.secondary,
+                                           texture_images.alpha_test, texture_images.alpha_test_reference,
+                                           texture_images.translucent, width, height, true, camera);
+                });
 #endif
         }
         if (command == "bsp-obj") {
