@@ -4,18 +4,26 @@
 
 #include <array>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace libresource::bsp {
 
 struct MeshVertex {
     std::array<float, 3> position{};
+    std::array<float, 2> uv{};
 };
 
 struct FaceRange {
     std::uint32_t first_index{};
     std::uint32_t index_count{};
     std::int16_t texinfo{-1};
+    std::uint32_t material_index{};
+};
+
+struct MaterialSlot {
+    std::string name;
+    std::string vmt_path;
 };
 
 struct GeometryStats {
@@ -29,12 +37,13 @@ struct TriangleMesh {
     std::vector<MeshVertex> vertices;
     std::vector<std::uint32_t> indices;
     std::vector<FaceRange> faces;
+    std::vector<MaterialSlot> materials;
     GeometryStats stats;
 };
 
-// Reconstructs Source BSP face polygons from vertices, edges, surfedges and
-// faces. Polygons are fan-triangulated; displacement tessellation is not yet
-// applied, so displacement faces use their coarse BSP boundary.
+// Reconstructs Source BSP face polygons and per-face texture coordinates from
+// vertices, edges, surfedges, texinfo and texdata. Polygons are fan-triangulated;
+// displacement tessellation is not yet applied.
 [[nodiscard]] TriangleMesh build_triangle_mesh(const Map& map);
 
 } // namespace libresource::bsp

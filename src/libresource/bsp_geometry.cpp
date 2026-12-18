@@ -1,8 +1,11 @@
 #include "libresource/bsp/geometry.hpp"
 
+#include <algorithm>
 #include <bit>
+#include <cctype>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <stdexcept>
 #include <string>
 
@@ -26,6 +29,10 @@ std::uint32_t checked_count(std::span<const std::uint8_t> data, std::size_t reco
     if (count > std::numeric_limits<std::uint32_t>::max()) throw std::runtime_error(std::string("BSP ") + lump + " lump is too large");
     return static_cast<std::uint32_t>(count);
 }
+std::string lower(std::string text) {
+    std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return text;
+}
 } // namespace
 
 TriangleMesh build_triangle_mesh(const Map& map) {
@@ -33,27 +40,42 @@ TriangleMesh build_triangle_mesh(const Map& map) {
     const auto edge_data = map.lump_bytes(12);
     const auto surfedge_data = map.lump_bytes(13);
     const auto face_data = map.lump_bytes(7);
+    const auto texinfo_data = map.lump_bytes(6);
+    const auto texdata_data = map.lump_bytes(2);
     const auto vertex_count = checked_count(vertex_data, 12, "vertices");
     const auto edge_count = checked_count(edge_data, 4, "edges");
     const auto surfedge_count = checked_count(surfedge_data, 4, "surfedges");
     const auto face_count = checked_count(face_data, 56, "faces");
+    (void)checked_count(texinfo_data, 72, "texinfo");
+    (void)checked_count(texdata_data, 32, "texdata");
+    const auto face_material_names = map.face_materials();
+    if (face_material_names.size() != face_count) throw std::runtime_error("BSP face-material table size mismatch");
 
-    TriangleMesh mesh;
-    mesh.vertices.reserve(vertex_count);
+    std::vector<MeshVertex> source_vertices;
+    source_vertices.reserve(vertex_count);
     for (std::uint32_t i = 0; i < vertex_count; ++i) {
         const auto* entry = vertex_data.data() + static_cast<std::size_t>(i) * 12;
-        MeshVertex vertex{{f32(entry), f32(entry + 4), f32(entry + 8)}};
+        MeshVertex vertex;
+        vertex.position = {f32(entry), f32(entry + 4), f32(entry + 8)};
         for (const auto component : vertex.position)
             if (!std::isfinite(component)) throw std::runtime_error("non-finite coordinate in BSP vertex lump");
-        mesh.vertices.push_back(vertex);
+        source_vertices.push_back(vertex);
     }
 
+    TriangleMesh mesh;
+    mesh.materials.push_back({"__fallback__", {}});
+    std::map<std::string, std::uint32_t> material_indices;
+    for (const auto& reference : map.materials()) {
+        const auto index = static_cast<std::uint32_t>(mesh.materials.size());
+        material_indices.emplace(lower(reference.name), index);
+        mesh.materials.push_back({reference.name, reference.game_path});
+    }
     mesh.stats.source_faces = face_count;
     for (std::uint32_t face_index = 0; face_index < face_count; ++face_index) {
         const auto* face = face_data.data() + static_cast<std::size_t>(face_index) * 56;
         const auto first_edge = i32(face + 4);
         const auto edge_total = u16(face + 8);
-        const auto texinfo = static_cast<std::int16_t>(u16(face + 10));
+        const auto texinfo = std::bit_cast<std::int16_t>(u16(face + 10));
         if (edge_total < 3) { ++mesh.stats.skipped_faces; continue; }
         if (first_edge < 0 || static_cast<std::uint64_t>(first_edge) + edge_total > surfedge_count)
             throw std::runtime_error("BSP face references surfedges outside the lump");
@@ -78,17 +100,58 @@ TriangleMesh build_triangle_mesh(const Map& map) {
             previous_end = end_vertex;
         }
         if (previous_end != polygon.front()) throw std::runtime_error("BSP face surfedge chain does not close");
+        if (mesh.vertices.size() > std::numeric_limits<std::uint32_t>::max() - polygon.size())
+            throw std::runtime_error("BSP mesh exceeds 32-bit vertex index range");
 
+        std::size_t texinfo_offset = 0;
+        std::uint32_t texture_width = 1, texture_height = 1;
+        if (texinfo >= 0) {
+            texinfo_offset = static_cast<std::size_t>(texinfo) * 72;
+            if (texinfo_offset + 72 > texinfo_data.size()) throw std::runtime_error("BSP face references a missing texinfo record");
+            const auto texdata_id = i32(texinfo_data.data() + texinfo_offset + 68);
+            if (texdata_id >= 0) {
+                const auto texdata_offset = static_cast<std::size_t>(texdata_id) * 32;
+                if (texdata_offset + 32 > texdata_data.size()) throw std::runtime_error("BSP texinfo references a missing texdata record");
+                texture_width = u32(texdata_data.data() + texdata_offset + 16);
+                texture_height = u32(texdata_data.data() + texdata_offset + 20);
+                if (texture_width == 0) texture_width = 1;
+                if (texture_height == 0) texture_height = 1;
+            }
+        }
+        std::uint32_t material_index = 0;
+        if (!face_material_names[face_index].empty()) {
+            const auto found = material_indices.find(lower(face_material_names[face_index]));
+            if (found != material_indices.end()) material_index = found->second;
+        }
+
+        std::vector<std::uint32_t> polygon_indices;
+        polygon_indices.reserve(polygon.size());
+        for (const auto source_index : polygon) {
+            auto vertex = source_vertices[source_index];
+            if (texinfo >= 0) {
+                const auto* mapping = texinfo_data.data() + texinfo_offset;
+                const auto* position = vertex.position.data();
+                const float u = position[0] * f32(mapping) + position[1] * f32(mapping + 4) +
+                    position[2] * f32(mapping + 8) + f32(mapping + 12);
+                const float v = position[0] * f32(mapping + 16) + position[1] * f32(mapping + 20) +
+                    position[2] * f32(mapping + 24) + f32(mapping + 28);
+                vertex.uv = {u / static_cast<float>(texture_width), v / static_cast<float>(texture_height)};
+                if (!std::isfinite(vertex.uv[0]) || !std::isfinite(vertex.uv[1]))
+                    throw std::runtime_error("non-finite UV coordinate in BSP texinfo");
+            }
+            polygon_indices.push_back(static_cast<std::uint32_t>(mesh.vertices.size()));
+            mesh.vertices.push_back(vertex);
+        }
         if (mesh.indices.size() > std::numeric_limits<std::uint32_t>::max() - (polygon.size() - 2) * 3)
             throw std::runtime_error("triangulated BSP mesh exceeds 32-bit index range");
         const auto first_index = static_cast<std::uint32_t>(mesh.indices.size());
-        for (std::size_t corner = 1; corner + 1 < polygon.size(); ++corner) {
-            mesh.indices.push_back(polygon[0]);
-            mesh.indices.push_back(polygon[corner]);
-            mesh.indices.push_back(polygon[corner + 1]);
+        for (std::size_t corner = 1; corner + 1 < polygon_indices.size(); ++corner) {
+            mesh.indices.push_back(polygon_indices[0]);
+            mesh.indices.push_back(polygon_indices[corner]);
+            mesh.indices.push_back(polygon_indices[corner + 1]);
         }
         const auto index_count = static_cast<std::uint32_t>(mesh.indices.size()) - first_index;
-        mesh.faces.push_back({first_index, index_count, texinfo});
+        mesh.faces.push_back({first_index, index_count, texinfo, material_index});
         ++mesh.stats.rendered_faces;
         mesh.stats.triangles += index_count / 3;
     }

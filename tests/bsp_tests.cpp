@@ -67,8 +67,11 @@ int main() {
         for (const std::uint32_t edge : {0U, 1U, 2U, 3U}) put32(surfedges, edge);
         append_lump(bytes, 13, surfedges);
         std::vector<std::uint8_t> texdata(32, 0);
+        patch32(texdata, 16, 128); patch32(texdata, 20, 128);
         append_lump(bytes, 2, texdata);
         std::vector<std::uint8_t> texinfo(3 * 72, 0);
+        patch32(texinfo, 2 * 72, std::bit_cast<std::uint32_t>(1.0F));
+        patch32(texinfo, 2 * 72 + 20, std::bit_cast<std::uint32_t>(1.0F));
         patch32(texinfo, 2 * 72 + 68, 0);
         append_lump(bytes, 6, texinfo);
         std::vector<std::uint8_t> material_name{'b','r','i','c','k','/','w','a','l','l',0};
@@ -97,6 +100,9 @@ int main() {
         require(mesh.indices == std::vector<std::uint32_t>({0, 1, 2, 0, 2, 3}), "face was not triangulated correctly");
         require(mesh.stats.triangles == 2 && mesh.stats.rendered_faces == 1, "wrong geometry stats");
         require(mesh.faces[0].texinfo == 2, "face texinfo reference lost");
+        require(mesh.faces[0].material_index == 1, "face material index was not assigned");
+        require(mesh.vertices[2].uv[0] == 1.0F && mesh.vertices[2].uv[1] == 1.0F,
+                "BSP texinfo did not produce expected normalized UVs");
         const auto materials = map.materials();
         require(materials.size() == 1 && materials[0].name == "brick/wall", "BSP material name resolution failed");
         require(materials[0].game_path == "materials/brick/wall.vmt" && materials[0].face_count == 1,

@@ -1,5 +1,7 @@
 #version 450
+layout(set = 0, binding = 0) uniform sampler2D baseTexture;
+layout(location = 0) in vec2 textureUv;
 layout(location = 0) out vec4 outColor;
 void main() {
-    outColor = vec4(0.68, 0.74, 0.82, 1.0);
+    outColor = texture(baseTexture, textureUv);
 }

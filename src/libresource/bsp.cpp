@@ -164,7 +164,7 @@ std::span<const std::uint8_t> Map::lump_bytes(std::size_t index) const {
     return {file_bytes_.data() + lump.offset, lump.length};
 }
 
-std::vector<MaterialReference> Map::materials() const {
+std::vector<std::string> Map::face_materials() const {
     const auto texdata = lump_bytes(2);
     const auto texinfo = lump_bytes(6);
     const auto faces = lump_bytes(7);
@@ -181,8 +181,8 @@ std::vector<MaterialReference> Map::materials() const {
     };
     const auto read_i32 = [&](const std::uint8_t* p) { return std::bit_cast<std::int32_t>(read_u32(p)); };
     const auto read_i16 = [&](const std::uint8_t* p) { return std::bit_cast<std::int16_t>(read_u16(p)); };
-    std::map<std::string, MaterialReference> references;
     const auto face_count = faces.size() / 56;
+    std::vector<std::string> result(face_count);
     for (std::size_t face_index = 0; face_index < face_count; ++face_index) {
         const auto* face = faces.data() + face_index * 56;
         const auto texinfo_id = read_i16(face + 10);
@@ -217,6 +217,15 @@ std::vector<MaterialReference> Map::materials() const {
             if (separator == std::string::npos) break;
             path_cursor = separator + 1;
         }
+        result[face_index] = std::move(name);
+    }
+    return result;
+}
+
+std::vector<MaterialReference> Map::materials() const {
+    std::map<std::string, MaterialReference> references;
+    for (auto name : face_materials()) {
+        if (name.empty()) continue;
         std::string key = name;
         std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
         auto [it, inserted] = references.try_emplace(key, MaterialReference{name, "materials/" + name + ".vmt", 0});

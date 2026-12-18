@@ -2,8 +2,10 @@
 
 #include "libresource/bsp/geometry.hpp"
 #include "libresource/render/vulkan_context.hpp"
+#include "libresource/texture/vtf.hpp"
 
 #include <cstdint>
+#include <span>
 #include <vector>
 
 namespace libresource::render {
@@ -20,7 +22,8 @@ struct RgbaImage {
 class OffscreenRenderer {
 public:
     explicit OffscreenRenderer(const VulkanContext& context) : context_(context) {}
-    [[nodiscard]] RgbaImage render(const bsp::TriangleMesh& mesh, std::uint32_t width, std::uint32_t height) const;
+    [[nodiscard]] RgbaImage render(const bsp::TriangleMesh& mesh, std::span<const texture::RgbaTexture> textures,
+                                   std::uint32_t width, std::uint32_t height) const;
 
 private:
     const VulkanContext& context_;

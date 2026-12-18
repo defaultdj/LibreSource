@@ -12,7 +12,7 @@ This is early-stage software, **not a playable game engine yet**, and it cannot 
 - Decode common VTF v7.0–7.2 single-frame 2D images: RGBA/BGRA/BGRX8888, RGB/BGR888 and DXT1/DXT3/DXT5. `material-preview` follows a VMT `$basetexture` through the game search path and writes a PPM preview.
 - Reconstruct face polygons from BSP vertices, edges, surfedges and faces, validate the surfedge loops, fan-triangulate them, and export the result as Wavefront OBJ. Faces retain their `texinfo` grouping. Displacements are currently represented by their coarse boundary polygon.
 - Bootstrap Vulkan when the Vulkan SDK is found: create an instance, select a GPU with a graphics queue, and create a logical device.
-- When both Vulkan and `glslc` are available, render triangulated BSP geometry offscreen through a Vulkan graphics pipeline and write a PPM image (`bsp-render`). The first view is isometric with a neutral flat material; this is a renderer smoke-test, not the interactive game renderer.
+- When both Vulkan and `glslc` are available, render triangulated BSP geometry offscreen through a Vulkan graphics pipeline and write a PPM image (`bsp-render`). BSP texinfo generates per-face UVs; VMT `$basetexture` references resolve through the mounted game filesystem and decoded VTF base textures are sampled in Vulkan. Missing/unsupported textures use a magenta fallback. The view remains a fixed isometric inspection render, not the interactive game renderer.
 - Inspect VPK archives and safely write one requested asset's bytes to stdout. The tools never execute or extract game content automatically.
 
 Compressed BSP lumps are identified but not decompressed yet. Interactive BSP rendering, VPK CRC verification, Source materials/models/lightmaps, audio, input, physics, scripting, networking, and game-specific runtime behavior remain future work.
@@ -51,7 +51,7 @@ Use files from your own installation; no game assets are included.
 ./build/libresource vtf-convert "/path/to/hl2/materials/brick/brickwall001a.vtf" ./brick.ppm
 ./build/libresource bsp-obj "/path/to/hl2/maps/d1_trainstation_01.bsp" ./d1_trainstation_01.obj
 # Requires Vulkan SDK plus glslc; writes an offscreen PPM image
-./build/libresource bsp-render "/path/to/hl2/maps/d1_trainstation_01.bsp" ./d1_trainstation_01.ppm 1280 720
+./build/libresource bsp-render "/path/to/steamapps/common/Half-Life 2" "/path/to/hl2/maps/d1_trainstation_01.bsp" ./d1_trainstation_01.ppm 1280 720
 ```
 
 ## Development roadmap

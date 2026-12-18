@@ -50,6 +50,7 @@ public:
     [[nodiscard]] const std::array<LumpInfo, kLumpCount>& lumps() const noexcept { return lumps_; }
     [[nodiscard]] const std::vector<Entity>& entities() const noexcept { return entities_; }
     [[nodiscard]] std::span<const std::uint8_t> lump_bytes(std::size_t index) const;
+    [[nodiscard]] std::vector<std::string> face_materials() const;
     [[nodiscard]] std::vector<MaterialReference> materials() const;
     [[nodiscard]] const std::filesystem::path& file_path() const noexcept { return file_path_; }
 
