@@ -95,6 +95,20 @@ TriangleMesh build_triangle_mesh(const Map& map, std::optional<std::uint32_t> vi
         const auto edge_total = u16(face + 8);
         const auto texinfo = std::bit_cast<std::int16_t>(u16(face + 10));
         const auto dispinfo = std::bit_cast<std::int16_t>(u16(face + 12));
+        if (texinfo >= 0) {
+            const auto offset = static_cast<std::size_t>(texinfo) * 72;
+            if (offset + 72 > texinfo_data.size())
+                throw std::runtime_error("BSP face references a missing texinfo record");
+            const auto surface_flags = u32(texinfo_data.data() + offset + 64);
+            constexpr std::uint32_t surf_sky2d = 0x0002;
+            constexpr std::uint32_t surf_sky = 0x0004;
+            constexpr std::uint32_t surf_nodraw = 0x0080;
+            constexpr std::uint32_t surf_skip = 0x0200;
+            if ((surface_flags & (surf_sky2d | surf_sky | surf_nodraw | surf_skip)) != 0) {
+                ++mesh.stats.skipped_faces;
+                continue;
+            }
+        }
         if (edge_total < 3) { ++mesh.stats.skipped_faces; continue; }
         if (first_edge < 0 || static_cast<std::uint64_t>(first_edge) + edge_total > surfedge_count)
             throw std::runtime_error("BSP face references surfedges outside the lump");

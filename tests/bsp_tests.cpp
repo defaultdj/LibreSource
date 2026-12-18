@@ -241,6 +241,18 @@ int main() {
                 mesh.vertices[2].light[2] > 0.99F && mesh.vertices[3].light[1] > 0.99F,
                 "RGBExp32 per-vertex lightmap sampling was not decoded");
 
+        const auto texinfo_offset = get32(bytes, 8 + 6 * 16);
+        for (const auto surface_flag : {0x0002U, 0x0004U, 0x0080U, 0x0200U}) {
+            auto flagged_surface_bytes = bytes;
+            patch32(flagged_surface_bytes, texinfo_offset + 2 * 72 + 64, surface_flag);
+            const auto flagged_surface_map = libresource::bsp::Map::from_bytes(
+                std::move(flagged_surface_bytes), "maps/flagged_surface_test.bsp");
+            const auto flagged_surface_mesh = libresource::bsp::build_triangle_mesh(flagged_surface_map);
+            require(flagged_surface_mesh.faces.empty() && flagged_surface_mesh.indices.empty() &&
+                    flagged_surface_mesh.stats.skipped_faces == 1 && flagged_surface_mesh.stats.rendered_faces == 0,
+                    "non-renderable BSP surface flag was emitted as ordinary world geometry");
+        }
+
         auto displacement_bytes = bytes;
         const auto face_offset = get32(displacement_bytes, 8 + 7 * 16);
         patch16(displacement_bytes, face_offset + 12, 0);

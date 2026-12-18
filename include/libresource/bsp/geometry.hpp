@@ -45,9 +45,10 @@ struct TriangleMesh {
     GeometryStats stats;
 };
 
-// Reconstructs Source BSP face polygons and per-face texture coordinates from
-// vertices, edges, surfedges, texinfo and texdata. Displacement faces use their
-// displacement-vertex grids; other polygons are fan-triangulated.
+// Reconstructs drawable Source BSP face polygons and per-face texture coordinates
+// from vertices, edges, surfedges, texinfo and texdata. Faces marked SKY, SKY2D,
+// NODRAW or SKIP are excluded; displacement faces use their displacement-vertex
+// grids and other polygons are fan-triangulated.
 [[nodiscard]] TriangleMesh build_triangle_mesh(const Map& map, std::optional<std::uint32_t> visibility_cluster = std::nullopt);
 // Writes BSP world geometry and UVs as OBJ with a simple companion MTL.
 void write_triangle_mesh_obj(const TriangleMesh& mesh, const std::filesystem::path& output_path);
