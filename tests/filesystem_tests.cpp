@@ -66,6 +66,23 @@ int main() {
         try { (void)fs.read("../outside.txt"); }
         catch (const std::runtime_error&) { traversal_rejected = true; }
         require(traversal_rejected, "path traversal was not rejected");
+
+        const auto install = root / "install";
+        const auto episode = install / "ep2";
+        const auto shared_game = install / "hl2";
+        std::filesystem::create_directories(episode);
+        std::filesystem::create_directories(shared_game / "sound" / "ui");
+        { std::ofstream info(episode / "gameinfo.txt");
+          info << R"("GameInfo" { "FileSystem" { "SearchPaths" { "game+mod" "|gameinfo_path|." "game" "|all_source_engine_paths|hl2" } } })"; }
+        { std::ofstream shared_sound(shared_game / "sound" / "ui" / "button.wav", std::ios::binary);
+          shared_sound << "shared-content"; }
+        libresource::filesystem::GameFileSystem episode_fs;
+        episode_fs.mount_game_directory(episode);
+        const auto shared_sound = episode_fs.read("sound/ui/button.wav");
+        require(shared_sound && std::string(shared_sound->begin(), shared_sound->end()) == "shared-content",
+                "gameinfo all_source_engine_paths did not mount shared game content");
+        require(episode_fs.mounts().size() == 2, "gameinfo shared search path mount was not recorded");
+
         std::filesystem::remove_all(root);
         std::cout << "Game filesystem tests passed\n";
         return 0;

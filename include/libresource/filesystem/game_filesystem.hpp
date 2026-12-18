@@ -35,6 +35,7 @@ private:
         MountInfo info;
         std::vector<vpk::Archive> archives;
     };
+    void mount_game_directory_single(const std::filesystem::path& root);
     std::vector<Mount> mounts_;
     std::vector<MountInfo> mount_info_;
     std::vector<bsp::PakFile> bsp_pakfiles_;

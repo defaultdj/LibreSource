@@ -1,5 +1,7 @@
 #include "libresource/filesystem/game_filesystem.hpp"
 
+#include "libresource/material/keyvalues.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <fstream>
@@ -91,6 +93,77 @@ std::optional<std::vector<std::uint8_t>> read_loose(const std::filesystem::path&
         throw std::runtime_error("cannot read loose game file: " + candidate->string());
     return bytes;
 }
+
+const material::KeyValue* find_key(const std::vector<material::KeyValue>& entries, std::string_view wanted) {
+    for (const auto& entry : entries) {
+        std::string key = entry.key;
+        std::transform(key.begin(), key.end(), key.begin(),
+                       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        if (key == wanted) return &entry;
+        if (entry.object) {
+            if (const auto* found = find_key(entry.children, wanted)) return found;
+        }
+    }
+    return nullptr;
+}
+
+std::vector<std::filesystem::path> resolve_game_search_paths(const std::filesystem::path& game_root) {
+    const auto gameinfo = read_loose(game_root, "gameinfo.txt");
+    if (!gameinfo) return {};
+    const std::string source(gameinfo->begin(), gameinfo->end());
+    const auto parsed = material::KeyValues::parse(source);
+    const auto* search_paths = find_key(parsed.entries(), "searchpaths");
+    if (!search_paths || !search_paths->object) return {};
+
+    std::vector<std::filesystem::path> resolved;
+    const auto install_root = game_root.parent_path();
+    for (const auto& entry : search_paths->children) {
+        std::string path_id = entry.key;
+        std::transform(path_id.begin(), path_id.end(), path_id.begin(),
+                       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        if (entry.object || (path_id.find("game") == std::string::npos && path_id.find("mod") == std::string::npos))
+            continue;
+
+        auto value = entry.value;
+        std::string lowercase = value;
+        std::transform(lowercase.begin(), lowercase.end(), lowercase.begin(),
+                       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        auto base = install_root;
+        constexpr std::string_view gameinfo_token = "|gameinfo_path|";
+        constexpr std::string_view source_token = "|all_source_engine_paths|";
+        if (lowercase.starts_with(gameinfo_token)) {
+            value.erase(0, gameinfo_token.size());
+            base = game_root;
+        } else if (lowercase.starts_with(source_token)) {
+            value.erase(0, source_token.size());
+        } else if (lowercase.starts_with("|appid_")) {
+            const auto token_end = value.find('|', 1);
+            if (token_end == std::string::npos) continue;
+            value.erase(0, token_end + 1);
+        }
+        std::filesystem::path candidate(value);
+        if (candidate.is_relative()) candidate = base / candidate;
+
+        if (candidate.string().find('*') != std::string::npos) {
+            const auto parent = candidate.parent_path();
+            std::error_code error;
+            if (!std::filesystem::is_directory(parent, error) || error) continue;
+            for (std::filesystem::directory_iterator item(parent, error), end; !error && item != end; item.increment(error)) {
+                if (std::filesystem::is_directory(item->path(), error) && !error)
+                    resolved.push_back(item->path());
+                error.clear();
+            }
+            continue;
+        }
+        auto extension = candidate.extension().string();
+        std::transform(extension.begin(), extension.end(), extension.begin(),
+                       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        if (extension == ".vpk") candidate = candidate.parent_path();
+        std::error_code error;
+        if (std::filesystem::is_directory(candidate, error) && !error) resolved.push_back(std::move(candidate));
+    }
+    return resolved;
+}
 } // namespace
 
 void GameFileSystem::mount_bsp_pakfile(std::span<const std::uint8_t> bytes) {
@@ -107,6 +180,21 @@ void GameFileSystem::mount_game_directory(const std::filesystem::path& root) {
     if (error || !std::filesystem::is_directory(canonical_root))
         throw std::runtime_error("game mount is not a readable directory: " + root.string());
 
+    std::vector<std::filesystem::path> directories{canonical_root};
+    std::vector<std::filesystem::path> search_paths;
+    try { search_paths = resolve_game_search_paths(canonical_root); }
+    catch (const std::exception&) { /* Keep the primary game mount usable if gameinfo is malformed. */ }
+    std::unordered_set<std::string> mounted{canonical_root.string()};
+    for (const auto& search_path : search_paths) {
+        error.clear();
+        const auto canonical = std::filesystem::weakly_canonical(search_path, error);
+        if (!error && mounted.insert(canonical.string()).second) directories.push_back(canonical);
+    }
+    for (const auto& directory : directories) mount_game_directory_single(directory);
+}
+
+void GameFileSystem::mount_game_directory_single(const std::filesystem::path& canonical_root) {
+    std::error_code error;
     Mount mount;
     mount.info.root = canonical_root;
     std::vector<std::filesystem::path> archives;
@@ -115,7 +203,10 @@ void GameFileSystem::mount_game_directory(const std::filesystem::path& root) {
         if (error) { error.clear(); continue; }
         if (!regular_file) continue;
         const auto filename = item->path().filename().string();
-        if (filename.size() < 8 || !filename.ends_with("_dir.vpk")) continue;
+        std::string lowercase_filename = filename;
+        std::transform(lowercase_filename.begin(), lowercase_filename.end(), lowercase_filename.begin(),
+                       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        if (lowercase_filename.size() < 8 || !lowercase_filename.ends_with("_dir.vpk")) continue;
         const auto archive_path = std::filesystem::weakly_canonical(item->path(), error);
         if (error) { error.clear(); continue; }
         if (is_within(archive_path, canonical_root)) archives.push_back(archive_path);

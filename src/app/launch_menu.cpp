@@ -18,7 +18,6 @@
 #include <string_view>
 #include <span>
 #include <system_error>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -197,91 +196,6 @@ std::optional<std::filesystem::path> find_game_directory(const std::filesystem::
         if (std::filesystem::is_regular_file(child / "gameinfo.txt", error) && !error) return child;
     }
     return std::nullopt;
-}
-
-const libresource::material::KeyValue* find_key(
-    const std::vector<libresource::material::KeyValue>& entries, std::string_view wanted) {
-    for (const auto& entry : entries) {
-        std::string key = entry.key;
-        std::transform(key.begin(), key.end(), key.begin(),
-                       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-        if (key == wanted) return &entry;
-        if (entry.object) {
-            if (const auto* found = find_key(entry.children, wanted)) return found;
-        }
-    }
-    return nullptr;
-}
-
-std::vector<std::filesystem::path> resolve_game_search_paths(
-    const std::filesystem::path& game_root, const libresource::filesystem::GameFileSystem& files) {
-    const auto gameinfo = files.read("gameinfo.txt");
-    if (!gameinfo) return {};
-    const std::string source(gameinfo->begin(), gameinfo->end());
-    const auto parsed = libresource::material::KeyValues::parse(source);
-    const auto* search_paths = find_key(parsed.entries(), "searchpaths");
-    if (!search_paths || !search_paths->object) return {};
-
-    const auto install_root = game_root.parent_path();
-    std::vector<std::filesystem::path> resolved;
-    for (const auto& entry : search_paths->children) {
-        std::string path_id = entry.key;
-        std::transform(path_id.begin(), path_id.end(), path_id.begin(),
-                       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-        if (entry.object || (path_id.find("game") == std::string::npos && path_id.find("mod") == std::string::npos))
-            continue;
-
-        auto value = entry.value;
-        std::string lowercase = value;
-        std::transform(lowercase.begin(), lowercase.end(), lowercase.begin(),
-                       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-        std::filesystem::path base = install_root;
-        constexpr std::string_view gameinfo_token = "|gameinfo_path|";
-        constexpr std::string_view source_token = "|all_source_engine_paths|";
-        if (lowercase.starts_with(gameinfo_token)) {
-            value.erase(0, gameinfo_token.size());
-            base = game_root;
-        } else if (lowercase.starts_with(source_token)) {
-            value.erase(0, source_token.size());
-        } else if (lowercase.starts_with("|appid_")) {
-            const auto token_end = value.find('|', 1);
-            if (token_end == std::string::npos) continue;
-            value.erase(0, token_end + 1);
-        }
-        std::filesystem::path candidate(value);
-        if (candidate.is_relative()) candidate = base / candidate;
-
-        const auto wildcard = candidate.string().find('*');
-        if (wildcard != std::string::npos) {
-            const auto wildcard_path = std::filesystem::path(candidate.string());
-            const auto parent = wildcard_path.parent_path();
-            std::error_code error;
-            if (!std::filesystem::is_directory(parent, error) || error) continue;
-            for (std::filesystem::directory_iterator item(parent, error), end; !error && item != end; item.increment(error)) {
-                if (std::filesystem::is_directory(item->path(), error) && !error)
-                    resolved.push_back(item->path());
-                error.clear();
-            }
-            continue;
-        }
-        if (candidate.extension() == ".vpk") candidate = candidate.parent_path();
-        std::error_code error;
-        if (std::filesystem::is_directory(candidate, error) && !error) resolved.push_back(std::move(candidate));
-    }
-    return resolved;
-}
-
-void mount_game_search_paths(const std::filesystem::path& game_root,
-                             libresource::filesystem::GameFileSystem& files) {
-    std::unordered_set<std::string> mounted;
-    std::error_code error;
-    mounted.insert(std::filesystem::weakly_canonical(game_root, error).string());
-    for (const auto& path : resolve_game_search_paths(game_root, files)) {
-        error.clear();
-        const auto canonical = std::filesystem::weakly_canonical(path, error);
-        if (error || !mounted.insert(canonical.string()).second) continue;
-        files.mount_game_directory(canonical);
-    }
 }
 
 void find_game_name(const std::vector<libresource::material::KeyValue>& entries, std::string& name) {
@@ -534,10 +448,6 @@ int launch_menu(const std::filesystem::path& requested_path) {
     }
     libresource::filesystem::GameFileSystem files;
     files.mount_game_directory(*game_root);
-    try { mount_game_search_paths(*game_root, files); }
-    catch (const std::exception& error) {
-        std::cerr << "warning: could not mount all gameinfo search paths: " << error.what() << '\n';
-    }
     std::string game_name = "Source game";
     if (const auto gameinfo = files.read("gameinfo.txt")) {
         const std::string text(gameinfo->begin(), gameinfo->end());
