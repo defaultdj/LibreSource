@@ -64,19 +64,31 @@ std::string normalize_material_script_path(std::string path) {
     return "materials/" + path + ".vmt";
 }
 
+class VmtDocumentCache {
+public:
+    const material::KeyValues& read(filesystem::GameFileSystem& game_files, const std::string& path) {
+        const auto normalized_path = normalize_material_script_path(path);
+        const auto key = lower_ascii(normalized_path);
+        if (const auto found = documents_.find(key); found != documents_.end()) return found->second;
+        const auto bytes = game_files.read(normalized_path);
+        if (!bytes) throw std::runtime_error("VMT is missing: " + normalized_path);
+        std::string source(bytes->begin(), bytes->end());
+        if (const auto nul = source.find('\0'); nul != std::string::npos) source.resize(nul);
+        return documents_.emplace(key, material::KeyValues::parse(source)).first->second;
+    }
+private:
+    std::unordered_map<std::string, material::KeyValues> documents_;
+};
+
 std::optional<std::string> find_vmt_diffuse_path(
-    filesystem::GameFileSystem& game_files, const std::string& vmt_path,
+    filesystem::GameFileSystem& game_files, VmtDocumentCache& cache, const std::string& vmt_path,
     std::unordered_set<std::string>& visited, unsigned depth,
     std::string* no_texture_reason) {
     if (depth > 16) throw std::runtime_error("VMT include nesting exceeds 16 levels");
     const auto normalized_path = normalize_material_script_path(vmt_path);
     if (!visited.insert(lower_ascii(normalized_path)).second)
         throw std::runtime_error("cyclic VMT include: " + normalized_path);
-    const auto vmt_bytes = game_files.read(normalized_path);
-    if (!vmt_bytes) throw std::runtime_error("VMT is missing: " + normalized_path);
-    std::string source(vmt_bytes->begin(), vmt_bytes->end());
-    if (const auto nul = source.find('\0'); nul != std::string::npos) source.resize(nul);
-    const auto parsed = material::KeyValues::parse(source);
+    const auto& parsed = cache.read(game_files, normalized_path);
     auto base_texture = parsed.base_texture();
     if (base_texture.empty()) {
         const auto* secondary_texture = parsed.find("$basetexture2");
@@ -90,40 +102,33 @@ std::optional<std::string> find_vmt_diffuse_path(
             *no_texture_reason = "Water shader (reflection/refraction; diffuse water rendering unsupported)";
         return std::nullopt;
     }
-    return find_vmt_diffuse_path(game_files, include->value, visited, depth + 1, no_texture_reason);
+    return find_vmt_diffuse_path(game_files, cache, include->value, visited, depth + 1, no_texture_reason);
 }
 
 std::string find_vmt_shader_name(
-    filesystem::GameFileSystem& game_files, const std::string& vmt_path,
+    filesystem::GameFileSystem& game_files, VmtDocumentCache& cache, const std::string& vmt_path,
     std::unordered_set<std::string>& visited, unsigned depth) {
     if (depth > 16) throw std::runtime_error("VMT include nesting exceeds 16 levels");
     const auto normalized_path = normalize_material_script_path(vmt_path);
     if (!visited.insert(lower_ascii(normalized_path)).second)
         throw std::runtime_error("cyclic VMT include: " + normalized_path);
-    const auto vmt_bytes = game_files.read(normalized_path);
-    if (!vmt_bytes) throw std::runtime_error("VMT is missing: " + normalized_path);
-    std::string source(vmt_bytes->begin(), vmt_bytes->end());
-    if (const auto nul = source.find('\0'); nul != std::string::npos) source.resize(nul);
-    const auto parsed = material::KeyValues::parse(source);
+    const auto& parsed = cache.read(game_files, normalized_path);
     const auto shader = lower_ascii(parsed.shader_name());
     if (shader != "patch") return shader;
     const auto* include = parsed.find("include");
     if (!include || include->is_object() || include->value.empty()) return shader;
-    return find_vmt_shader_name(game_files, include->value, visited, depth + 1);
+    return find_vmt_shader_name(game_files, cache, include->value, visited, depth + 1);
 }
 
 std::optional<std::string> find_vmt_scalar_property(
-    filesystem::GameFileSystem& game_files, const std::string& vmt_path, const std::string& property_name,
+    filesystem::GameFileSystem& game_files, VmtDocumentCache& cache,
+    const std::string& vmt_path, const std::string& property_name,
     std::unordered_set<std::string>& visited, unsigned depth) {
     if (depth > 16) throw std::runtime_error("VMT include nesting exceeds 16 levels");
     const auto normalized_path = normalize_material_script_path(vmt_path);
     if (!visited.insert(lower_ascii(normalized_path)).second)
         throw std::runtime_error("cyclic VMT include: " + normalized_path);
-    const auto vmt_bytes = game_files.read(normalized_path);
-    if (!vmt_bytes) throw std::runtime_error("VMT is missing: " + normalized_path);
-    std::string source(vmt_bytes->begin(), vmt_bytes->end());
-    if (const auto nul = source.find('\0'); nul != std::string::npos) source.resize(nul);
-    const auto parsed = material::KeyValues::parse(source);
+    const auto& parsed = cache.read(game_files, normalized_path);
     const auto* replacements = parsed.find("replace");
     if (replacements && replacements->is_object()) {
         const auto normalized_property = lower_ascii(property_name);
@@ -136,31 +141,28 @@ std::optional<std::string> find_vmt_scalar_property(
         property && !property->is_object() && !property->value.empty()) return property->value;
     const auto* include = parsed.find("include");
     if (!include || include->is_object() || include->value.empty()) return std::nullopt;
-    return find_vmt_scalar_property(game_files, include->value, property_name, visited, depth + 1);
+    return find_vmt_scalar_property(game_files, cache, include->value, property_name, visited, depth + 1);
 }
 
 std::optional<std::string> find_vmt_secondary_texture_path(
-    filesystem::GameFileSystem& game_files, const std::string& vmt_path,
+    filesystem::GameFileSystem& game_files, VmtDocumentCache& cache, const std::string& vmt_path,
     std::unordered_set<std::string>& visited, unsigned depth) {
     if (depth > 16) throw std::runtime_error("VMT include nesting exceeds 16 levels");
     const auto normalized_path = normalize_material_script_path(vmt_path);
     if (!visited.insert(lower_ascii(normalized_path)).second)
         throw std::runtime_error("cyclic VMT include: " + normalized_path);
-    const auto vmt_bytes = game_files.read(normalized_path);
-    if (!vmt_bytes) throw std::runtime_error("VMT is missing: " + normalized_path);
-    std::string source(vmt_bytes->begin(), vmt_bytes->end());
-    if (const auto nul = source.find('\0'); nul != std::string::npos) source.resize(nul);
-    const auto parsed = material::KeyValues::parse(source);
+    const auto& parsed = cache.read(game_files, normalized_path);
     if (const auto* texture = parsed.find("$basetexture2"); texture && !texture->is_object() && !texture->value.empty())
         return texture->value;
     const auto* include = parsed.find("include");
     if (!include || include->is_object() || include->value.empty()) return std::nullopt;
-    return find_vmt_secondary_texture_path(game_files, include->value, visited, depth + 1);
+    return find_vmt_secondary_texture_path(game_files, cache, include->value, visited, depth + 1);
 }
 
 std::optional<texture::RgbaTexture> load_vtf_texture_path(
     filesystem::GameFileSystem& game_files, std::string base_texture,
-    std::string* no_texture_reason, std::string* resolved_vtf_path) {
+    std::string* no_texture_reason, std::string* resolved_vtf_path,
+    std::uint32_t max_decoded_dimension = 0) {
     std::replace(base_texture.begin(), base_texture.end(), '\\', '/');
     auto lowercase = lower_ascii(base_texture);
     if (lowercase.starts_with("materials/")) {
@@ -176,29 +178,32 @@ std::optional<texture::RgbaTexture> load_vtf_texture_path(
     if (resolved_vtf_path) *resolved_vtf_path = vtf_path;
     const auto vtf_bytes = game_files.read(vtf_path);
     if (!vtf_bytes) throw std::runtime_error("VTF is missing: " + vtf_path);
-    return texture::decode_vtf(*vtf_bytes);
+    return texture::decode_vtf(*vtf_bytes, max_decoded_dimension);
 }
 
 std::optional<texture::RgbaTexture> load_vmt_base_texture(
-    filesystem::GameFileSystem& game_files, const std::string& vmt_path,
-    std::string* no_texture_reason = nullptr, std::string* resolved_vtf_path = nullptr) {
+    filesystem::GameFileSystem& game_files, VmtDocumentCache& cache, const std::string& vmt_path,
+    std::string* no_texture_reason = nullptr, std::string* resolved_vtf_path = nullptr,
+    std::uint32_t max_decoded_dimension = 0) {
     std::unordered_set<std::string> visited;
-    const auto base_texture_path = find_vmt_diffuse_path(game_files, vmt_path, visited, 0, no_texture_reason);
+    const auto base_texture_path = find_vmt_diffuse_path(game_files, cache, vmt_path, visited, 0, no_texture_reason);
     if (!base_texture_path) {
         if (no_texture_reason && no_texture_reason->empty())
             *no_texture_reason = "VMT/Patch chain has no base texture";
         return std::nullopt;
     }
-    return load_vtf_texture_path(game_files, *base_texture_path, no_texture_reason, resolved_vtf_path);
+    return load_vtf_texture_path(game_files, *base_texture_path, no_texture_reason,
+                                 resolved_vtf_path, max_decoded_dimension);
 }
 
 std::optional<texture::RgbaTexture> load_vmt_base_texture2(
-    filesystem::GameFileSystem& game_files, const std::string& vmt_path,
-    std::string* resolved_vtf_path = nullptr) {
+    filesystem::GameFileSystem& game_files, VmtDocumentCache& cache, const std::string& vmt_path,
+    std::string* resolved_vtf_path = nullptr, std::uint32_t max_decoded_dimension = 0) {
     std::unordered_set<std::string> visited;
-    const auto base_texture_path = find_vmt_secondary_texture_path(game_files, vmt_path, visited, 0);
+    const auto base_texture_path = find_vmt_secondary_texture_path(game_files, cache, vmt_path, visited, 0);
     if (!base_texture_path) return std::nullopt;
-    return load_vtf_texture_path(game_files, *base_texture_path, nullptr, resolved_vtf_path);
+    return load_vtf_texture_path(game_files, *base_texture_path, nullptr,
+                                 resolved_vtf_path, max_decoded_dimension);
 }
 
 struct MaterialRenderSettings {
@@ -208,23 +213,23 @@ struct MaterialRenderSettings {
 };
 
 MaterialRenderSettings load_vmt_render_settings(
-    filesystem::GameFileSystem& game_files, const std::string& vmt_path) {
+    filesystem::GameFileSystem& game_files, VmtDocumentCache& cache, const std::string& vmt_path) {
     MaterialRenderSettings settings;
     std::unordered_set<std::string> visited;
-    const auto shader = find_vmt_shader_name(game_files, vmt_path, visited, 0);
+    const auto shader = find_vmt_shader_name(game_files, cache, vmt_path, visited, 0);
     if (shader == "unlitgeneric") settings.alpha_test_reference = 0.7F;
     visited.clear();
-    if (const auto value = find_vmt_scalar_property(game_files, vmt_path, "$alphatest", visited, 0)) {
+    if (const auto value = find_vmt_scalar_property(game_files, cache, vmt_path, "$alphatest", visited, 0)) {
         const auto normalized = lower_ascii(*value);
         settings.alpha_test = normalized == "1" || normalized == "true" || normalized == "yes";
     }
     visited.clear();
-    if (const auto value = find_vmt_scalar_property(game_files, vmt_path, "$translucent", visited, 0)) {
+    if (const auto value = find_vmt_scalar_property(game_files, cache, vmt_path, "$translucent", visited, 0)) {
         const auto normalized = lower_ascii(*value);
         settings.translucent = normalized == "1" || normalized == "true" || normalized == "yes";
     }
     visited.clear();
-    if (const auto value = find_vmt_scalar_property(game_files, vmt_path, "$alphatestreference", visited, 0)) {
+    if (const auto value = find_vmt_scalar_property(game_files, cache, vmt_path, "$alphatestreference", visited, 0)) {
         std::size_t parsed_chars = 0;
         const float reference = std::stof(*value, &parsed_chars);
         if (parsed_chars != value->size() || !std::isfinite(reference) || reference < 0.0F || reference > 1.0F)
@@ -455,6 +460,7 @@ SceneMaterialTextures load_scene_material_texture_sets(
     }
     std::vector<std::string> untextured_details;
     std::vector<std::pair<std::size_t, std::string>> textured_details;
+    VmtDocumentCache vmt_cache;
     for (std::size_t material_index = 0; material_index < scene.materials.size(); ++material_index) {
         if (progress) progress(material_index + 1, scene.materials.size());
         const auto& material_slot = scene.materials[material_index];
@@ -462,7 +468,7 @@ SceneMaterialTextures load_scene_material_texture_sets(
             std::to_string(triangle_counts[material_index]) + " triangles]";
         MaterialRenderSettings render_settings;
         if (!material_slot.vmt_path.empty()) {
-            try { render_settings = load_vmt_render_settings(game_files, material_slot.vmt_path); }
+            try { render_settings = load_vmt_render_settings(game_files, vmt_cache, material_slot.vmt_path); }
             catch (const std::exception& error) {
                 std::cerr << "warning: " << material_slot.name << " alpha-test settings: " << error.what()
                           << " (using opaque fallback)\n";
@@ -483,16 +489,18 @@ SceneMaterialTextures load_scene_material_texture_sets(
         try {
             std::string no_texture_reason;
             std::string resolved_vtf_path;
-            auto image = load_vmt_base_texture(game_files, material_slot.vmt_path,
-                                               &no_texture_reason, &resolved_vtf_path);
+            constexpr std::uint32_t preview_texture_max_dimension = 1024;
+            auto image = load_vmt_base_texture(game_files, vmt_cache, material_slot.vmt_path,
+                                               &no_texture_reason, &resolved_vtf_path,
+                                               preview_texture_max_dimension);
             if (image) {
                 images.push_back(std::move(*image));
                 ++textured_count;
                 std::string resolved_secondary_path;
                 std::optional<texture::RgbaTexture> secondary;
                 try {
-                    secondary = load_vmt_base_texture2(game_files, material_slot.vmt_path,
-                                                       &resolved_secondary_path);
+                    secondary = load_vmt_base_texture2(game_files, vmt_cache, material_slot.vmt_path,
+                                                       &resolved_secondary_path, preview_texture_max_dimension);
                 } catch (const std::exception& error) {
                     std::cerr << "warning: " << material_slot.name << " secondary texture: "
                               << error.what() << " (using base texture for both layers)\n";
@@ -565,9 +573,10 @@ std::size_t export_textured_scene_obj(const bsp::TriangleMesh& world, const std:
     const auto texture_directory = output_path.parent_path() / (output_path.stem().string() + "_textures");
     std::unordered_map<std::string, std::string> diffuse_texture_files;
     std::size_t texture_index = 0;
+    VmtDocumentCache vmt_cache;
     for (const auto& vmt_path : material_paths) {
         try {
-            const auto image = load_vmt_base_texture(game_files, vmt_path);
+            const auto image = load_vmt_base_texture(game_files, vmt_cache, vmt_path);
             if (!image) continue;
             std::filesystem::create_directories(texture_directory);
             const auto filename = "texture_" + std::to_string(texture_index++) + ".ppm";

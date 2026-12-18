@@ -73,6 +73,9 @@ int main() {
         mip_file.insert(mip_file.end(), 8U * 8U * 4U, 0x42); // top mip
         const auto mip = libresource::texture::decode_vtf(mip_file);
         require(mip.pixels.front() == 0x42, "VTF mip ordering was not handled");
+        const auto preview_mip = libresource::texture::decode_vtf(mip_file, 4);
+        require(preview_mip.width == 4 && preview_mip.height == 4 && preview_mip.pixels.front() == 0xee,
+                "VTF preview decode did not select the largest mip under its dimension limit");
 
         auto animated_legacy = header(1, 1, 0);
         set16(animated_legacy, 24, 2);
