@@ -68,6 +68,22 @@ int main() {
         const auto mip = libresource::texture::decode_vtf(mip_file);
         require(mip.pixels.front() == 0x42, "VTF mip ordering was not handled");
 
+        auto animated_legacy = header(1, 1, 0);
+        set16(animated_legacy, 24, 2);
+        animated_legacy.insert(animated_legacy.end(), {255, 0, 0, 255, 0, 255, 0, 255});
+        const auto first_legacy_frame = libresource::texture::decode_vtf(animated_legacy);
+        require(first_legacy_frame.pixels == std::vector<std::uint8_t>({255, 0, 0, 255}),
+                "legacy animated VTF did not decode its first frame");
+
+        auto resource_vtf = header(1, 1, 0);
+        resource_vtf.resize(88);
+        set32(resource_vtf, 8, 3); set32(resource_vtf, 12, 88); set16(resource_vtf, 24, 2);
+        set32(resource_vtf, 68, 1); set32(resource_vtf, 80, 0x30); set32(resource_vtf, 84, 88);
+        resource_vtf.insert(resource_vtf.end(), {0, 0, 255, 255, 255, 0, 0, 255});
+        const auto first_resource_frame = libresource::texture::decode_vtf(resource_vtf);
+        require(first_resource_frame.pixels == std::vector<std::uint8_t>({0, 0, 255, 255}),
+                "VTF 7.3 resource dictionary or first-frame selection failed");
+
         auto invalid = rgba_file;
         invalid[0] = 'X';
         bool rejected = false;

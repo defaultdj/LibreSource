@@ -14,9 +14,9 @@ struct RgbaTexture {
     std::vector<std::uint8_t> pixels;
 };
 
-// Decodes the common Source VTF v7.0-7.2 2D image formats used by base
-// textures. Animated, cubemap, volume, palette and resource-dictionary VTFs
-// are intentionally rejected instead of being guessed.
+// Decodes common Source VTF v7.0-7.4 2D base-texture formats. For animated
+// textures, frame zero is used. Cubemaps, volumes and unsupported pixel formats
+// are rejected instead of being guessed.
 [[nodiscard]] RgbaTexture decode_vtf(std::span<const std::uint8_t> bytes);
 [[nodiscard]] std::string_view vtf_format_name(std::int32_t format) noexcept;
 

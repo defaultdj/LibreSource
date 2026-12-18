@@ -167,8 +167,10 @@ RgbaTexture decode_vtf(std::span<const std::uint8_t> bytes) {
         throw std::runtime_error("invalid VTF signature");
     const auto major = u32(bytes, 4), minor = u32(bytes, 8);
     const auto header_size = u32(bytes, 12);
-    if (major != 7 || minor > 2) throw std::runtime_error("only VTF versions 7.0 through 7.2 are supported");
-    if (header_size > bytes.size() || header_size < 63) throw std::runtime_error("invalid VTF header size");
+    if (major != 7 || minor > 4) throw std::runtime_error("only VTF versions 7.0 through 7.4 are supported");
+    if (header_size > bytes.size() || header_size < (minor >= 3 ? 80U : 63U))
+        throw std::runtime_error("invalid VTF header size");
+    require_range(bytes, 0, header_size, "header");
     const auto width = u16(bytes, 16), height = u16(bytes, 18);
     const auto flags = u32(bytes, 20);
     const auto frames = u16(bytes, 24);
@@ -177,24 +179,53 @@ RgbaTexture decode_vtf(std::span<const std::uint8_t> bytes) {
     const auto low_format = i32(bytes, 57);
     const auto low_width = bytes[61], low_height = bytes[62];
     const auto depth = minor >= 2 ? u16(bytes, 63) : 1;
-    if (minor >= 2 && header_size < 65) throw std::runtime_error("VTF 7.2 header is too short for depth field");
-    if (width == 0 || height == 0 || frames != 1 || depth != 1 || (flags & kEnvMapFlag) != 0)
-        throw std::runtime_error("VTF decoder currently supports only single-frame 2D textures");
+    if (minor >= 2 && header_size < 65) throw std::runtime_error("VTF 7.2+ header is too short for depth field");
+    if (width == 0 || height == 0 || frames == 0 || depth != 1 || (flags & kEnvMapFlag) != 0)
+        throw std::runtime_error("VTF decoder currently supports 2D non-cubemap textures");
     if (mip_count == 0 || mip_count > 16) throw std::runtime_error("invalid VTF mip count");
     if (static_cast<std::uint64_t>(width) * height > kMaxDecodedPixels)
         throw std::runtime_error("VTF texture exceeds the decoded pixel limit");
 
     std::size_t data_offset = header_size;
-    if (low_format != -1) {
-        if (low_width == 0 || low_height == 0) throw std::runtime_error("VTF low-resolution image has zero dimensions");
-        const auto low_size = image_size(low_width, low_height, low_format);
-        require_range(bytes, data_offset, low_size, "low-resolution image");
-        data_offset += low_size;
+    if (minor < 3) {
+        if (low_format != -1) {
+            if (low_width == 0 || low_height == 0) throw std::runtime_error("VTF low-resolution image has zero dimensions");
+            const auto low_size = image_size(low_width, low_height, low_format);
+            require_range(bytes, data_offset, low_size, "low-resolution image");
+            data_offset += low_size;
+        }
+    } else {
+        constexpr std::size_t resource_offset = 80;
+        constexpr std::uint32_t high_res_resource = 0x00000030U;
+        constexpr std::uint32_t no_data_chunk = 0x02000000U;
+        const auto resource_count = u32(bytes, 68);
+        if (resource_count > 32) throw std::runtime_error("VTF resource dictionary exceeds 32 entries");
+        const auto resources_size = static_cast<std::size_t>(resource_count) * 8;
+        require_range(bytes, resource_offset, resources_size, "resource dictionary");
+        if (resource_offset + resources_size > header_size)
+            throw std::runtime_error("VTF resource dictionary exceeds its declared header");
+        bool found_high_res = false;
+        for (std::uint32_t i = 0; i < resource_count; ++i) {
+            const auto entry_offset = resource_offset + static_cast<std::size_t>(i) * 8;
+            const auto type = u32(bytes, entry_offset);
+            if ((type & 0x00ffffffU) != high_res_resource) continue;
+            if ((type & no_data_chunk) != 0) throw std::runtime_error("VTF high-resolution image has no data chunk");
+            data_offset = u32(bytes, entry_offset + 4);
+            found_high_res = true;
+            break;
+        }
+        if (!found_high_res) throw std::runtime_error("VTF resource dictionary has no high-resolution image");
+        if (data_offset < header_size) throw std::runtime_error("VTF high-resolution image overlaps its header");
     }
+
     for (int mip = static_cast<int>(mip_count) - 1; mip > 0; --mip) {
         const auto mip_width = std::max<std::uint32_t>(1, width >> mip);
         const auto mip_height = std::max<std::uint32_t>(1, height >> mip);
-        const auto size = image_size(mip_width, mip_height, high_format);
+        const auto one_frame_size = image_size(mip_width, mip_height, high_format);
+        const auto all_frames_size = static_cast<std::uint64_t>(one_frame_size) * frames;
+        if (all_frames_size > std::numeric_limits<std::size_t>::max())
+            throw std::runtime_error("VTF mip payload is too large");
+        const auto size = static_cast<std::size_t>(all_frames_size);
         require_range(bytes, data_offset, size, "mip image");
         data_offset += size;
     }
@@ -202,6 +233,7 @@ RgbaTexture decode_vtf(std::span<const std::uint8_t> bytes) {
     require_range(bytes, data_offset, top_size, "high-resolution image");
     RgbaTexture texture{width, height, high_format,
         std::vector<std::uint8_t>(static_cast<std::size_t>(width) * height * 4)};
+    // The first frame is sufficient for static map previews; subsequent frames are skipped.
     decode_pixels(bytes.subspan(data_offset, top_size), width, height, high_format, texture.pixels);
     return texture;
 }
