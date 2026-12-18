@@ -324,12 +324,22 @@ std::vector<texture::RgbaTexture> load_scene_material_textures(
     std::size_t textured_count = 0;
     std::size_t untextured_count = 0;
     std::size_t decode_fallback_count = 0;
+    std::vector<std::size_t> face_counts(scene.materials.size(), 0);
+    std::vector<std::size_t> triangle_counts(scene.materials.size(), 0);
+    for (const auto& face : scene.faces) {
+        if (face.material_index >= scene.materials.size()) continue;
+        ++face_counts[face.material_index];
+        triangle_counts[face.material_index] += face.index_count / 3;
+    }
     std::vector<std::string> untextured_details;
-    for (const auto& material_slot : scene.materials) {
+    for (std::size_t material_index = 0; material_index < scene.materials.size(); ++material_index) {
+        const auto& material_slot = scene.materials[material_index];
+        const auto usage = " [" + std::to_string(face_counts[material_index]) + " faces, " +
+            std::to_string(triangle_counts[material_index]) + " triangles]";
         if (material_slot.vmt_path.empty()) {
             images.push_back(texture::RgbaTexture{1, 1, 0, {255, 255, 255, 255}});
             ++untextured_count;
-            untextured_details.push_back(material_slot.name + " (no VMT path)");
+            untextured_details.push_back(material_slot.name + " (no VMT path)" + usage);
             continue;
         }
         try {
@@ -341,7 +351,7 @@ std::vector<texture::RgbaTexture> load_scene_material_textures(
             } else {
                 images.push_back(texture::RgbaTexture{1, 1, 0, {255, 255, 255, 255}});
                 ++untextured_count;
-                untextured_details.push_back(material_slot.name + " (" + no_texture_reason + ")");
+                untextured_details.push_back(material_slot.name + " (" + no_texture_reason + ")" + usage);
             }
         } catch (const std::exception& error) {
             std::cerr << "warning: " << material_slot.name << ": " << error.what() << " (using magenta fallback)\n";
@@ -349,8 +359,8 @@ std::vector<texture::RgbaTexture> load_scene_material_textures(
             ++decode_fallback_count;
         }
     }
-    std::cerr << "info: loaded " << textured_count << '/' << scene.materials.size()
-              << " diffuse textures; " << untextured_count << " materials have none"
+    std::cerr << "info: decoded " << textured_count << '/' << scene.materials.size()
+              << " VMT diffuse textures (material slots, not surface coverage); " << untextured_count << " materials have none"
               << " (white/vertex-light fallback), " << decode_fallback_count
               << " used magenta fallback\n";
     constexpr std::size_t max_untextured_details = 12;
