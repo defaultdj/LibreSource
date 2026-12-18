@@ -163,6 +163,24 @@ int main() {
     assert(render_textures.size() == 1 && render_textures[0].width == 1 && render_textures[0].height == 1);
     assert(render_textures[0].pixels[0] == 255 && render_textures[0].pixels[1] == 0 &&
            render_textures[0].pixels[2] == 0 && render_textures[0].pixels[3] == 255);
+    { std::ofstream vmt(dir / "materials/models/test/no_diffuse.vmt");
+      vmt << R"(LightmappedGeneric { "$surfaceprop" "concrete" })"; }
+    { std::ofstream vmt(dir / "materials/models/test/render_target.vmt");
+      vmt << R"(VertexLitGeneric { "$basetexture" "_rt_Camera" })"; }
+    { std::ofstream vmt(dir / "materials/models/test/secondary.vmt");
+      vmt << R"(WorldVertexTransition { "$basetexture2" "models/test/red" })"; }
+    libresource::bsp::TriangleMesh untextured_mesh;
+    untextured_mesh.materials = {{"no_vmt", ""}, {"no_diffuse", "materials/models/test/no_diffuse.vmt"},
+                                 {"render_target", "materials/models/test/render_target.vmt"}};
+    const auto fallback_textures = libresource::model::load_scene_material_textures(untextured_mesh, game_files);
+    assert(fallback_textures.size() == 3);
+    for (const auto& image : fallback_textures)
+        assert(image.pixels == std::vector<std::uint8_t>({255, 255, 255, 255}));
+    libresource::bsp::TriangleMesh secondary_mesh;
+    secondary_mesh.materials.push_back({"secondary", "materials/models/test/secondary.vmt"});
+    const auto secondary_texture = libresource::model::load_scene_material_textures(secondary_mesh, game_files);
+    assert(secondary_texture.size() == 1 && secondary_texture[0].pixels[0] == 255 &&
+           secondary_texture[0].pixels[1] == 0 && secondary_texture[0].pixels[2] == 0);
     const auto textured_scene_path = dir / "textured_scene.obj";
     const auto texture_count = libresource::model::export_textured_scene_obj(empty_world, {placed}, game_files,
                                                                               textured_scene_path);

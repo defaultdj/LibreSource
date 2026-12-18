@@ -13,6 +13,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <unordered_map>
@@ -48,19 +49,25 @@ std::string model_material_id(const Mesh& mesh) {
     return "mdl_" + safe_name(mesh.material_name.empty() ? "unassigned" : mesh.material_name);
 }
 
-texture::RgbaTexture load_vmt_base_texture(filesystem::GameFileSystem& game_files, const std::string& vmt_path) {
+std::optional<texture::RgbaTexture> load_vmt_base_texture(
+    filesystem::GameFileSystem& game_files, const std::string& vmt_path) {
     const auto vmt_bytes = game_files.read(vmt_path);
     if (!vmt_bytes) throw std::runtime_error("VMT is missing: " + vmt_path);
     std::string source(vmt_bytes->begin(), vmt_bytes->end());
     if (const auto nul = source.find('\0'); nul != std::string::npos) source.resize(nul);
     const auto material = material::KeyValues::parse(source);
     auto base_texture = material.base_texture();
-    if (base_texture.empty()) throw std::runtime_error("VMT has no $basetexture");
+    if (base_texture.empty()) {
+        const auto* secondary_texture = material.find("$basetexture2");
+        if (secondary_texture && !secondary_texture->is_object()) base_texture = secondary_texture->value;
+    }
+    if (base_texture.empty()) return std::nullopt;
     std::replace(base_texture.begin(), base_texture.end(), '\\', '/');
     if (base_texture.starts_with("materials/")) base_texture.erase(0, 10);
     std::string lowercase = base_texture;
     std::transform(lowercase.begin(), lowercase.end(), lowercase.begin(),
                    [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    if (lowercase.starts_with("_rt_")) return std::nullopt;
     if (lowercase.ends_with(".vtf")) base_texture.resize(base_texture.size() - 4);
     const auto vtf_path = "materials/" + base_texture + ".vtf";
     const auto vtf_bytes = game_files.read(vtf_path);
@@ -268,15 +275,28 @@ std::vector<texture::RgbaTexture> load_scene_material_textures(
     const bsp::TriangleMesh& scene, filesystem::GameFileSystem& game_files) {
     std::vector<texture::RgbaTexture> images;
     images.reserve(scene.materials.size());
+    std::size_t untextured_count = 0;
     for (const auto& material_slot : scene.materials) {
+        if (material_slot.vmt_path.empty()) {
+            images.push_back(texture::RgbaTexture{1, 1, 0, {255, 255, 255, 255}});
+            ++untextured_count;
+            continue;
+        }
         try {
-            if (material_slot.vmt_path.empty()) throw std::runtime_error("material has no VMT path");
-            images.push_back(load_vmt_base_texture(game_files, material_slot.vmt_path));
+            auto image = load_vmt_base_texture(game_files, material_slot.vmt_path);
+            if (image) images.push_back(std::move(*image));
+            else {
+                images.push_back(texture::RgbaTexture{1, 1, 0, {255, 255, 255, 255}});
+                ++untextured_count;
+            }
         } catch (const std::exception& error) {
-            std::cerr << "warning: " << material_slot.name << ": " << error.what() << " (using fallback)\n";
+            std::cerr << "warning: " << material_slot.name << ": " << error.what() << " (using magenta fallback)\n";
             images.push_back(texture::RgbaTexture{1, 1, 0, {255, 0, 255, 255}});
         }
     }
+    if (untextured_count != 0)
+        std::cerr << "info: " << untextured_count
+                  << " materials have no diffuse texture (using white/vertex-light fallback)\n";
     return images;
 }
 
@@ -298,9 +318,10 @@ std::size_t export_textured_scene_obj(const bsp::TriangleMesh& world, const std:
     for (const auto& vmt_path : material_paths) {
         try {
             const auto image = load_vmt_base_texture(game_files, vmt_path);
+            if (!image) continue;
             std::filesystem::create_directories(texture_directory);
             const auto filename = "texture_" + std::to_string(texture_index++) + ".ppm";
-            write_texture_ppm(texture_directory / filename, image);
+            write_texture_ppm(texture_directory / filename, *image);
             diffuse_texture_files.emplace(vmt_path,
                 (texture_directory.filename() / filename).generic_string());
         } catch (const std::exception& error) {
