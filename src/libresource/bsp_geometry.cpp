@@ -44,6 +44,8 @@ TriangleMesh build_triangle_mesh(const Map& map, std::optional<std::uint32_t> vi
     const auto face_data = map.lump_bytes(7);
     const auto texinfo_data = map.lump_bytes(6);
     const auto texdata_data = map.lump_bytes(2);
+    const auto dispinfo_data = map.lump_bytes(26);
+    const auto dispvert_data = map.lump_bytes(33);
     std::span<const std::uint8_t> lighting_data;
     try { lighting_data = map.lump_bytes(8); }
     catch (const std::runtime_error&) { /* unsupported compressed light data: use unlit fallback */ }
@@ -61,6 +63,8 @@ TriangleMesh build_triangle_mesh(const Map& map, std::optional<std::uint32_t> vi
     }
     (void)checked_count(texinfo_data, 72, "texinfo");
     (void)checked_count(texdata_data, 32, "texdata");
+    (void)checked_count(dispinfo_data, 176, "displacement info");
+    (void)checked_count(dispvert_data, 20, "displacement vertices");
     const auto face_material_names = map.face_materials();
     if (face_material_names.size() != face_count) throw std::runtime_error("BSP face-material table size mismatch");
 
@@ -90,6 +94,7 @@ TriangleMesh build_triangle_mesh(const Map& map, std::optional<std::uint32_t> vi
         const auto first_edge = i32(face + 4);
         const auto edge_total = u16(face + 8);
         const auto texinfo = std::bit_cast<std::int16_t>(u16(face + 10));
+        const auto dispinfo = std::bit_cast<std::int16_t>(u16(face + 12));
         if (edge_total < 3) { ++mesh.stats.skipped_faces; continue; }
         if (first_edge < 0 || static_cast<std::uint64_t>(first_edge) + edge_total > surfedge_count)
             throw std::runtime_error("BSP face references surfedges outside the lump");
@@ -190,25 +195,112 @@ TriangleMesh build_triangle_mesh(const Map& map, std::optional<std::uint32_t> vi
             }
             return result;
         };
-
-        std::vector<std::uint32_t> polygon_indices;
-        polygon_indices.reserve(polygon.size());
-        for (const auto source_index : polygon) {
-            auto vertex = source_vertices[source_index];
+        const auto make_vertex = [&](const std::array<float, 3>& position) {
+            MeshVertex vertex;
+            vertex.position = position;
             vertex.light = sample_light(vertex);
             if (texinfo >= 0) {
                 const auto* mapping = texinfo_data.data() + texinfo_offset;
-                const auto* position = vertex.position.data();
-                const float u = position[0] * f32(mapping) + position[1] * f32(mapping + 4) +
-                    position[2] * f32(mapping + 8) + f32(mapping + 12);
-                const float v = position[0] * f32(mapping + 16) + position[1] * f32(mapping + 20) +
-                    position[2] * f32(mapping + 24) + f32(mapping + 28);
+                const auto* point = vertex.position.data();
+                const float u = point[0] * f32(mapping) + point[1] * f32(mapping + 4) +
+                    point[2] * f32(mapping + 8) + f32(mapping + 12);
+                const float v = point[0] * f32(mapping + 16) + point[1] * f32(mapping + 20) +
+                    point[2] * f32(mapping + 24) + f32(mapping + 28);
                 vertex.uv = {u / static_cast<float>(texture_width), v / static_cast<float>(texture_height)};
                 if (!std::isfinite(vertex.uv[0]) || !std::isfinite(vertex.uv[1]))
                     throw std::runtime_error("non-finite UV coordinate in BSP texinfo");
             }
+            return vertex;
+        };
+
+        if (dispinfo >= 0) {
+            if (polygon.size() != 4) throw std::runtime_error("BSP displacement face is not a quad");
+            const auto dispinfo_offset = static_cast<std::size_t>(dispinfo) * 176;
+            if (dispinfo_offset + 176 > dispinfo_data.size())
+                throw std::runtime_error("BSP face references a missing displacement-info record");
+            const auto* displacement = dispinfo_data.data() + dispinfo_offset;
+            const auto map_face = u16(displacement + 36);
+            if (map_face != face_index) throw std::runtime_error("BSP displacement-info points to a different face");
+            const auto power = i32(displacement + 20);
+            if (power < 2 || power > 4) throw std::runtime_error("BSP displacement power is outside the supported 2..4 range");
+            const auto side = (1U << static_cast<unsigned>(power)) + 1U;
+            const auto displacement_vertex_count = static_cast<std::uint64_t>(side) * side;
+            const auto displacement_vertex_start = i32(displacement + 12);
+            if (displacement_vertex_start < 0 ||
+                static_cast<std::uint64_t>(displacement_vertex_start) + displacement_vertex_count > dispvert_data.size() / 20)
+                throw std::runtime_error("BSP displacement vertices exceed their lump bounds");
+
+            std::array<float, 3> start_position{f32(displacement), f32(displacement + 4), f32(displacement + 8)};
+            std::size_t start_corner = 0;
+            float nearest_distance_squared = std::numeric_limits<float>::infinity();
+            for (std::size_t corner = 0; corner < 4; ++corner) {
+                const auto& position = source_vertices[polygon[corner]].position;
+                float distance_squared = 0.0F;
+                for (std::size_t axis = 0; axis < 3; ++axis) {
+                    const float delta = position[axis] - start_position[axis];
+                    distance_squared += delta * delta;
+                }
+                if (distance_squared < nearest_distance_squared) {
+                    nearest_distance_squared = distance_squared;
+                    start_corner = corner;
+                }
+            }
+            if (nearest_distance_squared > 0.01F)
+                throw std::runtime_error("BSP displacement start position is not a face corner");
+            std::array<std::array<float, 3>, 4> corners{};
+            for (std::size_t corner = 0; corner < corners.size(); ++corner)
+                corners[corner] = source_vertices[polygon[(start_corner + corner) % 4]].position;
+
+            if (displacement_vertex_count > std::numeric_limits<std::uint32_t>::max() - mesh.vertices.size())
+                throw std::runtime_error("displacement mesh exceeds 32-bit vertex index range");
+            const auto triangle_count = static_cast<std::uint64_t>(side - 1) * (side - 1) * 2;
+            const auto index_count = triangle_count * 3;
+            if (index_count > std::numeric_limits<std::uint32_t>::max() - mesh.indices.size() ||
+                triangle_count > std::numeric_limits<std::uint32_t>::max() - mesh.stats.triangles)
+                throw std::runtime_error("displacement mesh exceeds 32-bit geometry limits");
+            const auto first_vertex = static_cast<std::uint32_t>(mesh.vertices.size());
+            const auto first_index = static_cast<std::uint32_t>(mesh.indices.size());
+            const float denominator = static_cast<float>(side - 1);
+            for (std::uint32_t row = 0; row < side; ++row) {
+                const float u = static_cast<float>(row) / denominator;
+                for (std::uint32_t column = 0; column < side; ++column) {
+                    const float v = static_cast<float>(column) / denominator;
+                    std::array<float, 3> position{};
+                    const auto* dispvert = dispvert_data.data() +
+                        (static_cast<std::size_t>(displacement_vertex_start) + row * side + column) * 20;
+                    const std::array<float, 3> disp_vector{f32(dispvert), f32(dispvert + 4), f32(dispvert + 8)};
+                    const float distance = f32(dispvert + 12);
+                    for (std::size_t axis = 0; axis < 3; ++axis) {
+                        const float edge_start = corners[0][axis] * (1.0F - u) + corners[1][axis] * u;
+                        const float edge_end = corners[3][axis] * (1.0F - u) + corners[2][axis] * u;
+                        position[axis] = edge_start * (1.0F - v) + edge_end * v + disp_vector[axis] * distance;
+                    }
+                    if (!std::isfinite(distance) || !std::isfinite(position[0]) ||
+                        !std::isfinite(position[1]) || !std::isfinite(position[2]))
+                        throw std::runtime_error("BSP displacement contains non-finite vertex data");
+                    mesh.vertices.push_back(make_vertex(position));
+                }
+            }
+            for (std::uint32_t row = 0; row + 1 < side; ++row) {
+                for (std::uint32_t column = 0; column + 1 < side; ++column) {
+                    const auto a = first_vertex + row * side + column;
+                    const auto b = a + side;
+                    const auto c = a + 1;
+                    const auto d = b + 1;
+                    mesh.indices.insert(mesh.indices.end(), {a, b, c, c, b, d});
+                }
+            }
+            mesh.faces.push_back({first_index, static_cast<std::uint32_t>(index_count), texinfo, material_index});
+            ++mesh.stats.rendered_faces;
+            mesh.stats.triangles += static_cast<std::uint32_t>(triangle_count);
+            continue;
+        }
+
+        std::vector<std::uint32_t> polygon_indices;
+        polygon_indices.reserve(polygon.size());
+        for (const auto source_index : polygon) {
             polygon_indices.push_back(static_cast<std::uint32_t>(mesh.vertices.size()));
-            mesh.vertices.push_back(vertex);
+            mesh.vertices.push_back(make_vertex(source_vertices[source_index].position));
         }
         if (mesh.indices.size() > std::numeric_limits<std::uint32_t>::max() - (polygon.size() - 2) * 3)
             throw std::runtime_error("triangulated BSP mesh exceeds 32-bit index range");

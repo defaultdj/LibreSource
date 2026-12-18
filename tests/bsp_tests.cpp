@@ -29,6 +29,12 @@ void patch16(std::vector<std::uint8_t>& bytes, std::size_t at, std::uint16_t val
     bytes.at(at) = static_cast<std::uint8_t>(value);
     bytes.at(at + 1) = static_cast<std::uint8_t>(value >> 8U);
 }
+std::uint32_t get32(const std::vector<std::uint8_t>& bytes, std::size_t at) {
+    return static_cast<std::uint32_t>(bytes.at(at)) |
+        (static_cast<std::uint32_t>(bytes.at(at + 1)) << 8U) |
+        (static_cast<std::uint32_t>(bytes.at(at + 2)) << 16U) |
+        (static_cast<std::uint32_t>(bytes.at(at + 3)) << 24U);
+}
 void append_lump(std::vector<std::uint8_t>& file, std::size_t index, const std::vector<std::uint8_t>& lump) {
     while (file.size() % 4 != 0) file.push_back(0);
     patch32(file, 8 + index * 16, static_cast<std::uint32_t>(file.size()));
@@ -119,6 +125,7 @@ int main() {
         put16(faces, 0); faces.push_back(0); faces.push_back(0); put32(faces, 0);
         put16(faces, 4); put16(faces, 2); // edge count and texinfo
         faces.resize(56, 0);
+        patch16(faces, 12, 0xffff); // no displacement
         faces[16] = 0; faces[17] = 255; faces[18] = 255; faces[19] = 255;
         patch32(faces, 20, 0); // light sample offset
         patch32(faces, 36, 1); patch32(faces, 40, 1); // 2x2 luxel sample grid
@@ -232,6 +239,34 @@ int main() {
         require(mesh.vertices[0].light[0] == 0.0F && mesh.vertices[1].light[0] > 0.99F &&
                 mesh.vertices[2].light[2] > 0.99F && mesh.vertices[3].light[1] > 0.99F,
                 "RGBExp32 per-vertex lightmap sampling was not decoded");
+
+        auto displacement_bytes = bytes;
+        const auto face_offset = get32(displacement_bytes, 8 + 7 * 16);
+        patch16(displacement_bytes, face_offset + 12, 0);
+        std::vector<std::uint8_t> dispinfo(176, 0);
+        patch32(dispinfo, 20, 2); // power 2: 5x5 grid
+        patch16(dispinfo, 36, 0); // map face 0
+        append_lump(displacement_bytes, 26, dispinfo);
+        std::vector<std::uint8_t> dispverts;
+        for (std::uint32_t i = 0; i < 25; ++i) {
+            add_float(dispverts, 0); add_float(dispverts, 0);
+            add_float(dispverts, i == 12 ? 1.0F : 0.0F);
+            add_float(dispverts, i == 12 ? 8.0F : 0.0F);
+            add_float(dispverts, 0);
+        }
+        append_lump(displacement_bytes, 33, dispverts);
+        const auto displacement_map = libresource::bsp::Map::from_bytes(
+            std::move(displacement_bytes), "maps/displacement_fixture.bsp");
+        const auto displacement_mesh = libresource::bsp::build_triangle_mesh(displacement_map);
+        require(displacement_map.lumps()[33].name == "DispVerts" &&
+                displacement_map.lumps()[33].record_count() == 25,
+                "displacement-vertex lump metadata is wrong");
+        require(displacement_mesh.vertices.size() == 25 && displacement_mesh.indices.size() == 96 &&
+                displacement_mesh.stats.triangles == 32 && displacement_mesh.stats.rendered_faces == 1,
+                "BSP displacement grid was not tessellated");
+        require(displacement_mesh.vertices[12].position == std::array<float, 3>{64, 64, 8} &&
+                displacement_mesh.vertices[12].uv == std::array<float, 2>{0.5F, 0.5F},
+                "displacement vertex offset or texture coordinates are incorrect");
         libresource::bsp::write_triangle_mesh_obj(mesh, obj_path);
         std::ifstream obj_input(obj_path);
         const std::string obj_text((std::istreambuf_iterator<char>(obj_input)), std::istreambuf_iterator<char>());

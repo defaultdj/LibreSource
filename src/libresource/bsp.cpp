@@ -26,7 +26,7 @@ constexpr std::array<std::string_view, kLumpCount> kLumpNames = {
     "Lighting", "Occlusion", "Leaves", "FaceIDs", "Edges", "SurfEdges", "Models", "WorldLights",
     "LeafFaces", "LeafBrushes", "Brushes", "BrushSides", "Areas", "AreaPortals", "PropCollision", "PropHulls",
     "PropHullVertices", "PropTriangles", "DispInfo", "OriginalFaces", "PhysDisp", "PhysCollide", "VertexNormals",
-    "VertexNormalIndices", "DispLightmapSamplePositions", "Unused33", "Unused34", "GameLump", "LeafWaterData",
+    "VertexNormalIndices", "DispLightmapSamplePositions", "DispVerts", "Unused34", "GameLump", "LeafWaterData",
     "Primitives", "PrimitiveVertices", "PrimitiveIndices", "PakFile", "ClipPortalVertices", "Cubemaps",
     "TexDataStringData", "TexDataStringTable", "Overlays", "LeafMinDistToWater", "FaceMacroTextureInfo", "DispTris",
     "PropBlob", "WaterOverlays", "LeafAmbientIndexHDR", "LeafAmbientIndex", "LightingHDR", "WorldLightsHDR",
@@ -62,6 +62,7 @@ constexpr std::array<std::uint32_t, kLumpCount> kRecordSizes = [] {
     sizes[39] = 2;   // primitive index
     sizes[41] = 12;  // clip portal vertex (Vector)
     sizes[42] = 16;  // dcubemap_t
+    sizes[33] = 20;  // CDispVert
     sizes[45] = 352; // doverlay_t
     sizes[48] = 2;   // displacement triangle tags
     return sizes;

@@ -17,8 +17,9 @@ struct RgbaImage {
 };
 
 // Small offscreen Vulkan renderer used for BSP bring-up and regression images.
-// The first pass uses a fixed neutral material and an isometric view; it does
-// not yet implement Source materials, lightmaps, or displacement tessellation.
+// The renderer uses a fixed neutral material and an inspection view. BSP
+// displacement grids are reconstructed, but Source materials, full lightmaps,
+// and displacement LOD/neighbor stitching are not implemented.
 class OffscreenRenderer {
 public:
     explicit OffscreenRenderer(const VulkanContext& context) : context_(context) {}
