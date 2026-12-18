@@ -19,6 +19,9 @@ struct PlacedModel {
     std::shared_ptr<const StaticModel> model;
 };
 
+// Appends transformed prop meshes and their material slots to BSP-compatible geometry.
+void append_placed_models(bsp::TriangleMesh& world, const std::vector<PlacedModel>& props);
+
 // Combines BSP world geometry and placed static-model geometry in Wavefront OBJ.
 void write_scene_obj(const bsp::TriangleMesh& world, const std::vector<PlacedModel>& props,
                      const std::filesystem::path& output_path,

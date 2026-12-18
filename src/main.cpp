@@ -54,6 +54,7 @@ void usage() {
               << "  libresource model-obj <model.mdl> <model.vvd> <model.dx90.vtx> <output.obj> [--skin id]\n"
               << "  libresource bsp-scene-obj <game-directory> <map.bsp> <output.obj> [--cluster id]\n"
               << "  libresource bsp-render <game-directory> <map.bsp> <output.ppm> [width height] [--cluster id]\n"
+              << "  libresource bsp-render-scene <game-directory> <map.bsp> <output.ppm> [width height] [--cluster id]\n"
               << "  libresource vulkan-info\n";
 }
 
@@ -145,6 +146,48 @@ libresource::texture::RgbaTexture load_material_texture(
     }
 }
 #endif
+
+std::vector<libresource::model::PlacedModel> load_static_prop_models(
+    libresource::filesystem::GameFileSystem& game_files,
+    const std::vector<libresource::bsp::StaticPropInstance>& static_props) {
+    std::unordered_map<std::string, std::shared_ptr<const libresource::model::StaticModel>> model_cache;
+    std::unordered_set<std::string> failed_models;
+    std::vector<libresource::model::PlacedModel> placed_models;
+    placed_models.reserve(static_props.size());
+    for (const auto& prop : static_props) {
+        const auto model_key = prop.model_path + "#skin=" + std::to_string(prop.skin);
+        auto found = model_cache.find(model_key);
+        if (found == model_cache.end() && !failed_models.contains(model_key)) {
+            try {
+                const std::filesystem::path model_file(prop.model_path);
+                std::string extension = model_file.extension().string();
+                std::transform(extension.begin(), extension.end(), extension.begin(),
+                               [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+                if (extension != ".mdl") throw std::runtime_error("static-prop model path does not end in .mdl");
+                if (prop.skin < 0) throw std::runtime_error("static-prop has a negative skin family");
+                const auto stem = model_file.parent_path() / model_file.stem();
+                auto vvd_path = stem; vvd_path += ".vvd";
+                auto vtx_path = stem; vtx_path += ".dx90.vtx";
+                const auto mdl_bytes = game_files.read(prop.model_path);
+                const auto vvd_bytes = game_files.read(vvd_path.generic_string());
+                const auto vtx_bytes = game_files.read(vtx_path.generic_string());
+                if (!mdl_bytes || !vvd_bytes || !vtx_bytes)
+                    throw std::runtime_error("one or more MDL/VVD/VTX assets are missing from mounted game files");
+                auto loaded = std::make_shared<const libresource::model::StaticModel>(
+                    libresource::model::load_static_model(*mdl_bytes, *vvd_bytes, *vtx_bytes,
+                                                           static_cast<std::uint32_t>(prop.skin)));
+                found = model_cache.emplace(model_key, std::move(loaded)).first;
+            } catch (const std::exception& error) {
+                failed_models.insert(model_key);
+                std::cerr << "warning: skipping static prop " << prop.model_path << " (skin " << prop.skin << "): " << error.what() << '\n';
+            }
+        }
+        if (found == model_cache.end()) continue;
+        placed_models.push_back({std::filesystem::path(prop.model_path).stem().string(),
+                                 prop.origin, prop.angles, found->second});
+    }
+    return placed_models;
+}
 }
 
 int main(int argc, char** argv) {
@@ -330,6 +373,52 @@ int main(int argc, char** argv) {
             return 0;
 #endif
         }
+        if (command == "bsp-render-scene") {
+            if (argc != 5 && argc != 7 && argc != 9) { usage(); return 2; }
+#ifndef LIBRESOURCE_HAS_VULKAN_RENDERER
+            std::cerr << "Textured BSP/static-prop Vulkan rendering requires the Vulkan SDK and glslc at configure time.\n";
+            return 2;
+#else
+            const auto dimension = [](const char* text) {
+                const auto parsed = std::stoul(text);
+                if (parsed == 0 || parsed > 4096) throw std::runtime_error("render dimensions must be between 1 and 4096 pixels");
+                return static_cast<std::uint32_t>(parsed);
+            };
+            const auto cluster_index = [](const char* text) {
+                const auto parsed = std::stoul(text);
+                if (parsed > std::numeric_limits<std::uint32_t>::max()) throw std::runtime_error("PVS cluster index is too large");
+                return static_cast<std::uint32_t>(parsed);
+            };
+            std::uint32_t width = 1280, height = 720;
+            std::optional<std::uint32_t> pvs_cluster;
+            if (argc == 7) {
+                if (std::string(argv[5]) == "--cluster") pvs_cluster = cluster_index(argv[6]);
+                else { width = dimension(argv[5]); height = dimension(argv[6]); }
+            } else if (argc == 9) {
+                if (std::string(argv[7]) != "--cluster") { usage(); return 2; }
+                width = dimension(argv[5]); height = dimension(argv[6]);
+                pvs_cluster = cluster_index(argv[8]);
+            }
+            libresource::filesystem::GameFileSystem game_files;
+            game_files.mount_game_directory(argv[2]);
+            const auto map = libresource::bsp::Map::open(argv[3]);
+            const auto map_pakfile = map.lump_bytes(40);
+            if (!map_pakfile.empty()) game_files.mount_bsp_pakfile(map_pakfile);
+            auto mesh = libresource::bsp::build_triangle_mesh(map, pvs_cluster);
+            const auto placed_models = load_static_prop_models(game_files, map.static_props(pvs_cluster));
+            libresource::model::append_placed_models(mesh, placed_models);
+            std::vector<libresource::texture::RgbaTexture> texture_images;
+            texture_images.reserve(mesh.materials.size());
+            for (const auto& material : mesh.materials) texture_images.push_back(load_material_texture(game_files, material));
+            const libresource::render::VulkanContext context;
+            const libresource::render::OffscreenRenderer renderer(context);
+            const auto image = renderer.render(mesh, texture_images, width, height);
+            write_ppm(argv[4], image.width, image.height, image.pixels);
+            std::cout << "Rendered scene: " << mesh.stats.triangles << " triangles including "
+                      << placed_models.size() << " static prop instances to " << argv[4] << '\n';
+            return 0;
+#endif
+        }
         if (command == "bsp-obj") {
             if (argc != 4) { usage(); return 2; }
             const auto map = libresource::bsp::Map::open(argv[2]);
@@ -383,42 +472,7 @@ int main(int argc, char** argv) {
             if (!map_pakfile.empty()) game_files.mount_bsp_pakfile(map_pakfile);
             const auto world = libresource::bsp::build_triangle_mesh(map, visibility_cluster);
             const auto static_props = map.static_props(visibility_cluster);
-            std::unordered_map<std::string, std::shared_ptr<const libresource::model::StaticModel>> model_cache;
-            std::unordered_set<std::string> failed_models;
-            std::vector<libresource::model::PlacedModel> placed_models;
-            placed_models.reserve(static_props.size());
-            for (const auto& prop : static_props) {
-                const auto model_key = prop.model_path + "#skin=" + std::to_string(prop.skin);
-                auto found = model_cache.find(model_key);
-                if (found == model_cache.end() && !failed_models.contains(model_key)) {
-                    try {
-                        const std::filesystem::path model_file(prop.model_path);
-                        std::string extension = model_file.extension().string();
-                        std::transform(extension.begin(), extension.end(), extension.begin(),
-                                       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-                        if (extension != ".mdl") throw std::runtime_error("static-prop model path does not end in .mdl");
-                        if (prop.skin < 0) throw std::runtime_error("static-prop has a negative skin family");
-                        const auto stem = model_file.parent_path() / model_file.stem();
-                        auto vvd_path = stem; vvd_path += ".vvd";
-                        auto vtx_path = stem; vtx_path += ".dx90.vtx";
-                        const auto mdl_bytes = game_files.read(prop.model_path);
-                        const auto vvd_bytes = game_files.read(vvd_path.generic_string());
-                        const auto vtx_bytes = game_files.read(vtx_path.generic_string());
-                        if (!mdl_bytes || !vvd_bytes || !vtx_bytes)
-                            throw std::runtime_error("one or more MDL/VVD/VTX assets are missing from mounted game files");
-                        auto loaded = std::make_shared<const libresource::model::StaticModel>(
-                            libresource::model::load_static_model(*mdl_bytes, *vvd_bytes, *vtx_bytes,
-                                                                   static_cast<std::uint32_t>(prop.skin)));
-                        found = model_cache.emplace(model_key, std::move(loaded)).first;
-                    } catch (const std::exception& error) {
-                        failed_models.insert(model_key);
-                        std::cerr << "warning: skipping static prop " << prop.model_path << " (skin " << prop.skin << "): " << error.what() << '\n';
-                    }
-                }
-                if (found == model_cache.end()) continue;
-                placed_models.push_back({std::filesystem::path(prop.model_path).stem().string(),
-                                         prop.origin, prop.angles, found->second});
-            }
+            const auto placed_models = load_static_prop_models(game_files, static_props);
             std::set<std::string> material_paths;
             for (const auto& material : world.materials) if (!material.vmt_path.empty()) material_paths.insert(material.vmt_path);
             for (const auto& prop : placed_models)

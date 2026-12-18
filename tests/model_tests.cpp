@@ -120,6 +120,14 @@ int main() {
 
     auto shared_model = std::make_shared<const libresource::model::StaticModel>(model);
     libresource::model::PlacedModel placed{"test_prop", {10, 20, 30}, {0, 90, 0}, shared_model};
+    libresource::bsp::TriangleMesh combined_mesh;
+    combined_mesh.materials.push_back({"world", "materials/world.vmt"});
+    libresource::model::append_placed_models(combined_mesh, {placed});
+    assert(combined_mesh.vertices.size() == 3 && combined_mesh.indices == std::vector<std::uint32_t>({0, 1, 2}));
+    assert(combined_mesh.vertices[1].position[0] == 10.0F && combined_mesh.vertices[1].position[1] == 21.0F);
+    assert(combined_mesh.faces.size() == 1 && combined_mesh.faces[0].material_index == 1);
+    assert(combined_mesh.materials.size() == 2 && combined_mesh.materials[1].name == "red");
+    assert(combined_mesh.stats.triangles == 1 && combined_mesh.stats.rendered_faces == 1);
     libresource::bsp::TriangleMesh empty_world;
     const auto scene_path = dir / "scene.obj";
     const std::unordered_map<std::string, std::string> texture_bindings{{"materials/models/test/red.vmt", "scene_textures/red.ppm"}};

@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <stdexcept>
 
@@ -36,6 +37,56 @@ std::string bsp_material_id(std::size_t index, const bsp::MaterialSlot& material
 std::string model_material_id(const Mesh& mesh) {
     return "mdl_" + safe_name(mesh.material_name.empty() ? "unassigned" : mesh.material_name);
 }
+}
+
+void append_placed_models(bsp::TriangleMesh& world, const std::vector<PlacedModel>& props) {
+    std::map<std::string, std::uint32_t> material_indices;
+    for (std::uint32_t i = 0; i < world.materials.size(); ++i) {
+        const auto& material = world.materials[i];
+        const auto key = material.vmt_path.empty() ? "name:" + material.name : "vmt:" + material.vmt_path;
+        material_indices.emplace(key, i);
+    }
+    for (const auto& prop : props) {
+        if (!prop.model) continue;
+        for (const auto& mesh : prop.model->meshes) {
+            if (mesh.indices.empty()) continue;
+            const auto max_index = static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max());
+            if (mesh.vertices.size() > max_index || mesh.indices.size() > max_index ||
+                world.vertices.size() > max_index - mesh.vertices.size() ||
+                world.indices.size() > max_index - mesh.indices.size())
+                throw std::runtime_error("combined BSP/static-prop scene exceeds 32-bit mesh limits");
+            const auto vertex_base = static_cast<std::uint32_t>(world.vertices.size());
+            const auto first_index = static_cast<std::uint32_t>(world.indices.size());
+            for (const auto& vertex : mesh.vertices) {
+                const auto position = rotate(vertex.position, prop.angles);
+                bsp::MeshVertex combined;
+                combined.position = {position[0] + prop.origin[0], position[1] + prop.origin[1], position[2] + prop.origin[2]};
+                combined.uv = vertex.uv;
+                world.vertices.push_back(combined);
+            }
+            for (const auto index : mesh.indices) {
+                if (index >= mesh.vertices.size()) throw std::runtime_error("model mesh index exceeds its vertex buffer");
+                world.indices.push_back(vertex_base + index);
+            }
+            const auto key = mesh.material_vmt_path.empty() ? "name:" + mesh.material_name : "vmt:" + mesh.material_vmt_path;
+            auto found = material_indices.find(key);
+            if (found == material_indices.end()) {
+                const auto next = static_cast<std::uint32_t>(world.materials.size());
+                world.materials.push_back({mesh.material_name.empty() ? "model_material" : mesh.material_name, mesh.material_vmt_path});
+                found = material_indices.emplace(key, next).first;
+            }
+            const auto index_count = static_cast<std::uint32_t>(mesh.indices.size());
+            world.faces.push_back({first_index, index_count, -1, found->second});
+            const auto triangles = index_count / 3;
+            if (triangles > std::numeric_limits<std::uint32_t>::max() - world.stats.triangles ||
+                world.stats.rendered_faces == std::numeric_limits<std::uint32_t>::max() ||
+                world.stats.source_faces == std::numeric_limits<std::uint32_t>::max())
+                throw std::runtime_error("combined BSP/static-prop scene statistics overflow");
+            world.stats.triangles += triangles;
+            ++world.stats.rendered_faces;
+            ++world.stats.source_faces;
+        }
+    }
 }
 
 void write_scene_obj(const bsp::TriangleMesh& world, const std::vector<PlacedModel>& props,
