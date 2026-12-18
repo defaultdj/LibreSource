@@ -1,4 +1,5 @@
 #include "libresource/bsp/map.hpp"
+#include "libresource/bsp/visibility.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -235,6 +236,39 @@ std::vector<MaterialReference> Map::materials() const {
     std::vector<MaterialReference> result;
     result.reserve(references.size());
     for (auto& [key, reference] : references) { (void)key; result.push_back(std::move(reference)); }
+    return result;
+}
+
+std::vector<std::uint32_t> Map::visible_faces(std::uint32_t cluster) const {
+    const auto visibility = Visibility::parse(lump_bytes(4));
+    const auto pvs = visibility.pvs(cluster);
+    const auto leaves = lump_bytes(10);
+    const auto leaf_faces = lump_bytes(16);
+    if (leaves.size() % 32 != 0 || leaf_faces.size() % 2 != 0)
+        throw std::runtime_error("malformed BSP leaf or leaf-face lump");
+    const auto face_count = lumps_[7].record_count();
+    std::vector<std::uint8_t> seen(face_count, 0);
+    const auto read_u16 = [](const std::uint8_t* p) {
+        return static_cast<std::uint16_t>(p[0] | (static_cast<std::uint16_t>(p[1]) << 8U));
+    };
+    for (std::size_t leaf_index = 0; leaf_index < leaves.size() / 32; ++leaf_index) {
+        const auto* leaf = leaves.data() + leaf_index * 32;
+        const auto leaf_cluster = std::bit_cast<std::int16_t>(read_u16(leaf + 4));
+        if (leaf_cluster < 0 || static_cast<std::uint32_t>(leaf_cluster) >= visibility.cluster_count()) continue;
+        const auto cluster_index = static_cast<std::uint32_t>(leaf_cluster);
+        if ((pvs[cluster_index / 8] & (1U << (cluster_index % 8))) == 0) continue;
+        const auto first_face = read_u16(leaf + 20);
+        const auto count = read_u16(leaf + 22);
+        if (static_cast<std::size_t>(first_face) + count > leaf_faces.size() / 2)
+            throw std::runtime_error("BSP leaf references faces outside leaf-face lump");
+        for (std::uint32_t local = 0; local < count; ++local) {
+            const auto face = read_u16(leaf_faces.data() + (static_cast<std::size_t>(first_face) + local) * 2);
+            if (face >= face_count) throw std::runtime_error("BSP leaf references a face outside faces lump");
+            seen[face] = 1;
+        }
+    }
+    std::vector<std::uint32_t> result;
+    for (std::uint32_t face = 0; face < face_count; ++face) if (seen[face] != 0) result.push_back(face);
     return result;
 }
 

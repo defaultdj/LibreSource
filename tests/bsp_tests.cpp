@@ -72,6 +72,8 @@ int main() {
         std::vector<std::uint8_t> texinfo(3 * 72, 0);
         patch32(texinfo, 2 * 72, std::bit_cast<std::uint32_t>(1.0F));
         patch32(texinfo, 2 * 72 + 20, std::bit_cast<std::uint32_t>(1.0F));
+        patch32(texinfo, 2 * 72 + 32, std::bit_cast<std::uint32_t>(1.0F / 128.0F));
+        patch32(texinfo, 2 * 72 + 52, std::bit_cast<std::uint32_t>(1.0F / 128.0F));
         patch32(texinfo, 2 * 72 + 68, 0);
         append_lump(bytes, 6, texinfo);
         std::vector<std::uint8_t> material_name{'b','r','i','c','k','/','w','a','l','l',0};
@@ -87,12 +89,28 @@ int main() {
         patch32(faces, 20, 0); // light sample offset
         patch32(faces, 36, 1); patch32(faces, 40, 1); // 2x2 luxel sample grid
         append_lump(bytes, 7, faces);
-        std::vector<std::uint8_t> lighting;
-        for (int i = 0; i < 4; ++i) lighting.insert(lighting.end(), {255, 128, 0, 248}); // RGBExp32, exponent -8
+        std::vector<std::uint8_t> lighting{
+            0, 0, 0, 248,       // top left: black
+            255, 0, 0, 248,     // top right: red
+            0, 255, 0, 248,     // bottom left: green
+            0, 0, 255, 248      // bottom right: blue
+        };
         append_lump(bytes, 8, lighting);
+        std::vector<std::uint8_t> visibility;
+        put32(visibility, 1); put32(visibility, 12); put32(visibility, 13);
+        visibility.insert(visibility.end(), {1, 1});
+        append_lump(bytes, 4, visibility);
+        std::vector<std::uint8_t> leaves(32, 0);
+        patch32(leaves, 0, 0); // contents
+        leaves[20] = 0; leaves[21] = 0; leaves[22] = 1; leaves[23] = 0;
+        append_lump(bytes, 10, leaves);
+        std::vector<std::uint8_t> leaf_faces;
+        put16(leaf_faces, 0);
+        append_lump(bytes, 16, leaf_faces);
         write_file(path, bytes);
 
         const auto map = libresource::bsp::Map::open(path);
+        require(map.visible_faces(0) == std::vector<std::uint32_t>({0}), "PVS leaf-to-face mapping failed");
         require(map.version() == 20, "wrong BSP version");
         require(map.revision() == 7, "wrong BSP revision");
         require(map.entities().size() == 2, "wrong entity count");
@@ -102,6 +120,8 @@ int main() {
         require(map.lumps()[3].name == "Vertices", "lump table name mismatch");
 
         const auto mesh = libresource::bsp::build_triangle_mesh(map);
+        const auto pvs_mesh = libresource::bsp::build_triangle_mesh(map, 0);
+        require(pvs_mesh.indices == mesh.indices, "PVS-based geometry filtering removed a visible face");
         require(mesh.vertices.size() == 4, "wrong BSP vertex count");
         require(mesh.indices == std::vector<std::uint32_t>({0, 1, 2, 0, 2, 3}), "face was not triangulated correctly");
         require(mesh.stats.triangles == 2 && mesh.stats.rendered_faces == 1, "wrong geometry stats");
@@ -109,9 +129,9 @@ int main() {
         require(mesh.faces[0].material_index == 1, "face material index was not assigned");
         require(mesh.vertices[2].uv[0] == 1.0F && mesh.vertices[2].uv[1] == 1.0F,
                 "BSP texinfo did not produce expected normalized UVs");
-        require(mesh.vertices[2].light[0] > 0.99F && mesh.vertices[2].light[1] > 0.49F &&
-                mesh.vertices[2].light[1] < 0.51F && mesh.vertices[2].light[2] == 0.0F,
-                "RGBExp32 face lighting was not decoded");
+        require(mesh.vertices[0].light[0] == 0.0F && mesh.vertices[1].light[0] > 0.99F &&
+                mesh.vertices[2].light[2] > 0.99F && mesh.vertices[3].light[1] > 0.99F,
+                "RGBExp32 per-vertex lightmap sampling was not decoded");
         const auto materials = map.materials();
         require(materials.size() == 1 && materials[0].name == "brick/wall", "BSP material name resolution failed");
         require(materials[0].game_path == "materials/brick/wall.vmt" && materials[0].face_count == 1,

@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -52,6 +53,7 @@ public:
     [[nodiscard]] std::span<const std::uint8_t> lump_bytes(std::size_t index) const;
     [[nodiscard]] std::vector<std::string> face_materials() const;
     [[nodiscard]] std::vector<MaterialReference> materials() const;
+    [[nodiscard]] std::vector<std::uint32_t> visible_faces(std::uint32_t cluster) const;
     [[nodiscard]] const std::filesystem::path& file_path() const noexcept { return file_path_; }
 
 private:

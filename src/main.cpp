@@ -1,5 +1,6 @@
 #include "libresource/bsp/map.hpp"
 #include "libresource/bsp/geometry.hpp"
+#include "libresource/bsp/visibility.hpp"
 #include "libresource/filesystem/game_filesystem.hpp"
 #include "libresource/material/keyvalues.hpp"
 #include "libresource/texture/vtf.hpp"
@@ -20,6 +21,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -34,12 +36,13 @@ void usage() {
               << "  libresource vpk-info <*_dir.vpk>\n"
               << "  libresource vpk-cat <*_dir.vpk> <game-relative-path>\n"
               << "  libresource bsp-info <map.bsp>\n"
+              << "  libresource bsp-vis <map.bsp> <cluster-index>\n"
               << "  libresource bsp-entities <map.bsp>\n"
               << "  libresource bsp-materials <game-directory> <map.bsp>\n"
               << "  libresource material-preview <game-directory> <material.vmt> <output.ppm>\n"
               << "  libresource vtf-convert <input.vtf> <output.ppm>\n"
               << "  libresource bsp-obj <map.bsp> <output.obj>\n"
-              << "  libresource bsp-render <game-directory> <map.bsp> <output.ppm> [width height]\n"
+              << "  libresource bsp-render <game-directory> <map.bsp> <output.ppm> [width height] [--cluster id]\n"
               << "  libresource vulkan-info\n";
 }
 
@@ -157,6 +160,20 @@ int main(int argc, char** argv) {
             }
             return 0;
         }
+        if (command == "bsp-vis") {
+            if (argc != 4) { usage(); return 2; }
+            const auto parsed = std::stoul(argv[3]);
+            if (parsed > std::numeric_limits<std::uint32_t>::max()) throw std::runtime_error("visibility cluster index is too large");
+            const auto map = libresource::bsp::Map::open(argv[2]);
+            const auto visibility = libresource::bsp::Visibility::parse(map.lump_bytes(4));
+            const auto cluster = static_cast<std::uint32_t>(parsed);
+            const auto visible = visibility.visible_clusters(cluster);
+            std::cout << "PVS cluster " << cluster << ": " << visible.size() << '/' << visibility.cluster_count()
+                      << " clusters visible\n  ";
+            for (std::size_t i = 0; i < visible.size(); ++i) std::cout << (i == 0 ? "" : ", ") << visible[i];
+            std::cout << '\n';
+            return 0;
+        }
         if (command == "vtf-convert") {
             if (argc != 4) { usage(); return 2; }
             const auto input = read_binary_file(argv[2]);
@@ -216,7 +233,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (command == "bsp-render") {
-            if (argc != 5 && argc != 7) { usage(); return 2; }
+            if (argc != 5 && argc != 7 && argc != 9) { usage(); return 2; }
 #ifndef LIBRESOURCE_HAS_VULKAN_RENDERER
             std::cerr << "Textured BSP Vulkan rendering requires the Vulkan SDK and glslc at configure time.\n";
             return 2;
@@ -226,12 +243,25 @@ int main(int argc, char** argv) {
                 if (parsed == 0 || parsed > 4096) throw std::runtime_error("render dimensions must be between 1 and 4096 pixels");
                 return static_cast<std::uint32_t>(parsed);
             };
-            const std::uint32_t width = argc == 7 ? dimension(argv[5]) : 1280;
-            const std::uint32_t height = argc == 7 ? dimension(argv[6]) : 720;
+            const auto cluster_index = [](const char* text) {
+                const auto parsed = std::stoul(text);
+                if (parsed > std::numeric_limits<std::uint32_t>::max()) throw std::runtime_error("PVS cluster index is too large");
+                return static_cast<std::uint32_t>(parsed);
+            };
+            std::uint32_t width = 1280, height = 720;
+            std::optional<std::uint32_t> pvs_cluster;
+            if (argc == 7) {
+                if (std::string(argv[5]) == "--cluster") pvs_cluster = cluster_index(argv[6]);
+                else { width = dimension(argv[5]); height = dimension(argv[6]); }
+            } else if (argc == 9) {
+                if (std::string(argv[7]) != "--cluster") { usage(); return 2; }
+                width = dimension(argv[5]); height = dimension(argv[6]);
+                pvs_cluster = cluster_index(argv[8]);
+            }
             libresource::filesystem::GameFileSystem filesystem;
             filesystem.mount_game_directory(argv[2]);
             const auto map = libresource::bsp::Map::open(argv[3]);
-            const auto mesh = libresource::bsp::build_triangle_mesh(map);
+            const auto mesh = libresource::bsp::build_triangle_mesh(map, pvs_cluster);
             std::vector<libresource::texture::RgbaTexture> texture_images;
             texture_images.reserve(mesh.materials.size());
             for (const auto& material : mesh.materials)

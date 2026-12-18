@@ -35,7 +35,7 @@ std::string lower(std::string text) {
 }
 } // namespace
 
-TriangleMesh build_triangle_mesh(const Map& map) {
+TriangleMesh build_triangle_mesh(const Map& map, std::optional<std::uint32_t> visibility_cluster) {
     const auto vertex_data = map.lump_bytes(3);
     const auto edge_data = map.lump_bytes(12);
     const auto surfedge_data = map.lump_bytes(13);
@@ -49,6 +49,14 @@ TriangleMesh build_triangle_mesh(const Map& map) {
     const auto edge_count = checked_count(edge_data, 4, "edges");
     const auto surfedge_count = checked_count(surfedge_data, 4, "surfedges");
     const auto face_count = checked_count(face_data, 56, "faces");
+    std::vector<std::uint8_t> visible_face(face_count, 1);
+    if (visibility_cluster) {
+        std::fill(visible_face.begin(), visible_face.end(), 0);
+        for (const auto face : map.visible_faces(*visibility_cluster)) {
+            if (face >= face_count) throw std::runtime_error("PVS returned an invalid face index");
+            visible_face[face] = 1;
+        }
+    }
     (void)checked_count(texinfo_data, 72, "texinfo");
     (void)checked_count(texdata_data, 32, "texdata");
     const auto face_material_names = map.face_materials();
@@ -76,6 +84,7 @@ TriangleMesh build_triangle_mesh(const Map& map) {
     mesh.stats.source_faces = face_count;
     for (std::uint32_t face_index = 0; face_index < face_count; ++face_index) {
         const auto* face = face_data.data() + static_cast<std::size_t>(face_index) * 56;
+        if (visible_face[face_index] == 0) { ++mesh.stats.skipped_faces; continue; }
         const auto first_edge = i32(face + 4);
         const auto edge_total = u16(face + 8);
         const auto texinfo = std::bit_cast<std::int16_t>(u16(face + 10));
@@ -126,37 +135,65 @@ TriangleMesh build_triangle_mesh(const Map& map) {
             const auto found = material_indices.find(lower(face_material_names[face_index]));
             if (found != material_indices.end()) material_index = found->second;
         }
-        std::array<float, 3> face_light{1.0F, 1.0F, 1.0F};
         const auto light_offset = i32(face + 20);
-        if (light_offset >= 0 && face[16] != 255 && !lighting_data.empty()) {
-            const auto light_width = i32(face + 36);
-            const auto light_height = i32(face + 40);
-            if (light_width < 0 || light_height < 0) throw std::runtime_error("BSP face has negative lightmap dimensions");
-            const auto sample_width = static_cast<std::uint64_t>(light_width) + 1;
-            const auto sample_height = static_cast<std::uint64_t>(light_height) + 1;
-            const auto sample_count = sample_width * sample_height;
+        std::uint32_t lightmap_width = 0, lightmap_height = 0;
+        std::int32_t lightmap_mins_s = 0, lightmap_mins_t = 0;
+        bool has_lightmap = light_offset >= 0 && face[16] != 255 && !lighting_data.empty() && texinfo >= 0;
+        if (has_lightmap) {
+            const auto size_s = i32(face + 36);
+            const auto size_t = i32(face + 40);
+            if (size_s < 0 || size_t < 0) throw std::runtime_error("BSP face has negative lightmap dimensions");
+            lightmap_width = static_cast<std::uint32_t>(size_s) + 1;
+            lightmap_height = static_cast<std::uint32_t>(size_t) + 1;
+            const auto sample_count = static_cast<std::uint64_t>(lightmap_width) * lightmap_height;
             if (sample_count > 16U * 1024U * 1024U) throw std::runtime_error("BSP face lightmap is too large");
             const auto sample_bytes = sample_count * 4;
             if (static_cast<std::uint64_t>(light_offset) > lighting_data.size() ||
                 sample_bytes > lighting_data.size() - static_cast<std::size_t>(light_offset))
                 throw std::runtime_error("BSP face lightmap samples exceed lighting lump bounds");
-            std::array<double, 3> accumulated{};
-            for (std::uint64_t sample = 0; sample < sample_count; ++sample) {
-                const auto* color = lighting_data.data() + static_cast<std::size_t>(light_offset) + static_cast<std::size_t>(sample) * 4;
-                const auto exponent = std::bit_cast<std::int8_t>(color[3]);
-                const double scale = std::exp2(static_cast<double>(exponent));
-                for (std::size_t channel = 0; channel < 3; ++channel)
-                    accumulated[channel] += static_cast<double>(color[channel]) * scale;
-            }
-            for (std::size_t channel = 0; channel < 3; ++channel)
-                face_light[channel] = static_cast<float>(std::clamp(accumulated[channel] / static_cast<double>(sample_count), 0.0, 1.0));
+            lightmap_mins_s = i32(face + 28);
+            lightmap_mins_t = i32(face + 32);
         }
+        const auto sample_light = [&](const MeshVertex& vertex) {
+            std::array<float, 3> result{1.0F, 1.0F, 1.0F};
+            if (!has_lightmap) return result;
+            const auto* light_vectors = texinfo_data.data() + texinfo_offset + 32;
+            const auto* position = vertex.position.data();
+            const float s = position[0] * f32(light_vectors) + position[1] * f32(light_vectors + 4) +
+                position[2] * f32(light_vectors + 8) + f32(light_vectors + 12) - static_cast<float>(lightmap_mins_s);
+            const float t = position[0] * f32(light_vectors + 16) + position[1] * f32(light_vectors + 20) +
+                position[2] * f32(light_vectors + 24) + f32(light_vectors + 28) - static_cast<float>(lightmap_mins_t);
+            const float clamped_s = std::clamp(s, 0.0F, static_cast<float>(lightmap_width - 1));
+            const float clamped_t = std::clamp(t, 0.0F, static_cast<float>(lightmap_height - 1));
+            const auto s0 = static_cast<std::uint32_t>(std::floor(clamped_s));
+            const auto t0 = static_cast<std::uint32_t>(std::floor(clamped_t));
+            const auto s1 = std::min(s0 + 1, lightmap_width - 1);
+            const auto t1 = std::min(t0 + 1, lightmap_height - 1);
+            const float fs = clamped_s - static_cast<float>(s0);
+            const float ft = clamped_t - static_cast<float>(t0);
+            const auto read_sample = [&](std::uint32_t x, std::uint32_t y) {
+                const auto sample_index = static_cast<std::uint64_t>(y) * lightmap_width + x;
+                const auto* color = lighting_data.data() + static_cast<std::size_t>(light_offset) + static_cast<std::size_t>(sample_index * 4);
+                const auto exponent = std::bit_cast<std::int8_t>(color[3]);
+                const float scale = std::exp2(static_cast<float>(exponent));
+                return std::array<float, 3>{static_cast<float>(color[0]) * scale,
+                    static_cast<float>(color[1]) * scale, static_cast<float>(color[2]) * scale};
+            };
+            const auto c00 = read_sample(s0, t0), c10 = read_sample(s1, t0);
+            const auto c01 = read_sample(s0, t1), c11 = read_sample(s1, t1);
+            for (std::size_t channel = 0; channel < 3; ++channel) {
+                const float top = c00[channel] * (1.0F - fs) + c10[channel] * fs;
+                const float bottom = c01[channel] * (1.0F - fs) + c11[channel] * fs;
+                result[channel] = std::clamp(top * (1.0F - ft) + bottom * ft, 0.0F, 1.0F);
+            }
+            return result;
+        };
 
         std::vector<std::uint32_t> polygon_indices;
         polygon_indices.reserve(polygon.size());
         for (const auto source_index : polygon) {
             auto vertex = source_vertices[source_index];
-            vertex.light = face_light;
+            vertex.light = sample_light(vertex);
             if (texinfo >= 0) {
                 const auto* mapping = texinfo_data.data() + texinfo_offset;
                 const auto* position = vertex.position.data();

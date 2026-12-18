@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -45,6 +46,6 @@ struct TriangleMesh {
 // Reconstructs Source BSP face polygons and per-face texture coordinates from
 // vertices, edges, surfedges, texinfo and texdata. Polygons are fan-triangulated;
 // displacement tessellation is not yet applied.
-[[nodiscard]] TriangleMesh build_triangle_mesh(const Map& map);
+[[nodiscard]] TriangleMesh build_triangle_mesh(const Map& map, std::optional<std::uint32_t> visibility_cluster = std::nullopt);
 
 } // namespace libresource::bsp

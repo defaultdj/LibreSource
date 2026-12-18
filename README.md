@@ -8,14 +8,15 @@ This is early-stage software, **not a playable game engine yet**, and it cannot 
 
 - Mount a game directory and read loose files or VPK assets. Loose files win over archives within a mount, game paths are case-insensitive, and path traversal is rejected.
 - Parse Source VBSP maps (versions 17–21): validate the header and lump bounds, report lump sizes/record counts, parse entity key/value text, inspect worldspawn metadata, and resolve face-to-material names from the BSP texture lumps.
+- Decode Source visibility-lump PVS/PAS RLE rows and map visible clusters back to faces through BSP leaves. `bsp-render --cluster` can exclude faces outside a selected cluster's PVS.
 - Parse VMT/KeyValues material scripts, including comments, nested objects, escaped strings and UTF-8 BOMs; `bsp-materials` resolves the referenced VMT files through the mounted game search path and reports shader/base-texture metadata.
 - Decode common VTF v7.0–7.2 single-frame 2D images: RGBA/BGRA/BGRX8888, RGB/BGR888 and DXT1/DXT3/DXT5. `material-preview` follows a VMT `$basetexture` through the game search path and writes a PPM preview.
-- Reconstruct face polygons and per-face UVs from BSP vertices, edges, surfedges, texinfo and texdata; validate surfedge loops, fan-triangulate, and export as Wavefront OBJ. The renderer also decodes the first RGBExp32 light style and applies its per-face average as a simple lighting approximation. Displacements remain coarse boundary polygons.
+- Reconstruct face polygons and per-face UVs from BSP vertices, edges, surfedges, texinfo and texdata; validate surfedge loops, fan-triangulate, and export as Wavefront OBJ. The renderer also bilinearly samples the first RGBExp32 light style at face vertices, providing a vertex-lit approximation. Displacements remain coarse boundary polygons.
 - Bootstrap Vulkan when the Vulkan SDK is found: create an instance, select a GPU with a graphics queue, and create a logical device.
-- When both Vulkan and `glslc` are available, render triangulated BSP geometry offscreen through a Vulkan graphics pipeline and write a PPM image (`bsp-render`). BSP texinfo generates per-face UVs; VMT `$basetexture` references resolve through the mounted game filesystem and decoded VTF base textures are sampled in Vulkan. The first RGBExp32 light style is averaged per face (not sampled as a spatial lightmap); missing/unsupported textures use a magenta fallback. The view remains a fixed isometric inspection render, not the interactive game renderer.
+- When both Vulkan and `glslc` are available, render triangulated BSP geometry offscreen through a Vulkan graphics pipeline and write a PPM image (`bsp-render`). BSP texinfo generates per-face UVs; VMT `$basetexture` references resolve through the mounted game filesystem and decoded VTF base textures are sampled in Vulkan. The first RGBExp32 light style is sampled bilinearly at vertices (not uploaded as a full-resolution lightmap); missing/unsupported textures use a magenta fallback. A selected cluster can apply PVS face culling. The view remains a fixed isometric inspection render, not the interactive game renderer.
 - Inspect VPK archives and safely write one requested asset's bytes to stdout. The tools never execute or extract game content automatically.
 
-Compressed BSP lumps are identified but not decompressed yet. Interactive BSP rendering, VPK CRC verification, Source materials/models/lightmaps, audio, input, physics, scripting, networking, and game-specific runtime behavior remain future work.
+Compressed BSP lumps are identified but not decompressed yet. Interactive BSP rendering, full-resolution lightmap atlases, HDR and animated light styles, VPK CRC verification, Source models, audio, input, physics, scripting, networking, and game-specific runtime behavior remain future work.
 
 ## Build and tests
 
@@ -45,6 +46,7 @@ Use files from your own installation; no game assets are included.
 
 # Inspect Source BSP lumps and entity text
 ./build/libresource bsp-info "/path/to/hl2/maps/d1_trainstation_01.bsp"
+./build/libresource bsp-vis "/path/to/hl2/maps/d1_trainstation_01.bsp" 12
 ./build/libresource bsp-entities "/path/to/hl2/maps/d1_trainstation_01.bsp"
 ./build/libresource bsp-materials "/path/to/steamapps/common/Half-Life 2" "/path/to/hl2/maps/d1_trainstation_01.bsp"
 ./build/libresource material-preview "/path/to/steamapps/common/Half-Life 2" "materials/brick/brickwall001a.vmt" ./brick.ppm
@@ -52,6 +54,7 @@ Use files from your own installation; no game assets are included.
 ./build/libresource bsp-obj "/path/to/hl2/maps/d1_trainstation_01.bsp" ./d1_trainstation_01.obj
 # Requires Vulkan SDK plus glslc; writes an offscreen PPM image
 ./build/libresource bsp-render "/path/to/steamapps/common/Half-Life 2" "/path/to/hl2/maps/d1_trainstation_01.bsp" ./d1_trainstation_01.ppm 1280 720
+./build/libresource bsp-render "/path/to/steamapps/common/Half-Life 2" "/path/to/hl2/maps/d1_trainstation_01.bsp" ./cluster-12.ppm --cluster 12
 ```
 
 ## Development roadmap
