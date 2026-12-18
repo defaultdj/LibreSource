@@ -1,0 +1,478 @@
+#include "libresource/model/scene.hpp"
+
+#include "libresource/filesystem/game_filesystem.hpp"
+#include "libresource/material/keyvalues.hpp"
+#include "libresource/texture/vtf.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdint>
+#include <fstream>
+#include <iostream>
+#include <limits>
+#include <map>
+#include <memory>
+#include <optional>
+#include <set>
+#include <stdexcept>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+
+namespace libresource::model {
+namespace {
+std::array<float, 3> rotate(const std::array<float, 3>& value, const std::array<float, 3>& angles) {
+    constexpr float kRadians = 0.01745329251994329577F;
+    const float pitch = angles[0] * kRadians;
+    const float yaw = angles[1] * kRadians;
+    const float roll = angles[2] * kRadians;
+    const float sp = std::sin(pitch), cp = std::cos(pitch);
+    const float sy = std::sin(yaw), cy = std::cos(yaw);
+    const float sr = std::sin(roll), cr = std::cos(roll);
+    return {
+        (cp * cy) * value[0] + (sr * sp * cy - cr * sy) * value[1] + (cr * sp * cy + sr * sy) * value[2],
+        (cp * sy) * value[0] + (sr * sp * sy + cr * cy) * value[1] + (cr * sp * sy - sr * cy) * value[2],
+        (-sp) * value[0] + (sr * cp) * value[1] + (cr * cp) * value[2]
+    };
+}
+
+std::string safe_name(std::string name) {
+    for (auto& ch : name)
+        if (!(std::isalnum(static_cast<unsigned char>(ch)) || ch == '_' || ch == '-' || ch == '.')) ch = '_';
+    return name.empty() ? "prop" : name;
+}
+std::string bsp_material_id(std::size_t index, const bsp::MaterialSlot& material) {
+    return "bsp_" + std::to_string(index) + "_" + safe_name(material.name.empty() ? "fallback" : material.name);
+}
+std::string model_material_id(const Mesh& mesh) {
+    return "mdl_" + safe_name(mesh.material_name.empty() ? "unassigned" : mesh.material_name);
+}
+
+std::string lower_ascii(std::string value) {
+    std::transform(value.begin(), value.end(), value.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    return value;
+}
+
+std::string normalize_material_script_path(std::string path) {
+    std::replace(path.begin(), path.end(), '\\', '/');
+    const auto lowercase = lower_ascii(path);
+    if (lowercase.starts_with("materials/")) path.erase(0, 10);
+    auto extension = lower_ascii(path);
+    if (extension.ends_with(".vmt")) path.resize(path.size() - 4);
+    return "materials/" + path + ".vmt";
+}
+
+std::optional<std::string> find_vmt_diffuse_path(
+    filesystem::GameFileSystem& game_files, const std::string& vmt_path,
+    std::unordered_set<std::string>& visited, unsigned depth,
+    std::string* no_texture_reason) {
+    if (depth > 16) throw std::runtime_error("VMT include nesting exceeds 16 levels");
+    const auto normalized_path = normalize_material_script_path(vmt_path);
+    if (!visited.insert(lower_ascii(normalized_path)).second)
+        throw std::runtime_error("cyclic VMT include: " + normalized_path);
+    const auto vmt_bytes = game_files.read(normalized_path);
+    if (!vmt_bytes) throw std::runtime_error("VMT is missing: " + normalized_path);
+    std::string source(vmt_bytes->begin(), vmt_bytes->end());
+    if (const auto nul = source.find('\0'); nul != std::string::npos) source.resize(nul);
+    const auto parsed = material::KeyValues::parse(source);
+    auto base_texture = parsed.base_texture();
+    if (base_texture.empty()) {
+        const auto* secondary_texture = parsed.find("$basetexture2");
+        if (secondary_texture && !secondary_texture->is_object()) base_texture = secondary_texture->value;
+    }
+    if (!base_texture.empty()) return base_texture;
+
+    const auto* include = parsed.find("include");
+    if (!include || include->is_object() || include->value.empty()) {
+        if (no_texture_reason && lower_ascii(parsed.shader_name()) == "water")
+            *no_texture_reason = "Water shader (reflection/refraction; diffuse water rendering unsupported)";
+        return std::nullopt;
+    }
+    return find_vmt_diffuse_path(game_files, include->value, visited, depth + 1, no_texture_reason);
+}
+
+std::optional<std::string> find_vmt_secondary_texture_path(
+    filesystem::GameFileSystem& game_files, const std::string& vmt_path,
+    std::unordered_set<std::string>& visited, unsigned depth) {
+    if (depth > 16) throw std::runtime_error("VMT include nesting exceeds 16 levels");
+    const auto normalized_path = normalize_material_script_path(vmt_path);
+    if (!visited.insert(lower_ascii(normalized_path)).second)
+        throw std::runtime_error("cyclic VMT include: " + normalized_path);
+    const auto vmt_bytes = game_files.read(normalized_path);
+    if (!vmt_bytes) throw std::runtime_error("VMT is missing: " + normalized_path);
+    std::string source(vmt_bytes->begin(), vmt_bytes->end());
+    if (const auto nul = source.find('\0'); nul != std::string::npos) source.resize(nul);
+    const auto parsed = material::KeyValues::parse(source);
+    if (const auto* texture = parsed.find("$basetexture2"); texture && !texture->is_object() && !texture->value.empty())
+        return texture->value;
+    const auto* include = parsed.find("include");
+    if (!include || include->is_object() || include->value.empty()) return std::nullopt;
+    return find_vmt_secondary_texture_path(game_files, include->value, visited, depth + 1);
+}
+
+std::optional<texture::RgbaTexture> load_vtf_texture_path(
+    filesystem::GameFileSystem& game_files, std::string base_texture,
+    std::string* no_texture_reason, std::string* resolved_vtf_path) {
+    std::replace(base_texture.begin(), base_texture.end(), '\\', '/');
+    auto lowercase = lower_ascii(base_texture);
+    if (lowercase.starts_with("materials/")) {
+        base_texture.erase(0, 10);
+        lowercase.erase(0, 10);
+    }
+    if (lowercase.starts_with("_rt_")) {
+        if (no_texture_reason) *no_texture_reason = "engine render target";
+        return std::nullopt;
+    }
+    if (lowercase.ends_with(".vtf")) base_texture.resize(base_texture.size() - 4);
+    const auto vtf_path = "materials/" + base_texture + ".vtf";
+    if (resolved_vtf_path) *resolved_vtf_path = vtf_path;
+    const auto vtf_bytes = game_files.read(vtf_path);
+    if (!vtf_bytes) throw std::runtime_error("VTF is missing: " + vtf_path);
+    return texture::decode_vtf(*vtf_bytes);
+}
+
+std::optional<texture::RgbaTexture> load_vmt_base_texture(
+    filesystem::GameFileSystem& game_files, const std::string& vmt_path,
+    std::string* no_texture_reason = nullptr, std::string* resolved_vtf_path = nullptr) {
+    std::unordered_set<std::string> visited;
+    const auto base_texture_path = find_vmt_diffuse_path(game_files, vmt_path, visited, 0, no_texture_reason);
+    if (!base_texture_path) {
+        if (no_texture_reason && no_texture_reason->empty())
+            *no_texture_reason = "VMT/Patch chain has no base texture";
+        return std::nullopt;
+    }
+    return load_vtf_texture_path(game_files, *base_texture_path, no_texture_reason, resolved_vtf_path);
+}
+
+std::optional<texture::RgbaTexture> load_vmt_base_texture2(
+    filesystem::GameFileSystem& game_files, const std::string& vmt_path,
+    std::string* resolved_vtf_path = nullptr) {
+    std::unordered_set<std::string> visited;
+    const auto base_texture_path = find_vmt_secondary_texture_path(game_files, vmt_path, visited, 0);
+    if (!base_texture_path) return std::nullopt;
+    return load_vtf_texture_path(game_files, *base_texture_path, nullptr, resolved_vtf_path);
+}
+
+void write_texture_ppm(const std::filesystem::path& path, const texture::RgbaTexture& image) {
+    const auto expected = static_cast<std::uint64_t>(image.width) * image.height * 4;
+    if (image.width == 0 || image.height == 0 || expected != image.pixels.size())
+        throw std::runtime_error("decoded texture has an invalid pixel buffer");
+    std::ofstream output(path, std::ios::binary);
+    if (!output) throw std::runtime_error("cannot create PPM texture: " + path.string());
+    output << "P6\n" << image.width << ' ' << image.height << "\n255\n";
+    for (std::size_t i = 0; i < image.pixels.size(); i += 4) {
+        output.put(static_cast<char>(image.pixels[i]));
+        output.put(static_cast<char>(image.pixels[i + 1]));
+        output.put(static_cast<char>(image.pixels[i + 2]));
+    }
+    if (!output) throw std::runtime_error("failed while writing PPM texture: " + path.string());
+}
+}
+
+std::vector<PlacedModel> load_static_prop_models(
+    filesystem::GameFileSystem& game_files, const std::vector<bsp::StaticPropInstance>& static_props) {
+    std::unordered_map<std::string, std::shared_ptr<const StaticModel>> model_cache;
+    std::unordered_set<std::string> failed_models;
+    std::vector<PlacedModel> placed_models;
+    placed_models.reserve(static_props.size());
+    for (const auto& prop : static_props) {
+        const auto model_key = prop.model_path + "#skin=" + std::to_string(prop.skin);
+        auto found = model_cache.find(model_key);
+        if (found == model_cache.end() && !failed_models.contains(model_key)) {
+            try {
+                const std::filesystem::path model_file(prop.model_path);
+                std::string extension = model_file.extension().string();
+                std::transform(extension.begin(), extension.end(), extension.begin(),
+                               [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+                if (extension != ".mdl") throw std::runtime_error("static-prop model path does not end in .mdl");
+                if (prop.skin < 0) throw std::runtime_error("static-prop has a negative skin family");
+                const auto stem = model_file.parent_path() / model_file.stem();
+                auto vvd_path = stem; vvd_path += ".vvd";
+                auto vtx_path = stem; vtx_path += ".dx90.vtx";
+                const auto mdl_bytes = game_files.read(prop.model_path);
+                const auto vvd_bytes = game_files.read(vvd_path.generic_string());
+                const auto vtx_bytes = game_files.read(vtx_path.generic_string());
+                if (!mdl_bytes || !vvd_bytes || !vtx_bytes)
+                    throw std::runtime_error("one or more MDL/VVD/VTX assets are missing from mounted game files");
+                auto loaded = std::make_shared<const StaticModel>(
+                    load_static_model(*mdl_bytes, *vvd_bytes, *vtx_bytes, static_cast<std::uint32_t>(prop.skin)));
+                found = model_cache.emplace(model_key, std::move(loaded)).first;
+            } catch (const std::exception& error) {
+                failed_models.insert(model_key);
+                std::cerr << "warning: skipping static prop " << prop.model_path << " (skin " << prop.skin << "): "
+                          << error.what() << '\n';
+            }
+        }
+        if (found == model_cache.end()) continue;
+        placed_models.push_back({std::filesystem::path(prop.model_path).stem().string(),
+                                 prop.origin, prop.angles, found->second});
+    }
+    return placed_models;
+}
+
+void append_placed_models(bsp::TriangleMesh& world, const std::vector<PlacedModel>& props) {
+    std::map<std::string, std::uint32_t> material_indices;
+    for (std::uint32_t i = 0; i < world.materials.size(); ++i) {
+        const auto& material = world.materials[i];
+        const auto key = material.vmt_path.empty() ? "name:" + material.name : "vmt:" + material.vmt_path;
+        material_indices.emplace(key, i);
+    }
+    for (const auto& prop : props) {
+        if (!prop.model) continue;
+        for (const auto& mesh : prop.model->meshes) {
+            if (mesh.indices.empty()) continue;
+            const auto max_index = static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max());
+            if (mesh.vertices.size() > max_index || mesh.indices.size() > max_index ||
+                world.vertices.size() > max_index - mesh.vertices.size() ||
+                world.indices.size() > max_index - mesh.indices.size())
+                throw std::runtime_error("combined BSP/static-prop scene exceeds 32-bit mesh limits");
+            const auto vertex_base = static_cast<std::uint32_t>(world.vertices.size());
+            const auto first_index = static_cast<std::uint32_t>(world.indices.size());
+            for (const auto& vertex : mesh.vertices) {
+                const auto position = rotate(vertex.position, prop.angles);
+                bsp::MeshVertex combined;
+                combined.position = {position[0] + prop.origin[0], position[1] + prop.origin[1], position[2] + prop.origin[2]};
+                combined.uv = vertex.uv;
+                world.vertices.push_back(combined);
+            }
+            for (const auto index : mesh.indices) {
+                if (index >= mesh.vertices.size()) throw std::runtime_error("model mesh index exceeds its vertex buffer");
+                world.indices.push_back(vertex_base + index);
+            }
+            const auto key = mesh.material_vmt_path.empty() ? "name:" + mesh.material_name : "vmt:" + mesh.material_vmt_path;
+            auto found = material_indices.find(key);
+            if (found == material_indices.end()) {
+                const auto next = static_cast<std::uint32_t>(world.materials.size());
+                world.materials.push_back({mesh.material_name.empty() ? "model_material" : mesh.material_name, mesh.material_vmt_path});
+                found = material_indices.emplace(key, next).first;
+            }
+            const auto index_count = static_cast<std::uint32_t>(mesh.indices.size());
+            world.faces.push_back({first_index, index_count, -1, found->second});
+            const auto triangles = index_count / 3;
+            if (triangles > std::numeric_limits<std::uint32_t>::max() - world.stats.triangles ||
+                world.stats.rendered_faces == std::numeric_limits<std::uint32_t>::max() ||
+                world.stats.source_faces == std::numeric_limits<std::uint32_t>::max())
+                throw std::runtime_error("combined BSP/static-prop scene statistics overflow");
+            world.stats.triangles += triangles;
+            ++world.stats.rendered_faces;
+            ++world.stats.source_faces;
+        }
+    }
+}
+
+void write_scene_obj(const bsp::TriangleMesh& world, const std::vector<PlacedModel>& props,
+                     const std::filesystem::path& output_path,
+                     const std::unordered_map<std::string, std::string>& diffuse_texture_files) {
+    const auto material_path = output_path.parent_path() / (output_path.stem().string() + ".mtl");
+    std::ofstream mtl(material_path);
+    if (!mtl) throw std::runtime_error("cannot create material library: " + material_path.string());
+    std::map<std::string, std::string> materials;
+    for (std::size_t i = 0; i < world.materials.size(); ++i)
+        materials.emplace(bsp_material_id(i, world.materials[i]), world.materials[i].vmt_path);
+    for (const auto& prop : props) {
+        if (!prop.model) continue;
+        for (const auto& mesh : prop.model->meshes)
+            if (!mesh.material_name.empty()) materials.emplace(model_material_id(mesh), mesh.material_vmt_path);
+    }
+    mtl.precision(9);
+    for (const auto& [name, vmt_path] : materials) {
+        mtl << "newmtl " << name << '\n' << "Kd 1 1 1\n" << "illum 2\n";
+        if (!vmt_path.empty()) {
+            mtl << "# Source VMT: " << vmt_path << '\n';
+            const auto texture = diffuse_texture_files.find(vmt_path);
+            if (texture != diffuse_texture_files.end()) mtl << "map_Kd " << texture->second << '\n';
+        }
+        mtl << '\n';
+    }
+    if (!mtl) throw std::runtime_error("failed writing material library: " + material_path.string());
+
+    std::ofstream out(output_path);
+    if (!out) throw std::runtime_error("cannot create OBJ file: " + output_path.string());
+    out << "mtllib " << material_path.filename().string() << '\n';
+    out.precision(9);
+    std::uint64_t vertex_base = 1;
+    std::uint64_t uv_base = 1;
+    std::uint64_t normal_base = 1;
+
+    out << "o world_bsp\n";
+    for (const auto& vertex : world.vertices)
+        out << "v " << vertex.position[0] << ' ' << vertex.position[1] << ' ' << vertex.position[2] << '\n';
+    for (const auto& vertex : world.vertices) out << "vt " << vertex.uv[0] << ' ' << vertex.uv[1] << '\n';
+    for (const auto& face : world.faces) {
+        out << "g bsp_material_" << face.material_index << '\n';
+        if (face.material_index < world.materials.size())
+            out << "usemtl " << bsp_material_id(face.material_index, world.materials[face.material_index]) << '\n';
+        const auto end = static_cast<std::size_t>(face.first_index) + face.index_count;
+        for (std::size_t i = face.first_index; i + 2 < end; i += 3) {
+            out << "f";
+            for (std::size_t k = 0; k < 3; ++k) {
+                const auto index = vertex_base + world.indices[i + k];
+                out << ' ' << index << '/' << uv_base + world.indices[i + k];
+            }
+            out << '\n';
+        }
+    }
+    vertex_base += world.vertices.size();
+    uv_base += world.vertices.size();
+
+    for (std::size_t prop_index = 0; prop_index < props.size(); ++prop_index) {
+        const auto& prop = props[prop_index];
+        if (!prop.model) continue;
+        for (const auto& mesh : prop.model->meshes) {
+            out << "o " << safe_name(prop.name) << '_' << prop_index << '_' << safe_name(mesh.name) << '\n';
+            if (!mesh.material_name.empty()) out << "usemtl " << model_material_id(mesh) << '\n';
+            for (const auto& vertex : mesh.vertices) {
+                const auto position = rotate(vertex.position, prop.angles);
+                out << "v " << position[0] + prop.origin[0] << ' '
+                    << position[1] + prop.origin[1] << ' ' << position[2] + prop.origin[2] << '\n';
+            }
+            for (const auto& vertex : mesh.vertices) out << "vt " << vertex.uv[0] << ' ' << vertex.uv[1] << '\n';
+            for (const auto& vertex : mesh.vertices) {
+                auto normal = rotate(vertex.normal, prop.angles);
+                const auto length = std::sqrt(normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]);
+                if (length > 0.0F) for (auto& component : normal) component /= length;
+                out << "vn " << normal[0] << ' ' << normal[1] << ' ' << normal[2] << '\n';
+            }
+            for (std::size_t i = 0; i + 2 < mesh.indices.size(); i += 3) {
+                out << "f";
+                for (std::size_t k = 0; k < 3; ++k) {
+                    const auto index = static_cast<std::uint64_t>(mesh.indices[i + k]);
+                    out << ' ' << vertex_base + index << '/' << uv_base + index << '/' << normal_base + index;
+                }
+                out << '\n';
+            }
+            vertex_base += mesh.vertices.size();
+            uv_base += mesh.vertices.size();
+            normal_base += mesh.vertices.size();
+        }
+    }
+    if (!out) throw std::runtime_error("failed while writing OBJ file: " + output_path.string());
+}
+
+SceneMaterialTextures load_scene_material_texture_sets(
+    const bsp::TriangleMesh& scene, filesystem::GameFileSystem& game_files) {
+    SceneMaterialTextures result;
+    auto& images = result.base;
+    images.reserve(scene.materials.size());
+    result.secondary.reserve(scene.materials.size());
+    std::size_t textured_count = 0;
+    std::size_t untextured_count = 0;
+    std::size_t decode_fallback_count = 0;
+    std::size_t secondary_texture_count = 0;
+    std::vector<std::size_t> face_counts(scene.materials.size(), 0);
+    std::vector<std::size_t> triangle_counts(scene.materials.size(), 0);
+    for (const auto& face : scene.faces) {
+        if (face.material_index >= scene.materials.size()) continue;
+        ++face_counts[face.material_index];
+        triangle_counts[face.material_index] += face.index_count / 3;
+    }
+    std::vector<std::string> untextured_details;
+    std::vector<std::pair<std::size_t, std::string>> textured_details;
+    for (std::size_t material_index = 0; material_index < scene.materials.size(); ++material_index) {
+        const auto& material_slot = scene.materials[material_index];
+        const auto usage = " [" + std::to_string(face_counts[material_index]) + " faces, " +
+            std::to_string(triangle_counts[material_index]) + " triangles]";
+        if (material_slot.vmt_path.empty()) {
+            images.push_back(texture::RgbaTexture{1, 1, 0, {255, 255, 255, 255}});
+            result.secondary.push_back(std::nullopt);
+            ++untextured_count;
+            untextured_details.push_back(material_slot.name + " (no VMT path)" + usage);
+            continue;
+        }
+        try {
+            std::string no_texture_reason;
+            std::string resolved_vtf_path;
+            auto image = load_vmt_base_texture(game_files, material_slot.vmt_path,
+                                               &no_texture_reason, &resolved_vtf_path);
+            if (image) {
+                images.push_back(std::move(*image));
+                ++textured_count;
+                std::string resolved_secondary_path;
+                std::optional<texture::RgbaTexture> secondary;
+                try {
+                    secondary = load_vmt_base_texture2(game_files, material_slot.vmt_path,
+                                                       &resolved_secondary_path);
+                } catch (const std::exception& error) {
+                    std::cerr << "warning: " << material_slot.name << " secondary texture: "
+                              << error.what() << " (using base texture for both layers)\n";
+                }
+                const bool has_vertex_blend = secondary.has_value();
+                if (has_vertex_blend) ++secondary_texture_count;
+                result.secondary.push_back(std::move(secondary));
+                if (triangle_counts[material_index] != 0)
+                    textured_details.emplace_back(triangle_counts[material_index], material_slot.name +
+                        " -> " + resolved_vtf_path +
+                        (has_vertex_blend ? " + " + resolved_secondary_path : std::string{}) + usage);
+            } else {
+                images.push_back(texture::RgbaTexture{1, 1, 0, {255, 255, 255, 255}});
+                result.secondary.push_back(std::nullopt);
+                ++untextured_count;
+                untextured_details.push_back(material_slot.name + " (" + no_texture_reason + ")" + usage);
+            }
+        } catch (const std::exception& error) {
+            std::cerr << "warning: " << material_slot.name << ": " << error.what() << " (using magenta fallback)\n";
+            images.push_back(texture::RgbaTexture{1, 1, 0, {255, 0, 255, 255}});
+            result.secondary.push_back(std::nullopt);
+            ++decode_fallback_count;
+        }
+    }
+    std::cerr << "info: decoded " << textured_count << '/' << scene.materials.size()
+              << " VMT diffuse textures (material slots, not surface coverage); " << untextured_count << " materials have none"
+              << " (white/vertex-light fallback), " << decode_fallback_count
+              << " used magenta fallback; " << secondary_texture_count
+              << " materials have $basetexture2 for vertex blending\n";
+    std::stable_sort(textured_details.begin(), textured_details.end(),
+                     [](const auto& lhs, const auto& rhs) { return lhs.first > rhs.first; });
+    constexpr std::size_t max_texture_details = 12;
+    for (std::size_t i = 0; i < std::min(textured_details.size(), max_texture_details); ++i)
+        std::cerr << "info: textured material: " << textured_details[i].second << '\n';
+    constexpr std::size_t max_untextured_details = 12;
+    for (std::size_t i = 0; i < std::min(untextured_details.size(), max_untextured_details); ++i)
+        std::cerr << "info: untextured material: " << untextured_details[i] << '\n';
+    if (untextured_details.size() > max_untextured_details)
+        std::cerr << "info: ... and " << untextured_details.size() - max_untextured_details
+                  << " more untextured materials\n";
+    return result;
+}
+
+std::vector<texture::RgbaTexture> load_scene_material_textures(
+    const bsp::TriangleMesh& scene, filesystem::GameFileSystem& game_files) {
+    auto textures = load_scene_material_texture_sets(scene, game_files);
+    return std::move(textures.base);
+}
+
+std::size_t export_textured_scene_obj(const bsp::TriangleMesh& world, const std::vector<PlacedModel>& props,
+                                      filesystem::GameFileSystem& game_files,
+                                      const std::filesystem::path& output_path) {
+    std::set<std::string> material_paths;
+    for (const auto& material : world.materials)
+        if (!material.vmt_path.empty()) material_paths.insert(material.vmt_path);
+    for (const auto& prop : props) {
+        if (!prop.model) continue;
+        for (const auto& mesh : prop.model->meshes)
+            if (!mesh.material_vmt_path.empty()) material_paths.insert(mesh.material_vmt_path);
+    }
+
+    const auto texture_directory = output_path.parent_path() / (output_path.stem().string() + "_textures");
+    std::unordered_map<std::string, std::string> diffuse_texture_files;
+    std::size_t texture_index = 0;
+    for (const auto& vmt_path : material_paths) {
+        try {
+            const auto image = load_vmt_base_texture(game_files, vmt_path);
+            if (!image) continue;
+            std::filesystem::create_directories(texture_directory);
+            const auto filename = "texture_" + std::to_string(texture_index++) + ".ppm";
+            write_texture_ppm(texture_directory / filename, *image);
+            diffuse_texture_files.emplace(vmt_path,
+                (texture_directory.filename() / filename).generic_string());
+        } catch (const std::exception& error) {
+            std::cerr << "warning: no diffuse texture for " << vmt_path << ": " << error.what() << '\n';
+        }
+    }
+    write_scene_obj(world, props, output_path, diffuse_texture_files);
+    return diffuse_texture_files.size();
+}
+
+} // namespace libresource::model

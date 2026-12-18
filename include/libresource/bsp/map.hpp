@@ -1,0 +1,84 @@
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <optional>
+#include <span>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace libresource::bsp {
+
+inline constexpr std::size_t kLumpCount = 64;
+
+struct LumpInfo {
+    std::uint32_t offset{};
+    std::uint32_t length{};
+    std::int32_t version{};
+    std::uint32_t four_cc{};
+    std::string name;
+    std::uint32_t record_size{};
+    [[nodiscard]] std::uint32_t record_count() const noexcept {
+        const auto data_length = four_cc != 0 ? four_cc : length;
+        return record_size == 0 ? 0 : data_length / record_size;
+    }
+    [[nodiscard]] std::uint32_t trailing_bytes() const noexcept {
+        const auto data_length = four_cc != 0 ? four_cc : length;
+        return record_size == 0 ? 0 : data_length % record_size;
+    }
+};
+
+struct Entity {
+    std::unordered_map<std::string, std::string> properties;
+    [[nodiscard]] std::string value(const std::string& key) const;
+};
+
+struct MaterialReference {
+    std::string name;
+    std::string game_path;
+    std::uint32_t face_count{};
+};
+
+struct StaticPropInstance {
+    std::string model_path;
+    std::array<float, 3> origin{};
+    std::array<float, 3> angles{}; // Source pitch, yaw, roll in degrees
+    std::int32_t skin{};
+};
+
+// Read-only parser for Valve Source BSP files (VBSP). Source LZMA-compressed
+// lumps are decoded when built with liblzma; other lump data remains read-only.
+class Map {
+public:
+    static Map open(const std::filesystem::path& file);
+    // Parses a BSP held in memory, e.g. one read from a VPK archive.
+    static Map from_bytes(std::span<const std::uint8_t> bytes, const std::filesystem::path& source_name);
+    static Map from_bytes(std::vector<std::uint8_t> bytes, const std::filesystem::path& source_name);
+
+    [[nodiscard]] std::uint32_t version() const noexcept { return version_; }
+    [[nodiscard]] std::int32_t revision() const noexcept { return revision_; }
+    [[nodiscard]] const std::array<LumpInfo, kLumpCount>& lumps() const noexcept { return lumps_; }
+    [[nodiscard]] const std::vector<Entity>& entities() const noexcept { return entities_; }
+    [[nodiscard]] std::span<const std::uint8_t> lump_bytes(std::size_t index) const;
+    [[nodiscard]] std::vector<std::string> face_materials() const;
+    [[nodiscard]] std::vector<MaterialReference> materials() const;
+    [[nodiscard]] std::vector<StaticPropInstance> static_props(std::optional<std::uint32_t> visibility_cluster = std::nullopt) const;
+    [[nodiscard]] std::vector<std::uint32_t> visible_faces(std::uint32_t cluster) const;
+    [[nodiscard]] const std::filesystem::path& file_path() const noexcept { return file_path_; }
+
+private:
+    static Map parse_owned(std::vector<std::uint8_t> bytes, const std::filesystem::path& source_name);
+
+    std::filesystem::path file_path_;
+    std::uint32_t version_{};
+    std::int32_t revision_{};
+    std::array<LumpInfo, kLumpCount> lumps_{};
+    std::vector<Entity> entities_;
+    std::vector<std::uint8_t> file_bytes_;
+    std::array<std::vector<std::uint8_t>, kLumpCount> decoded_lumps_;
+};
+
+} // namespace libresource::bsp

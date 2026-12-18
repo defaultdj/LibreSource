@@ -1,0 +1,57 @@
+#pragma once
+
+#include "libresource/bsp/geometry.hpp"
+#include "libresource/model/studio_model.hpp"
+#include "libresource/texture/vtf.hpp"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace libresource::filesystem { class GameFileSystem; }
+
+namespace libresource::model {
+
+struct PlacedModel {
+    std::string name;
+    std::array<float, 3> origin{};
+    std::array<float, 3> angles{};
+    std::shared_ptr<const StaticModel> model;
+};
+
+// Loads available static-prop model companions through mounted loose files/VPKs/BSP pakfiles.
+[[nodiscard]] std::vector<PlacedModel> load_static_prop_models(
+    filesystem::GameFileSystem& game_files, const std::vector<bsp::StaticPropInstance>& static_props);
+
+// Appends transformed prop meshes and their material slots to BSP-compatible geometry.
+void append_placed_models(bsp::TriangleMesh& world, const std::vector<PlacedModel>& props);
+
+// Combines BSP world geometry and placed static-model geometry in Wavefront OBJ.
+void write_scene_obj(const bsp::TriangleMesh& world, const std::vector<PlacedModel>& props,
+                     const std::filesystem::path& output_path,
+                     const std::unordered_map<std::string, std::string>& diffuse_texture_files = {});
+
+struct SceneMaterialTextures {
+    std::vector<texture::RgbaTexture> base;
+    std::vector<std::optional<texture::RgbaTexture>> secondary;
+};
+
+// Loads diffuse maps and optional $basetexture2 maps for WorldVertexTransition materials.
+[[nodiscard]] SceneMaterialTextures load_scene_material_texture_sets(
+    const bsp::TriangleMesh& scene, filesystem::GameFileSystem& game_files);
+// Convenience loader for clients that only need a single diffuse image per material.
+[[nodiscard]] std::vector<texture::RgbaTexture> load_scene_material_textures(
+    const bsp::TriangleMesh& scene, filesystem::GameFileSystem& game_files);
+
+// Resolves simple VMT $basetexture links, decodes supported VTFs to PPM, and writes OBJ/MTL.
+[[nodiscard]] std::size_t export_textured_scene_obj(
+    const bsp::TriangleMesh& world, const std::vector<PlacedModel>& props,
+    filesystem::GameFileSystem& game_files, const std::filesystem::path& output_path);
+
+} // namespace libresource::model

@@ -1,0 +1,326 @@
+#include "libresource/bsp/geometry.hpp"
+#include "libresource/bsp/map.hpp"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <stdexcept>
+#include <string>
+#include <vector>
+#ifdef LIBRESOURCE_HAS_LZMA
+#include <lzma.h>
+#endif
+
+namespace {
+constexpr std::size_t header_size = 1036;
+void put16(std::vector<std::uint8_t>& bytes, std::uint16_t value) {
+    bytes.push_back(static_cast<std::uint8_t>(value)); bytes.push_back(static_cast<std::uint8_t>(value >> 8U));
+}
+void put32(std::vector<std::uint8_t>& bytes, std::uint32_t value) {
+    for (unsigned shift = 0; shift < 32; shift += 8) bytes.push_back(static_cast<std::uint8_t>(value >> shift));
+}
+void patch32(std::vector<std::uint8_t>& bytes, std::size_t at, std::uint32_t value) {
+    for (unsigned shift = 0; shift < 32; shift += 8) bytes.at(at + shift / 8) = static_cast<std::uint8_t>(value >> shift);
+}
+void patch16(std::vector<std::uint8_t>& bytes, std::size_t at, std::uint16_t value) {
+    bytes.at(at) = static_cast<std::uint8_t>(value);
+    bytes.at(at + 1) = static_cast<std::uint8_t>(value >> 8U);
+}
+std::uint32_t get32(const std::vector<std::uint8_t>& bytes, std::size_t at) {
+    return static_cast<std::uint32_t>(bytes.at(at)) |
+        (static_cast<std::uint32_t>(bytes.at(at + 1)) << 8U) |
+        (static_cast<std::uint32_t>(bytes.at(at + 2)) << 16U) |
+        (static_cast<std::uint32_t>(bytes.at(at + 3)) << 24U);
+}
+void append_lump(std::vector<std::uint8_t>& file, std::size_t index, const std::vector<std::uint8_t>& lump) {
+    while (file.size() % 4 != 0) file.push_back(0);
+    patch32(file, 8 + index * 16, static_cast<std::uint32_t>(file.size()));
+    patch32(file, 12 + index * 16, static_cast<std::uint32_t>(lump.size()));
+    file.insert(file.end(), lump.begin(), lump.end());
+}
+void add_float(std::vector<std::uint8_t>& bytes, float value) { put32(bytes, std::bit_cast<std::uint32_t>(value)); }
+void require(bool condition, const char* message) {
+    if (!condition) throw std::runtime_error(message);
+}
+std::vector<std::uint8_t> make_header() {
+    std::vector<std::uint8_t> bytes;
+    put32(bytes, 0x50534256); put32(bytes, 20);
+    for (std::size_t i = 0; i < 64; ++i) { put32(bytes, 0); put32(bytes, 0); put32(bytes, 0); put32(bytes, 0); }
+    put32(bytes, 7);
+    require(bytes.size() == header_size, "test header has wrong size");
+    return bytes;
+}
+#ifdef LIBRESOURCE_HAS_LZMA
+std::vector<std::uint8_t> make_source_lzma_lump(const std::vector<std::uint8_t>& data) {
+    lzma_options_lzma options{};
+    require(!lzma_lzma_preset(&options, LZMA_PRESET_DEFAULT), "failed to set test LZMA options");
+    lzma_filter filters[2]{{LZMA_FILTER_LZMA1, &options}, {LZMA_VLI_UNKNOWN, nullptr}};
+    std::array<std::uint8_t, 5> properties{};
+    require(lzma_properties_encode(&filters[0], properties.data()) == LZMA_OK, "failed to encode test LZMA properties");
+    std::vector<std::uint8_t> compressed(data.size() + 1024);
+    std::size_t compressed_size = 0;
+    require(lzma_raw_buffer_encode(filters, nullptr, data.data(), data.size(), compressed.data(), &compressed_size,
+                                  compressed.size()) == LZMA_OK, "failed to compress test BSP lump");
+    compressed.resize(compressed_size);
+    std::vector<std::uint8_t> lump{'L', 'Z', 'M', 'A'};
+    put32(lump, static_cast<std::uint32_t>(data.size()));
+    put32(lump, static_cast<std::uint32_t>(compressed.size()));
+    lump.insert(lump.end(), properties.begin(), properties.end());
+    lump.insert(lump.end(), compressed.begin(), compressed.end());
+    return lump;
+}
+#endif
+void write_file(const std::filesystem::path& path, const std::vector<std::uint8_t>& bytes) {
+    std::ofstream output(path, std::ios::binary);
+    output.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+}
+}
+
+int main() {
+    const auto path = std::filesystem::temp_directory_path() / "libresource-map-ok.bsp";
+    const auto bad_path = std::filesystem::temp_directory_path() / "libresource-map-bad.bsp";
+    const auto obj_path = std::filesystem::temp_directory_path() / "libresource-map-preview.obj";
+    const auto mtl_path = std::filesystem::temp_directory_path() / "libresource-map-preview.mtl";
+#ifdef LIBRESOURCE_HAS_LZMA
+    const auto compressed_path = std::filesystem::temp_directory_path() / "libresource-map-compressed.bsp";
+#endif
+    try {
+        const std::string entity_text = "{\n\"classname\" \"worldspawn\"\n\"message\" \"Test \\\"Map\\\"\"\n}\n{\"classname\" \"light\" \"_light\" \"255 200 100 200\"}\n";
+        auto bytes = make_header();
+        std::vector<std::uint8_t> entities(entity_text.begin(), entity_text.end()); entities.push_back(0);
+        append_lump(bytes, 0, entities);
+
+        std::vector<std::uint8_t> vertices;
+        for (const auto& position : std::vector<std::array<float, 3>>{{0, 0, 0}, {128, 0, 0}, {128, 128, 0}, {0, 128, 0}})
+            for (const auto component : position) add_float(vertices, component);
+        append_lump(bytes, 3, vertices);
+
+        std::vector<std::uint8_t> edges;
+        for (const auto pair : std::vector<std::array<std::uint16_t, 2>>{{0, 1}, {1, 2}, {2, 3}, {3, 0}}) {
+            put16(edges, pair[0]); put16(edges, pair[1]);
+        }
+        append_lump(bytes, 12, edges);
+        std::vector<std::uint8_t> surfedges;
+        for (const std::uint32_t edge : {0U, 1U, 2U, 3U}) put32(surfedges, edge);
+        append_lump(bytes, 13, surfedges);
+        std::vector<std::uint8_t> texdata(32, 0);
+        patch32(texdata, 16, 128); patch32(texdata, 20, 128);
+        append_lump(bytes, 2, texdata);
+        std::vector<std::uint8_t> texinfo(3 * 72, 0);
+        patch32(texinfo, 2 * 72, std::bit_cast<std::uint32_t>(1.0F));
+        patch32(texinfo, 2 * 72 + 20, std::bit_cast<std::uint32_t>(1.0F));
+        patch32(texinfo, 2 * 72 + 32, std::bit_cast<std::uint32_t>(1.0F / 128.0F));
+        patch32(texinfo, 2 * 72 + 52, std::bit_cast<std::uint32_t>(1.0F / 128.0F));
+        patch32(texinfo, 2 * 72 + 68, 0);
+        append_lump(bytes, 6, texinfo);
+        std::vector<std::uint8_t> material_name{'b','r','i','c','k','/','w','a','l','l',0};
+        append_lump(bytes, 43, material_name);
+        std::vector<std::uint8_t> string_table;
+        put32(string_table, 0);
+        append_lump(bytes, 44, string_table);
+        std::vector<std::uint8_t> faces;
+        put16(faces, 0); faces.push_back(0); faces.push_back(0); put32(faces, 0);
+        put16(faces, 4); put16(faces, 2); // edge count and texinfo
+        faces.resize(56, 0);
+        patch16(faces, 12, 0xffff); // no displacement
+        faces[16] = 0; faces[17] = 255; faces[18] = 255; faces[19] = 255;
+        patch32(faces, 20, 0); // light sample offset
+        patch32(faces, 36, 1); patch32(faces, 40, 1); // 2x2 luxel sample grid
+        append_lump(bytes, 7, faces);
+        std::vector<std::uint8_t> lighting{
+            0, 0, 0, 248,       // top left: black
+            255, 0, 0, 248,     // top right: red
+            0, 255, 0, 248,     // bottom left: green
+            0, 0, 255, 248      // bottom right: blue
+        };
+        append_lump(bytes, 8, lighting);
+        std::vector<std::uint8_t> visibility;
+        put32(visibility, 2);
+        put32(visibility, 20); put32(visibility, 21);
+        put32(visibility, 22); put32(visibility, 23);
+        visibility.insert(visibility.end(), {1, 1, 2, 2}); // isolated PVS/PAS rows for clusters 0 and 1
+        append_lump(bytes, 4, visibility);
+        std::vector<std::uint8_t> leaves(64, 0);
+        patch32(leaves, 0, 0); // contents
+        leaves[20] = 0; leaves[21] = 0; leaves[22] = 1; leaves[23] = 0;
+        leaves[36] = 1; // second leaf belongs to cluster 1
+        append_lump(bytes, 10, leaves);
+        std::vector<std::uint8_t> leaf_faces;
+        put16(leaf_faces, 0);
+        append_lump(bytes, 16, leaf_faces);
+
+        std::vector<std::uint8_t> game_directory;
+        put32(game_directory, 1); // one game-lump entry
+        put32(game_directory, 0x70727073U); // sprp
+        put16(game_directory, 0); put16(game_directory, 4); // flags, static-prop version
+        put32(game_directory, 0); put32(game_directory, 0); // patched absolute offset and length
+        append_lump(bytes, 35, game_directory);
+        std::vector<std::uint8_t> static_props;
+        put32(static_props, 1); // model dictionary count
+        const std::string prop_model = "models/test_prop.mdl";
+        static_props.insert(static_props.end(), prop_model.begin(), prop_model.end());
+        static_props.resize(static_props.size() + (128 - prop_model.size()), 0);
+        put32(static_props, 2); // leaf count
+        put16(static_props, 0); put16(static_props, 1);
+        put32(static_props, 2); // instance count
+        const auto append_prop = [&](float x, std::uint16_t first_leaf, std::int32_t skin) {
+            add_float(static_props, x); add_float(static_props, 20); add_float(static_props, 30);
+            add_float(static_props, 0); add_float(static_props, 90); add_float(static_props, 0);
+            put16(static_props, 0); put16(static_props, first_leaf); put16(static_props, 1); // model, first leaf, leaf count
+            static_props.push_back(1); static_props.push_back(0); // solid, flags
+            put32(static_props, static_cast<std::uint32_t>(skin));
+            add_float(static_props, 1000); add_float(static_props, 2000);
+            add_float(static_props, 10); add_float(static_props, 20); add_float(static_props, 30); // lighting origin
+        };
+        append_prop(10, 0, 3);
+        append_prop(40, 1, 4);
+        require(static_props.size() == 4 + 128 + 4 + 4 + 4 + 112, "static-prop fixture has wrong record size");
+        const auto game_directory_offset = static_cast<std::size_t>(bytes[8 + 35 * 16]) |
+            (static_cast<std::size_t>(bytes[9 + 35 * 16]) << 8U) |
+            (static_cast<std::size_t>(bytes[10 + 35 * 16]) << 16U) |
+            (static_cast<std::size_t>(bytes[11 + 35 * 16]) << 24U);
+        const auto static_props_offset = static_cast<std::uint32_t>(bytes.size());
+        patch32(bytes, game_directory_offset + 4 + 8, static_props_offset);
+        patch32(bytes, game_directory_offset + 4 + 12, static_cast<std::uint32_t>(static_props.size()));
+        bytes.insert(bytes.end(), static_props.begin(), static_props.end());
+        write_file(path, bytes);
+#ifdef LIBRESOURCE_HAS_LZMA
+        const std::string compressed_entity_text = R"({"classname" "worldspawn"})";
+        std::vector<std::uint8_t> compressed_entity_bytes(compressed_entity_text.begin(), compressed_entity_text.end());
+        compressed_entity_bytes.push_back(0);
+        auto compressed_bsp = make_header();
+        const auto compressed_lump = make_source_lzma_lump(compressed_entity_bytes);
+        append_lump(compressed_bsp, 0, compressed_lump);
+        patch32(compressed_bsp, 8 + 12, static_cast<std::uint32_t>(compressed_entity_bytes.size()));
+        write_file(compressed_path, compressed_bsp);
+        const auto compressed_map = libresource::bsp::Map::open(compressed_path);
+        require(compressed_map.entities().size() == 1 && compressed_map.entities()[0].value("classname") == "worldspawn",
+                "Source LZMA-compressed entity lump was not decoded");
+        require(std::equal(compressed_map.lump_bytes(0).begin(), compressed_map.lump_bytes(0).end(),
+                           compressed_entity_bytes.begin(), compressed_entity_bytes.end()),
+                "decoded BSP lump bytes differ from original data");
+#endif
+
+        const auto map = libresource::bsp::Map::open(path);
+        const auto memory_map = libresource::bsp::Map::from_bytes(bytes, "maps/packed_test.bsp");
+        require(memory_map.version() == map.version() && memory_map.file_path() == "maps/packed_test.bsp" &&
+                memory_map.entities().size() == map.entities().size(), "in-memory BSP parsing differs from file parsing");
+        require(map.visible_faces(0) == std::vector<std::uint32_t>({0}), "PVS leaf-to-face mapping failed");
+        require(map.version() == 20, "wrong BSP version");
+        require(map.revision() == 7, "wrong BSP revision");
+        require(map.entities().size() == 2, "wrong entity count");
+        require(map.entities()[0].value("classname") == "worldspawn", "worldspawn was not parsed");
+        require(map.entities()[0].value("message") == "Test \"Map\"", "quoted entity value was not unescaped");
+        require(map.entities()[1].value("classname") == "light", "second entity was not parsed");
+        require(map.lumps()[3].name == "Vertices", "lump table name mismatch");
+        const auto props = map.static_props();
+        require(props.size() == 2 && props[0].model_path == "models/test_prop.mdl", "static-prop dictionary was not parsed");
+        require(props[0].origin == std::array<float, 3>{10, 20, 30} &&
+                props[0].angles == std::array<float, 3>{0, 90, 0} && props[0].skin == 3,
+                "static-prop transform or skin metadata is wrong");
+        require(map.static_props(0).size() == 1 && map.static_props(0)[0].skin == 3,
+                "PVS filtering did not keep the visible static prop");
+        require(map.static_props(1).size() == 1 && map.static_props(1)[0].skin == 4,
+                "PVS filtering did not select the other cluster's static prop");
+
+        const auto mesh = libresource::bsp::build_triangle_mesh(map);
+        const auto pvs_mesh = libresource::bsp::build_triangle_mesh(map, 0);
+        require(pvs_mesh.indices == mesh.indices, "PVS-based geometry filtering removed a visible face");
+        require(mesh.vertices.size() == 4, "wrong BSP vertex count");
+        require(mesh.indices == std::vector<std::uint32_t>({0, 1, 2, 0, 2, 3}), "face was not triangulated correctly");
+        require(mesh.stats.triangles == 2 && mesh.stats.rendered_faces == 1, "wrong geometry stats");
+        require(mesh.faces[0].texinfo == 2, "face texinfo reference lost");
+        require(mesh.faces[0].material_index == 1, "face material index was not assigned");
+        require(mesh.vertices[2].uv[0] == 1.0F && mesh.vertices[2].uv[1] == 1.0F,
+                "BSP texinfo did not produce expected normalized UVs");
+        require(mesh.vertices[0].light[0] == 0.0F && mesh.vertices[1].light[0] > 0.99F &&
+                mesh.vertices[2].light[2] > 0.99F && mesh.vertices[3].light[1] > 0.99F,
+                "RGBExp32 per-vertex lightmap sampling was not decoded");
+
+        const auto texinfo_offset = get32(bytes, 8 + 6 * 16);
+        for (const auto surface_flag : {0x0002U, 0x0004U, 0x0080U, 0x0200U}) {
+            auto flagged_surface_bytes = bytes;
+            patch32(flagged_surface_bytes, texinfo_offset + 2 * 72 + 64, surface_flag);
+            const auto flagged_surface_map = libresource::bsp::Map::from_bytes(
+                std::move(flagged_surface_bytes), "maps/flagged_surface_test.bsp");
+            const auto flagged_surface_mesh = libresource::bsp::build_triangle_mesh(flagged_surface_map);
+            require(flagged_surface_mesh.faces.empty() && flagged_surface_mesh.indices.empty() &&
+                    flagged_surface_mesh.stats.skipped_faces == 1 && flagged_surface_mesh.stats.rendered_faces == 0,
+                    "non-renderable BSP surface flag was emitted as ordinary world geometry");
+        }
+
+        auto displacement_bytes = bytes;
+        const auto face_offset = get32(displacement_bytes, 8 + 7 * 16);
+        patch16(displacement_bytes, face_offset + 12, 0);
+        std::vector<std::uint8_t> dispinfo(176, 0);
+        patch32(dispinfo, 20, 2); // power 2: 5x5 grid
+        patch16(dispinfo, 36, 0); // map face 0
+        append_lump(displacement_bytes, 26, dispinfo);
+        std::vector<std::uint8_t> dispverts;
+        for (std::uint32_t i = 0; i < 25; ++i) {
+            add_float(dispverts, 0); add_float(dispverts, 0);
+            add_float(dispverts, i == 12 ? 1.0F : 0.0F);
+            add_float(dispverts, i == 12 ? 8.0F : 0.0F);
+            add_float(dispverts, i == 12 ? 0.25F : 0.0F);
+        }
+        append_lump(displacement_bytes, 33, dispverts);
+        const auto displacement_map = libresource::bsp::Map::from_bytes(
+            std::move(displacement_bytes), "maps/displacement_fixture.bsp");
+        const auto displacement_mesh = libresource::bsp::build_triangle_mesh(displacement_map);
+        require(displacement_map.lumps()[33].name == "DispVerts" &&
+                displacement_map.lumps()[33].record_count() == 25,
+                "displacement-vertex lump metadata is wrong");
+        require(displacement_mesh.vertices.size() == 25 && displacement_mesh.indices.size() == 96 &&
+                displacement_mesh.stats.triangles == 32 && displacement_mesh.stats.rendered_faces == 1 &&
+                displacement_mesh.stats.displacement_faces == 1,
+                "BSP displacement grid was not tessellated");
+        require(std::equal(displacement_mesh.indices.begin(), displacement_mesh.indices.begin() + 12,
+                           std::array<std::uint32_t, 12>{0, 5, 6, 0, 6, 1, 1, 6, 2, 2, 6, 7}.begin()),
+                "BSP displacement cell diagonals do not match Source's alternating pattern");
+        require(displacement_mesh.vertices[12].position == std::array<float, 3>{64, 64, 8} &&
+                displacement_mesh.vertices[12].uv == std::array<float, 2>{0.5F, 0.5F} &&
+                displacement_mesh.vertices[12].blend_alpha == 0.25F,
+                "displacement vertex offset or texture coordinates are incorrect");
+        libresource::bsp::write_triangle_mesh_obj(mesh, obj_path);
+        std::ifstream obj_input(obj_path);
+        const std::string obj_text((std::istreambuf_iterator<char>(obj_input)), std::istreambuf_iterator<char>());
+        std::ifstream mtl_input(mtl_path);
+        const std::string mtl_text((std::istreambuf_iterator<char>(mtl_input)), std::istreambuf_iterator<char>());
+        require(obj_text.find("mtllib libresource-map-preview.mtl") != std::string::npos &&
+                obj_text.find("vt 1 1") != std::string::npos && obj_text.find("f 1/1 2/2 3/3") != std::string::npos,
+                "OBJ preview did not preserve UVs and indexed faces");
+        require(mtl_text.find("newmtl bsp_material_") != std::string::npos,
+                "OBJ preview material library was not written");
+        const auto materials = map.materials();
+        require(materials.size() == 1 && materials[0].name == "brick/wall", "BSP material name resolution failed");
+        require(materials[0].game_path == "materials/brick/wall.vmt" && materials[0].face_count == 1,
+                "BSP material reference metadata is wrong");
+
+        auto malformed = bytes;
+        patch32(malformed, 8, 0xfffffff0U);
+        write_file(bad_path, malformed);
+        bool rejected = false;
+        try { (void)libresource::bsp::Map::open(bad_path); }
+        catch (const std::runtime_error&) { rejected = true; }
+        require(rejected, "out-of-bounds lump was not rejected");
+        std::filesystem::remove(path); std::filesystem::remove(bad_path);
+        std::filesystem::remove(obj_path); std::filesystem::remove(mtl_path);
+#ifdef LIBRESOURCE_HAS_LZMA
+        std::filesystem::remove(compressed_path);
+#endif
+        std::cout << "BSP geometry tests passed\n";
+        return 0;
+    } catch (const std::exception& error) {
+        std::filesystem::remove(path); std::filesystem::remove(bad_path);
+        std::filesystem::remove(obj_path); std::filesystem::remove(mtl_path);
+#ifdef LIBRESOURCE_HAS_LZMA
+        std::filesystem::remove(compressed_path);
+#endif
+        std::cerr << "BSP geometry test failed: " << error.what() << '\n';
+        return 1;
+    }
+}
