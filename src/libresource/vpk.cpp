@@ -5,6 +5,7 @@
 #include <cctype>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string_view>
 
@@ -71,26 +72,6 @@ std::vector<std::uint8_t> load(const std::filesystem::path& path) {
     return data;
 }
 
-std::vector<std::uint8_t> read_range(const std::filesystem::path& path,
-                                     std::uint64_t offset, std::uint64_t length) {
-    std::ifstream stream(path, std::ios::binary | std::ios::ate);
-    if (!stream) throw std::runtime_error("cannot open VPK data archive: " + path.string());
-    const auto end = stream.tellg();
-    if (end < 0) throw std::runtime_error("cannot determine VPK data archive size: " + path.string());
-    const auto file_size = static_cast<std::uint64_t>(end);
-    if (offset > file_size || length > file_size - offset)
-        throw std::runtime_error("VPK entry exceeds archive bounds: " + path.string());
-    if (length > std::numeric_limits<std::size_t>::max() ||
-        offset > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()) ||
-        length > static_cast<std::uint64_t>(std::numeric_limits<std::streamsize>::max()))
-        throw std::runtime_error("VPK entry is too large for this platform: " + path.string());
-    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(length));
-    stream.seekg(static_cast<std::streamoff>(offset));
-    if (!bytes.empty() && !stream.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size())))
-        throw std::runtime_error("cannot read VPK entry bytes: " + path.string());
-    return bytes;
-}
-
 std::string combine_path(std::string_view directory, std::string_view name, std::string_view extension) {
     std::string result;
     if (directory != " ") { result.append(directory); result.push_back('/'); }
@@ -108,11 +89,62 @@ std::string normalized(std::string_view path) {
 }
 } // namespace
 
+struct Archive::FileCache {
+    struct OpenFile {
+        explicit OpenFile(const std::filesystem::path& file_path)
+            : path(file_path), stream(file_path, std::ios::binary | std::ios::ate) {
+            if (!stream) throw std::runtime_error("cannot open VPK data archive: " + path.string());
+            const auto end = stream.tellg();
+            if (end < 0) throw std::runtime_error("cannot determine VPK data archive size: " + path.string());
+            size = static_cast<std::uint64_t>(end);
+        }
+
+        std::vector<std::uint8_t> read(std::uint64_t offset, std::uint64_t length) {
+            if (offset > size || length > size - offset)
+                throw std::runtime_error("VPK entry exceeds archive bounds: " + path.string());
+            if (length > std::numeric_limits<std::size_t>::max() ||
+                offset > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()) ||
+                length > static_cast<std::uint64_t>(std::numeric_limits<std::streamsize>::max()))
+                throw std::runtime_error("VPK entry is too large for this platform: " + path.string());
+            std::vector<std::uint8_t> bytes(static_cast<std::size_t>(length));
+            std::lock_guard lock(mutex);
+            stream.clear();
+            stream.seekg(static_cast<std::streamoff>(offset));
+            if (!bytes.empty() && !stream.read(reinterpret_cast<char*>(bytes.data()),
+                                               static_cast<std::streamsize>(bytes.size())))
+                throw std::runtime_error("cannot read VPK entry bytes: " + path.string());
+            return bytes;
+        }
+
+        std::filesystem::path path;
+        std::ifstream stream;
+        std::uint64_t size{};
+        std::mutex mutex;
+    };
+
+    std::vector<std::uint8_t> read(const std::filesystem::path& path,
+                                   std::uint64_t offset, std::uint64_t length) {
+        const auto key = path.string();
+        std::shared_ptr<OpenFile> file;
+        {
+            std::lock_guard lock(mutex);
+            auto& slot = files[key];
+            if (!slot) slot = std::make_shared<OpenFile>(path);
+            file = slot;
+        }
+        return file->read(offset, length);
+    }
+
+    std::mutex mutex;
+    std::unordered_map<std::string, std::shared_ptr<OpenFile>> files;
+};
+
 Archive Archive::open(const std::filesystem::path& directory_archive) {
     Reader reader(load(directory_archive));
     if (reader.u32() != kSignature) throw std::runtime_error("invalid VPK signature: " + directory_archive.string());
     Archive archive;
     archive.directory_path_ = directory_archive;
+    archive.file_cache_ = std::make_shared<FileCache>();
     archive.info_.version = reader.u32();
     if (archive.info_.version != 1 && archive.info_.version != 2)
         throw std::runtime_error("unsupported VPK version " + std::to_string(archive.info_.version));
@@ -178,7 +210,8 @@ std::optional<std::vector<std::uint8_t>> Archive::read(std::string_view game_pat
         base.replace(marker, 8, archive_filename);
         data_path = std::move(base);
     }
-    auto data = read_range(data_path, data_offset, entry.length);
+    if (!file_cache_) throw std::runtime_error("VPK archive was not initialized");
+    auto data = file_cache_->read(data_path, data_offset, entry.length);
     output.insert(output.end(), data.begin(), data.end());
     return output;
 }

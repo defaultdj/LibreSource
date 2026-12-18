@@ -68,6 +68,9 @@ int main() {
         const auto external_content = external_archive.read("BLOB.DAT");
         require(external_content && std::string(external_content->begin(), external_content->end()) == "preDATA",
                 "VPK external data-entry seek or preload handling failed");
+        const auto external_content_again = external_archive.read("blob.dat");
+        require(external_content_again && *external_content_again == *external_content,
+                "cached VPK data-file handle failed on a repeated seek");
         std::filesystem::remove(external_directory);
         std::filesystem::remove(external_chunk);
         std::cout << "VPK tests passed\n";

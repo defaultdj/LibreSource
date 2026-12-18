@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -38,9 +39,11 @@ public:
     [[nodiscard]] std::optional<std::vector<std::uint8_t>> read(std::string_view game_path) const;
 
 private:
+    struct FileCache;
     std::filesystem::path directory_path_;
     ArchiveInfo info_;
     std::unordered_map<std::string, std::size_t> entry_indices_;
+    std::shared_ptr<FileCache> file_cache_;
 };
 
 } // namespace libresource::vpk
