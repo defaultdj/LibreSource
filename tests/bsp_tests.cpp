@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -75,6 +76,8 @@ void write_file(const std::filesystem::path& path, const std::vector<std::uint8_
 int main() {
     const auto path = std::filesystem::temp_directory_path() / "libresource-map-ok.bsp";
     const auto bad_path = std::filesystem::temp_directory_path() / "libresource-map-bad.bsp";
+    const auto obj_path = std::filesystem::temp_directory_path() / "libresource-map-preview.obj";
+    const auto mtl_path = std::filesystem::temp_directory_path() / "libresource-map-preview.mtl";
 #ifdef LIBRESOURCE_HAS_LZMA
     const auto compressed_path = std::filesystem::temp_directory_path() / "libresource-map-compressed.bsp";
 #endif
@@ -229,6 +232,16 @@ int main() {
         require(mesh.vertices[0].light[0] == 0.0F && mesh.vertices[1].light[0] > 0.99F &&
                 mesh.vertices[2].light[2] > 0.99F && mesh.vertices[3].light[1] > 0.99F,
                 "RGBExp32 per-vertex lightmap sampling was not decoded");
+        libresource::bsp::write_triangle_mesh_obj(mesh, obj_path);
+        std::ifstream obj_input(obj_path);
+        const std::string obj_text((std::istreambuf_iterator<char>(obj_input)), std::istreambuf_iterator<char>());
+        std::ifstream mtl_input(mtl_path);
+        const std::string mtl_text((std::istreambuf_iterator<char>(mtl_input)), std::istreambuf_iterator<char>());
+        require(obj_text.find("mtllib libresource-map-preview.mtl") != std::string::npos &&
+                obj_text.find("vt 1 1") != std::string::npos && obj_text.find("f 1/1 2/2 3/3") != std::string::npos,
+                "OBJ preview did not preserve UVs and indexed faces");
+        require(mtl_text.find("newmtl bsp_material_") != std::string::npos,
+                "OBJ preview material library was not written");
         const auto materials = map.materials();
         require(materials.size() == 1 && materials[0].name == "brick/wall", "BSP material name resolution failed");
         require(materials[0].game_path == "materials/brick/wall.vmt" && materials[0].face_count == 1,
@@ -242,6 +255,7 @@ int main() {
         catch (const std::runtime_error&) { rejected = true; }
         require(rejected, "out-of-bounds lump was not rejected");
         std::filesystem::remove(path); std::filesystem::remove(bad_path);
+        std::filesystem::remove(obj_path); std::filesystem::remove(mtl_path);
 #ifdef LIBRESOURCE_HAS_LZMA
         std::filesystem::remove(compressed_path);
 #endif
@@ -249,6 +263,7 @@ int main() {
         return 0;
     } catch (const std::exception& error) {
         std::filesystem::remove(path); std::filesystem::remove(bad_path);
+        std::filesystem::remove(obj_path); std::filesystem::remove(mtl_path);
 #ifdef LIBRESOURCE_HAS_LZMA
         std::filesystem::remove(compressed_path);
 #endif

@@ -3,3 +3,5 @@
 *.vpk
 *.bsp
 *.obj
+*.mtl
+libresource-previews/

@@ -429,19 +429,7 @@ int main(int argc, char** argv) {
             if (argc != 4) { usage(); return 2; }
             const auto map = libresource::bsp::Map::open(argv[2]);
             const auto mesh = libresource::bsp::build_triangle_mesh(map);
-            std::ofstream output(argv[3]);
-            if (!output) throw std::runtime_error("cannot create OBJ file: " + std::string(argv[3]));
-            output << "# LibreSource BSP mesh export: " << map.file_path().filename().string() << '\n'
-                   << "o source_bsp\n" << std::setprecision(9);
-            for (const auto& vertex : mesh.vertices)
-                output << "v " << vertex.position[0] << ' ' << vertex.position[1] << ' ' << vertex.position[2] << '\n';
-            for (const auto& face : mesh.faces) {
-                output << "g texinfo_" << face.texinfo << '\n';
-                const auto end = static_cast<std::size_t>(face.first_index) + face.index_count;
-                for (std::size_t i = face.first_index; i + 2 < end; i += 3)
-                    output << "f " << mesh.indices[i] + 1 << ' ' << mesh.indices[i + 1] + 1 << ' ' << mesh.indices[i + 2] + 1 << '\n';
-            }
-            if (!output) throw std::runtime_error("failed while writing OBJ file: " + std::string(argv[3]));
+            libresource::bsp::write_triangle_mesh_obj(mesh, argv[3]);
             std::cout << "Exported " << mesh.stats.triangles << " triangles from " << mesh.stats.rendered_faces
                       << " faces to " << argv[3] << '\n';
             return 0;

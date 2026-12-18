@@ -33,7 +33,7 @@
 
 namespace libresource::app {
 namespace {
-enum class Key { up, down, enter, back, quit, other, option1, option2, option3, option4, option5 };
+enum class Key { up, down, enter, back, quit, export_obj, other, option1, option2, option3, option4, option5 };
 
 bool input_is_terminal() {
 #ifdef _WIN32
@@ -92,6 +92,7 @@ Key read_key() {
         if (first == '\r') return Key::enter;
         if (first == 27) return Key::back;
         if (first == 'q' || first == 'Q') return Key::quit;
+        if (first == 'e' || first == 'E') return Key::export_obj;
         if (first == 'w' || first == 'W') return Key::up;
         if (first == 's' || first == 'S') return Key::down;
         if (first == '1') return Key::option1;
@@ -122,6 +123,7 @@ Key read_key() {
         }
         if (first == '\n' || first == '\r') return Key::enter;
         if (first == 'q' || first == 'Q') return Key::quit;
+        if (first == 'e' || first == 'E') return Key::export_obj;
         if (first == 'w' || first == 'W') return Key::up;
         if (first == 's' || first == 'S') return Key::down;
         if (first == '1') return Key::option1;
@@ -136,6 +138,7 @@ Key read_key() {
     if (!std::getline(std::cin, line)) return Key::quit;
     if (line.empty()) return Key::enter;
     if (line == "q" || line == "Q") return Key::quit;
+    if (line == "e" || line == "E") return Key::export_obj;
     if (line == "w" || line == "W") return Key::up;
     if (line == "s" || line == "S") return Key::down;
     if (line == "1") return Key::option1;
@@ -248,7 +251,8 @@ void show_sound_test(const std::array<std::optional<std::vector<std::uint8_t>>, 
     }
 }
 
-void inspect_map(const libresource::filesystem::GameFileSystem& files, const std::string& game_path) {
+void inspect_map(const libresource::filesystem::GameFileSystem& files, const std::string& game_path,
+                 libresource::audio::MenuAudio& audio) {
     clear_screen();
     std::cout << "ОБЗОР КАРТЫ\n\nФайл: " << game_path << '\n';
     try {
@@ -276,10 +280,32 @@ void inspect_map(const libresource::filesystem::GameFileSystem& files, const std
         } catch (const std::exception& error) {
             std::cout << "Static props: не удалось прочитать — " << error.what() << '\n';
         }
+        std::cout << "\nE — экспортировать геометрию мира в OBJ   Q/Esc/Enter — назад\n" << std::flush;
+        for (;;) {
+            const auto key = read_key();
+            if (key == Key::quit || key == Key::back || key == Key::enter) {
+                audio.play_cue(libresource::audio::MenuCue::back);
+                return;
+            }
+            if (key != Key::export_obj) continue;
+            const auto filename = std::filesystem::path(game_path).stem().string() + "_world.obj";
+            const auto output_directory = std::filesystem::current_path() / "libresource-previews";
+            std::filesystem::create_directories(output_directory);
+            const auto output_path = output_directory / filename;
+            libresource::bsp::write_triangle_mesh_obj(mesh, output_path);
+            audio.play_cue(libresource::audio::MenuCue::confirm);
+            auto material_path = output_path;
+            material_path.replace_extension(".mtl");
+            std::cout << "\nЭкспортированы " << mesh.stats.triangles << " triangles:\n  "
+                      << output_path.string() << "\n  " << material_path.string()
+                      << "\nМатериалы пока записаны как нейтральные заглушки.\n" << std::flush;
+            pause_for_key();
+            return;
+        }
     } catch (const std::exception& error) {
-        std::cout << "Не удалось разобрать карту: " << error.what() << '\n';
+        std::cout << "\nНе удалось обработать карту: " << error.what() << '\n';
+        pause_for_key();
     }
-    pause_for_key();
 }
 
 void show_map_browser(const libresource::filesystem::GameFileSystem& files,
@@ -320,7 +346,7 @@ void show_map_browser(const libresource::filesystem::GameFileSystem& files,
         } else if (key == Key::enter) {
             if (sounds[1] && audio.play_wave(*sounds[1])) {}
             else audio.play_cue(libresource::audio::MenuCue::confirm);
-            inspect_map(files, maps[selected]);
+            inspect_map(files, maps[selected], audio);
         }
     }
 }

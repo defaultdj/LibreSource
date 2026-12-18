@@ -47,5 +47,7 @@ struct TriangleMesh {
 // vertices, edges, surfedges, texinfo and texdata. Polygons are fan-triangulated;
 // displacement tessellation is not yet applied.
 [[nodiscard]] TriangleMesh build_triangle_mesh(const Map& map, std::optional<std::uint32_t> visibility_cluster = std::nullopt);
+// Writes BSP world geometry and UVs as OBJ with a simple companion MTL.
+void write_triangle_mesh_obj(const TriangleMesh& mesh, const std::filesystem::path& output_path);
 
 } // namespace libresource::bsp

@@ -4,6 +4,8 @@
 #include <bit>
 #include <cctype>
 #include <cmath>
+#include <fstream>
+#include <iomanip>
 #include <limits>
 #include <map>
 #include <stdexcept>
@@ -222,6 +224,47 @@ TriangleMesh build_triangle_mesh(const Map& map, std::optional<std::uint32_t> vi
         mesh.stats.triangles += index_count / 3;
     }
     return mesh;
+}
+
+void write_triangle_mesh_obj(const TriangleMesh& mesh, const std::filesystem::path& output_path) {
+    if (mesh.vertices.size() > std::numeric_limits<std::uint32_t>::max() ||
+        mesh.indices.size() > std::numeric_limits<std::uint32_t>::max())
+        throw std::runtime_error("OBJ export exceeds the supported 32-bit mesh range");
+    auto material_path = output_path;
+    material_path.replace_extension(".mtl");
+    std::ofstream output(output_path);
+    if (!output) throw std::runtime_error("cannot create OBJ file: " + output_path.string());
+    output << "# LibreSource BSP world mesh\nmtllib " << material_path.filename().string()
+           << "\no source_bsp\n" << std::setprecision(9);
+    for (const auto& vertex : mesh.vertices) {
+        output << "v " << vertex.position[0] << ' ' << vertex.position[1] << ' ' << vertex.position[2] << '\n';
+        output << "vt " << vertex.uv[0] << ' ' << vertex.uv[1] << '\n';
+    }
+    const auto material_count = std::max<std::size_t>(mesh.materials.size(), 1);
+    for (const auto& face : mesh.faces) {
+        const auto end = static_cast<std::uint64_t>(face.first_index) + face.index_count;
+        if (end > mesh.indices.size() || face.index_count % 3 != 0)
+            throw std::runtime_error("mesh contains an invalid OBJ face range");
+        const auto material_index = face.material_index < material_count ? face.material_index : 0U;
+        output << "usemtl bsp_material_" << material_index << '\n';
+        for (std::uint64_t corner = face.first_index; corner + 2 < end; corner += 3) {
+            output << "f";
+            for (std::uint64_t vertex = 0; vertex < 3; ++vertex) {
+                const auto index = mesh.indices[static_cast<std::size_t>(corner + vertex)];
+                if (index >= mesh.vertices.size()) throw std::runtime_error("mesh index exceeds vertex buffer during OBJ export");
+                const auto obj_index = static_cast<std::uint64_t>(index) + 1;
+                output << ' ' << obj_index << '/' << obj_index;
+            }
+            output << '\n';
+        }
+    }
+    if (!output) throw std::runtime_error("failed while writing OBJ file: " + output_path.string());
+
+    std::ofstream materials(material_path);
+    if (!materials) throw std::runtime_error("cannot create MTL file: " + material_path.string());
+    for (std::size_t index = 0; index < material_count; ++index)
+        materials << "newmtl bsp_material_" << index << "\nKd 0.8 0.8 0.8\nKa 0.1 0.1 0.1\n\n";
+    if (!materials) throw std::runtime_error("failed while writing MTL file: " + material_path.string());
 }
 
 } // namespace libresource::bsp
