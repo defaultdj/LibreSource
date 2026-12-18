@@ -171,11 +171,14 @@ int main() {
       vmt << R"(WorldVertexTransition { "$basetexture2" "models/test/red" })"; }
     { std::ofstream vmt(dir / "materials/models/test/patch.vmt");
       vmt << R"(Patch { "include" "materials/models/test/red.vmt" "replace" { "$surfaceprop" "metal" } })"; }
+    { std::ofstream vmt(dir / "materials/models/test/water.vmt");
+      vmt << R"(Water { "$bumpmap" "nature/water_normal" "$refracttexture" "_rt_WaterRefraction" })"; }
     libresource::bsp::TriangleMesh untextured_mesh;
     untextured_mesh.materials = {{"no_vmt", ""}, {"no_diffuse", "materials/models/test/no_diffuse.vmt"},
-                                 {"render_target", "materials/models/test/render_target.vmt"}};
+                                 {"render_target", "materials/models/test/render_target.vmt"},
+                                 {"water", "materials/models/test/water.vmt"}};
     const auto fallback_textures = libresource::model::load_scene_material_textures(untextured_mesh, game_files);
-    assert(fallback_textures.size() == 3);
+    assert(fallback_textures.size() == 4);
     for (const auto& image : fallback_textures)
         assert(image.pixels == std::vector<std::uint8_t>({255, 255, 255, 255}));
     libresource::bsp::TriangleMesh secondary_mesh;

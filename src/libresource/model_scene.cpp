@@ -66,7 +66,8 @@ std::string normalize_material_script_path(std::string path) {
 
 std::optional<std::string> find_vmt_diffuse_path(
     filesystem::GameFileSystem& game_files, const std::string& vmt_path,
-    std::unordered_set<std::string>& visited, unsigned depth) {
+    std::unordered_set<std::string>& visited, unsigned depth,
+    std::string* no_texture_reason) {
     if (depth > 16) throw std::runtime_error("VMT include nesting exceeds 16 levels");
     const auto normalized_path = normalize_material_script_path(vmt_path);
     if (!visited.insert(lower_ascii(normalized_path)).second)
@@ -84,17 +85,22 @@ std::optional<std::string> find_vmt_diffuse_path(
     if (!base_texture.empty()) return base_texture;
 
     const auto* include = parsed.find("include");
-    if (!include || include->is_object() || include->value.empty()) return std::nullopt;
-    return find_vmt_diffuse_path(game_files, include->value, visited, depth + 1);
+    if (!include || include->is_object() || include->value.empty()) {
+        if (no_texture_reason && lower_ascii(parsed.shader_name()) == "water")
+            *no_texture_reason = "Water shader (reflection/refraction; diffuse water rendering unsupported)";
+        return std::nullopt;
+    }
+    return find_vmt_diffuse_path(game_files, include->value, visited, depth + 1, no_texture_reason);
 }
 
 std::optional<texture::RgbaTexture> load_vmt_base_texture(
     filesystem::GameFileSystem& game_files, const std::string& vmt_path,
     std::string* no_texture_reason = nullptr) {
     std::unordered_set<std::string> visited;
-    const auto base_texture_path = find_vmt_diffuse_path(game_files, vmt_path, visited, 0);
+    const auto base_texture_path = find_vmt_diffuse_path(game_files, vmt_path, visited, 0, no_texture_reason);
     if (!base_texture_path) {
-        if (no_texture_reason) *no_texture_reason = "VMT/Patch chain has no base texture";
+        if (no_texture_reason && no_texture_reason->empty())
+            *no_texture_reason = "VMT/Patch chain has no base texture";
         return std::nullopt;
     }
     auto base_texture = *base_texture_path;
