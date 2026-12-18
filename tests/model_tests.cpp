@@ -157,6 +157,12 @@ int main() {
     put_u32(vtf, 52, 0); vtf[56] = 1; put_u32(vtf, 57, 0xffffffffU); put_u16(vtf, 63, 1);
     vtf.insert(vtf.end(), {255, 0, 0, 255});
     write(dir / "materials/models/test/red.vtf", vtf);
+    auto render_mesh = empty_world;
+    libresource::model::append_placed_models(render_mesh, {placed});
+    const auto render_textures = libresource::model::load_scene_material_textures(render_mesh, game_files);
+    assert(render_textures.size() == 1 && render_textures[0].width == 1 && render_textures[0].height == 1);
+    assert(render_textures[0].pixels[0] == 255 && render_textures[0].pixels[1] == 0 &&
+           render_textures[0].pixels[2] == 0 && render_textures[0].pixels[3] == 255);
     const auto textured_scene_path = dir / "textured_scene.obj";
     const auto texture_count = libresource::model::export_textured_scene_obj(empty_world, {placed}, game_files,
                                                                               textured_scene_path);

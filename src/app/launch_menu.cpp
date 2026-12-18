@@ -6,12 +6,16 @@
 #include "libresource/filesystem/game_filesystem.hpp"
 #include "libresource/material/keyvalues.hpp"
 #include "libresource/model/scene.hpp"
+#ifdef LIBRESOURCE_HAS_VULKAN_RENDERER
+#include "libresource/render/offscreen_renderer.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
 #include <cctype>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <optional>
 #include <string>
@@ -36,7 +40,7 @@
 
 namespace libresource::app {
 namespace {
-enum class Key { up, down, enter, back, quit, export_obj, other, option1, option2, option3, option4, option5 };
+enum class Key { up, down, enter, back, quit, export_obj, preview, other, option1, option2, option3, option4, option5 };
 
 bool input_is_terminal() {
 #ifdef _WIN32
@@ -112,6 +116,7 @@ Key read_key() {
         if (first == 27) return Key::back;
         if (first == 'q' || first == 'Q') return Key::quit;
         if (first == 'e' || first == 'E') return Key::export_obj;
+        if (first == 'r' || first == 'R') return Key::preview;
         if (first == 'w' || first == 'W') return Key::up;
         if (first == 's' || first == 'S') return Key::down;
         if (first == '1') return Key::option1;
@@ -143,6 +148,7 @@ Key read_key() {
         if (first == '\n' || first == '\r') return Key::enter;
         if (first == 'q' || first == 'Q') return Key::quit;
         if (first == 'e' || first == 'E') return Key::export_obj;
+        if (first == 'r' || first == 'R') return Key::preview;
         if (first == 'w' || first == 'W') return Key::up;
         if (first == 's' || first == 'S') return Key::down;
         if (first == '1') return Key::option1;
@@ -158,6 +164,7 @@ Key read_key() {
     if (line.empty()) return Key::enter;
     if (line == "q" || line == "Q") return Key::quit;
     if (line == "e" || line == "E") return Key::export_obj;
+    if (line == "r" || line == "R") return Key::preview;
     if (line == "w" || line == "W") return Key::up;
     if (line == "s" || line == "S") return Key::down;
     if (line == "1") return Key::option1;
@@ -232,6 +239,53 @@ void clear_screen() {
 void pause_for_key() {
     std::cout << "\nНажмите любую клавишу, чтобы вернуться в меню..." << std::flush;
     (void)read_key();
+}
+
+#ifdef LIBRESOURCE_HAS_VULKAN_RENDERER
+void write_preview_ppm(const std::filesystem::path& path, const libresource::render::RgbaImage& image) {
+    const auto expected = static_cast<std::uint64_t>(image.width) * image.height * 4;
+    if (image.width == 0 || image.height == 0 || expected != image.pixels.size())
+        throw std::runtime_error("renderer returned an invalid image buffer");
+    std::ofstream output(path, std::ios::binary);
+    if (!output) throw std::runtime_error("cannot create preview image: " + path.string());
+    output << "P6\n" << image.width << ' ' << image.height << "\n255\n";
+    for (std::size_t i = 0; i < image.pixels.size(); i += 4) {
+        output.put(static_cast<char>(image.pixels[i]));
+        output.put(static_cast<char>(image.pixels[i + 1]));
+        output.put(static_cast<char>(image.pixels[i + 2]));
+    }
+    if (!output) throw std::runtime_error("failed while writing preview image: " + path.string());
+}
+#endif
+
+void render_map_preview(const libresource::bsp::Map& map,
+                        libresource::filesystem::GameFileSystem& files,
+                        const std::vector<libresource::bsp::StaticPropInstance>& static_props,
+                        const std::string& static_props_error,
+                        const std::filesystem::path& output_path) {
+#ifndef LIBRESOURCE_HAS_VULKAN_RENDERER
+    (void)map; (void)files; (void)static_props; (void)static_props_error; (void)output_path;
+    throw std::runtime_error("render preview requires the Vulkan SDK and glslc at build time");
+#else
+    constexpr std::uint32_t width = 960;
+    constexpr std::uint32_t height = 540;
+    const auto map_pakfile = map.lump_bytes(40);
+    ScopedBspPakfileMount pakfile_mount(files);
+    pakfile_mount.mount(map_pakfile);
+    auto mesh = libresource::bsp::build_triangle_mesh(map);
+    std::vector<libresource::model::PlacedModel> placed_models;
+    if (static_props_error.empty())
+        placed_models = libresource::model::load_static_prop_models(files, static_props);
+    else
+        std::cerr << "warning: static props omitted from preview: " << static_props_error << '\n';
+    libresource::model::append_placed_models(mesh, placed_models);
+    const auto textures = libresource::model::load_scene_material_textures(mesh, files);
+    const libresource::render::VulkanContext context;
+    const libresource::render::OffscreenRenderer renderer(context);
+    const auto image = renderer.render(mesh, textures, width, height);
+    std::filesystem::create_directories(output_path.parent_path());
+    write_preview_ppm(output_path, image);
+#endif
 }
 
 void show_installation(const std::filesystem::path& game_root,
@@ -321,12 +375,27 @@ void inspect_map(libresource::filesystem::GameFileSystem& files, const std::stri
         if (!message.empty()) std::cout << "World message: " << message << '\n';
         if (static_props_error.empty()) std::cout << "Static props: " << static_props.size() << '\n';
         else std::cout << "Static props: не удалось прочитать — " << static_props_error << '\n';
-        std::cout << "\nE — экспортировать геометрию мира в OBJ   Q/Esc/Enter — назад\n" << std::flush;
+        std::cout << "\nE — экспортировать геометрию мира в OBJ   R — render preview   Q/Esc/Enter — назад\n" << std::flush;
         for (;;) {
             const auto key = read_key();
             if (key == Key::quit || key == Key::back || key == Key::enter) {
                 play_back_sound(sounds, audio);
                 return;
+            }
+            if (key == Key::preview) {
+                const auto preview_directory = std::filesystem::current_path() / "libresource-previews";
+                const auto preview_path = preview_directory /
+                    (std::filesystem::path(game_path).stem().string() + "_preview.ppm");
+                try {
+                    render_map_preview(map, files, static_props, static_props_error, preview_path);
+                    if (sounds[1] && audio.play_wave(*sounds[1])) {}
+                    else audio.play_cue(libresource::audio::MenuCue::confirm);
+                    std::cout << "\nПредпросмотр записан в файл:\n  " << preview_path.string() << '\n';
+                } catch (const std::exception& error) {
+                    std::cerr << "\nНе удалось отрисовать карту: " << error.what() << '\n';
+                }
+                pause_for_key();
+                continue;
             }
             if (key != Key::export_obj) continue;
             const auto filename = std::filesystem::path(game_path).stem().string() + "_scene.obj";

@@ -264,6 +264,22 @@ void write_scene_obj(const bsp::TriangleMesh& world, const std::vector<PlacedMod
     if (!out) throw std::runtime_error("failed while writing OBJ file: " + output_path.string());
 }
 
+std::vector<texture::RgbaTexture> load_scene_material_textures(
+    const bsp::TriangleMesh& scene, filesystem::GameFileSystem& game_files) {
+    std::vector<texture::RgbaTexture> images;
+    images.reserve(scene.materials.size());
+    for (const auto& material_slot : scene.materials) {
+        try {
+            if (material_slot.vmt_path.empty()) throw std::runtime_error("material has no VMT path");
+            images.push_back(load_vmt_base_texture(game_files, material_slot.vmt_path));
+        } catch (const std::exception& error) {
+            std::cerr << "warning: " << material_slot.name << ": " << error.what() << " (using fallback)\n";
+            images.push_back(texture::RgbaTexture{1, 1, 0, {255, 0, 255, 255}});
+        }
+    }
+    return images;
+}
+
 std::size_t export_textured_scene_obj(const bsp::TriangleMesh& world, const std::vector<PlacedModel>& props,
                                       filesystem::GameFileSystem& game_files,
                                       const std::filesystem::path& output_path) {

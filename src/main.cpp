@@ -100,36 +100,6 @@ void write_ppm(const std::filesystem::path& path, std::uint32_t width, std::uint
     if (!output) throw std::runtime_error("failed while writing PPM file: " + path.string());
 }
 
-#ifdef LIBRESOURCE_HAS_VULKAN_RENDERER
-libresource::texture::RgbaTexture load_material_texture(
-    libresource::filesystem::GameFileSystem& filesystem, const libresource::bsp::MaterialSlot& slot) {
-    const auto fallback = [] { return libresource::texture::RgbaTexture{1, 1, 0, {255, 0, 255, 255}}; };
-    if (slot.vmt_path.empty()) return fallback();
-    try {
-        const auto vmt_bytes = filesystem.read(slot.vmt_path);
-        if (!vmt_bytes) throw std::runtime_error("VMT missing: " + slot.vmt_path);
-        std::string source(vmt_bytes->begin(), vmt_bytes->end());
-        if (const auto nul = source.find('\0'); nul != std::string::npos) source.resize(nul);
-        const auto material = libresource::material::KeyValues::parse(source);
-        auto base_texture = material.base_texture();
-        if (base_texture.empty()) throw std::runtime_error("VMT has no $basetexture: " + slot.vmt_path);
-        std::replace(base_texture.begin(), base_texture.end(), '\\', '/');
-        if (base_texture.starts_with("materials/")) base_texture.erase(0, 10);
-        std::string lower = base_texture;
-        std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        if (lower.ends_with(".vtf")) base_texture.resize(base_texture.size() - 4);
-        const auto texture_path = "materials/" + base_texture + ".vtf";
-        const auto vtf_bytes = filesystem.read(texture_path);
-        if (!vtf_bytes) throw std::runtime_error("VTF missing: " + texture_path);
-        return libresource::texture::decode_vtf(*vtf_bytes);
-    } catch (const std::exception& error) {
-        std::cerr << "warning: " << slot.name << ": " << error.what() << " (using fallback)\n";
-        return fallback();
-    }
-}
-#endif
-
-
 }
 
 int main(int argc, char** argv) {
@@ -307,10 +277,7 @@ int main(int argc, char** argv) {
             filesystem.mount_game_directory(argv[2]);
             const auto map = libresource::bsp::Map::open(argv[3]);
             const auto mesh = libresource::bsp::build_triangle_mesh(map, pvs_cluster);
-            std::vector<libresource::texture::RgbaTexture> texture_images;
-            texture_images.reserve(mesh.materials.size());
-            for (const auto& material : mesh.materials)
-                texture_images.push_back(load_material_texture(filesystem, material));
+            const auto texture_images = libresource::model::load_scene_material_textures(mesh, filesystem);
             const libresource::render::VulkanContext context;
             const libresource::render::OffscreenRenderer renderer(context);
             const auto image = renderer.render(mesh, texture_images, width, height);
@@ -353,9 +320,7 @@ int main(int argc, char** argv) {
             auto mesh = libresource::bsp::build_triangle_mesh(map, pvs_cluster);
             const auto placed_models = libresource::model::load_static_prop_models(game_files, map.static_props(pvs_cluster));
             libresource::model::append_placed_models(mesh, placed_models);
-            std::vector<libresource::texture::RgbaTexture> texture_images;
-            texture_images.reserve(mesh.materials.size());
-            for (const auto& material : mesh.materials) texture_images.push_back(load_material_texture(game_files, material));
+            const auto texture_images = libresource::model::load_scene_material_textures(mesh, game_files);
             const libresource::render::VulkanContext context;
             const libresource::render::OffscreenRenderer renderer(context);
             const auto image = renderer.render(mesh, texture_images, width, height);
