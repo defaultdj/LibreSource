@@ -1,6 +1,7 @@
 #include "libresource/bsp/geometry.hpp"
 #include "libresource/bsp/map.hpp"
 
+#include <array>
 #include <bit>
 #include <filesystem>
 #include <fstream>
@@ -19,6 +20,10 @@ void put32(std::vector<std::uint8_t>& bytes, std::uint32_t value) {
 }
 void patch32(std::vector<std::uint8_t>& bytes, std::size_t at, std::uint32_t value) {
     for (unsigned shift = 0; shift < 32; shift += 8) bytes.at(at + shift / 8) = static_cast<std::uint8_t>(value >> shift);
+}
+void patch16(std::vector<std::uint8_t>& bytes, std::size_t at, std::uint16_t value) {
+    bytes.at(at) = static_cast<std::uint8_t>(value);
+    bytes.at(at + 1) = static_cast<std::uint8_t>(value >> 8U);
 }
 void append_lump(std::vector<std::uint8_t>& file, std::size_t index, const std::vector<std::uint8_t>& lump) {
     while (file.size() % 4 != 0) file.push_back(0);
@@ -97,16 +102,54 @@ int main() {
         };
         append_lump(bytes, 8, lighting);
         std::vector<std::uint8_t> visibility;
-        put32(visibility, 1); put32(visibility, 12); put32(visibility, 13);
-        visibility.insert(visibility.end(), {1, 1});
+        put32(visibility, 2);
+        put32(visibility, 20); put32(visibility, 21);
+        put32(visibility, 22); put32(visibility, 23);
+        visibility.insert(visibility.end(), {1, 1, 2, 2}); // isolated PVS/PAS rows for clusters 0 and 1
         append_lump(bytes, 4, visibility);
-        std::vector<std::uint8_t> leaves(32, 0);
+        std::vector<std::uint8_t> leaves(64, 0);
         patch32(leaves, 0, 0); // contents
         leaves[20] = 0; leaves[21] = 0; leaves[22] = 1; leaves[23] = 0;
+        leaves[36] = 1; // second leaf belongs to cluster 1
         append_lump(bytes, 10, leaves);
         std::vector<std::uint8_t> leaf_faces;
         put16(leaf_faces, 0);
         append_lump(bytes, 16, leaf_faces);
+
+        std::vector<std::uint8_t> game_directory;
+        put32(game_directory, 1); // one game-lump entry
+        put32(game_directory, 0x70727073U); // sprp
+        put16(game_directory, 0); put16(game_directory, 4); // flags, static-prop version
+        put32(game_directory, 0); put32(game_directory, 0); // patched absolute offset and length
+        append_lump(bytes, 35, game_directory);
+        std::vector<std::uint8_t> static_props;
+        put32(static_props, 1); // model dictionary count
+        const std::string prop_model = "models/test_prop.mdl";
+        static_props.insert(static_props.end(), prop_model.begin(), prop_model.end());
+        static_props.resize(static_props.size() + (128 - prop_model.size()), 0);
+        put32(static_props, 2); // leaf count
+        put16(static_props, 0); put16(static_props, 1);
+        put32(static_props, 2); // instance count
+        const auto append_prop = [&](float x, std::uint16_t first_leaf, std::int32_t skin) {
+            add_float(static_props, x); add_float(static_props, 20); add_float(static_props, 30);
+            add_float(static_props, 0); add_float(static_props, 90); add_float(static_props, 0);
+            put16(static_props, 0); put16(static_props, first_leaf); put16(static_props, 1); // model, first leaf, leaf count
+            static_props.push_back(1); static_props.push_back(0); // solid, flags
+            put32(static_props, static_cast<std::uint32_t>(skin));
+            add_float(static_props, 1000); add_float(static_props, 2000);
+            add_float(static_props, 10); add_float(static_props, 20); add_float(static_props, 30); // lighting origin
+        };
+        append_prop(10, 0, 3);
+        append_prop(40, 1, 4);
+        require(static_props.size() == 4 + 128 + 4 + 4 + 4 + 112, "static-prop fixture has wrong record size");
+        const auto game_directory_offset = static_cast<std::size_t>(bytes[8 + 35 * 16]) |
+            (static_cast<std::size_t>(bytes[9 + 35 * 16]) << 8U) |
+            (static_cast<std::size_t>(bytes[10 + 35 * 16]) << 16U) |
+            (static_cast<std::size_t>(bytes[11 + 35 * 16]) << 24U);
+        const auto static_props_offset = static_cast<std::uint32_t>(bytes.size());
+        patch32(bytes, game_directory_offset + 4 + 8, static_props_offset);
+        patch32(bytes, game_directory_offset + 4 + 12, static_cast<std::uint32_t>(static_props.size()));
+        bytes.insert(bytes.end(), static_props.begin(), static_props.end());
         write_file(path, bytes);
 
         const auto map = libresource::bsp::Map::open(path);
@@ -118,6 +161,15 @@ int main() {
         require(map.entities()[0].value("message") == "Test \"Map\"", "quoted entity value was not unescaped");
         require(map.entities()[1].value("classname") == "light", "second entity was not parsed");
         require(map.lumps()[3].name == "Vertices", "lump table name mismatch");
+        const auto props = map.static_props();
+        require(props.size() == 2 && props[0].model_path == "models/test_prop.mdl", "static-prop dictionary was not parsed");
+        require(props[0].origin == std::array<float, 3>{10, 20, 30} &&
+                props[0].angles == std::array<float, 3>{0, 90, 0} && props[0].skin == 3,
+                "static-prop transform or skin metadata is wrong");
+        require(map.static_props(0).size() == 1 && map.static_props(0)[0].skin == 3,
+                "PVS filtering did not keep the visible static prop");
+        require(map.static_props(1).size() == 1 && map.static_props(1)[0].skin == 4,
+                "PVS filtering did not select the other cluster's static prop");
 
         const auto mesh = libresource::bsp::build_triangle_mesh(map);
         const auto pvs_mesh = libresource::bsp::build_triangle_mesh(map, 0);

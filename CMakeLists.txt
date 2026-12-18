@@ -12,6 +12,8 @@ add_library(libresource_core
     src/libresource/material.cpp
     src/libresource/vtf.cpp
     src/libresource/bsp_visibility.cpp
+    src/libresource/studio_model.cpp
+    src/libresource/model_scene.cpp
 )
 target_include_directories(libresource_core PUBLIC include)
 target_compile_features(libresource_core PUBLIC cxx_std_20)
@@ -63,7 +65,7 @@ target_link_libraries(libresource PRIVATE libresource_core)
 
 if(LIBRESOURCE_BUILD_TESTS)
     enable_testing()
-    foreach(test_name IN ITEMS vpk filesystem bsp material vtf visibility)
+    foreach(test_name IN ITEMS vpk filesystem bsp material vtf visibility model)
         add_executable(libresource_${test_name}_tests tests/${test_name}_tests.cpp)
         target_link_libraries(libresource_${test_name}_tests PRIVATE libresource_core)
         add_test(NAME libresource_${test_name}_tests COMMAND libresource_${test_name}_tests)

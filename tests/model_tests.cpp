@@ -1,0 +1,124 @@
+#include "libresource/model/studio_model.hpp"
+#include "libresource/model/scene.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstring>
+#include <iterator>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+using Bytes = std::vector<std::uint8_t>;
+
+void put_u16(Bytes& bytes, std::size_t offset, std::uint16_t value) {
+    bytes.at(offset) = static_cast<std::uint8_t>(value & 0xffU);
+    bytes.at(offset + 1) = static_cast<std::uint8_t>(value >> 8U);
+}
+void put_u32(Bytes& bytes, std::size_t offset, std::uint32_t value) {
+    for (std::size_t i = 0; i < 4; ++i) bytes.at(offset + i) = static_cast<std::uint8_t>((value >> (i * 8U)) & 0xffU);
+}
+void put_f32(Bytes& bytes, std::size_t offset, float value) {
+    std::uint32_t bits{};
+    static_assert(sizeof(bits) == sizeof(value));
+    std::memcpy(&bits, &value, sizeof(bits));
+    put_u32(bytes, offset, bits);
+}
+void write(const std::filesystem::path& path, const Bytes& bytes) {
+    std::ofstream file(path, std::ios::binary);
+    file.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    assert(file.good());
+}
+
+void make_files(const std::filesystem::path& dir) {
+    constexpr std::uint32_t checksum = 0x12345678U;
+    Bytes mdl(516, 0);
+    put_u32(mdl, 0, 0x54534449U); put_u32(mdl, 4, 48); put_u32(mdl, 8, checksum); put_u32(mdl, 76, static_cast<std::uint32_t>(mdl.size()));
+    put_u32(mdl, 232, 1); put_u32(mdl, 236, 240);
+    put_u32(mdl, 240 + 4, 1); put_u32(mdl, 240 + 12, 16);
+    const std::size_t model = 256;
+    const std::string name = "triangle";
+    std::copy(name.begin(), name.end(), mdl.begin() + static_cast<std::ptrdiff_t>(model));
+    put_u32(mdl, model + 72, 1); put_u32(mdl, model + 76, 148);
+    put_u32(mdl, model + 80, 3); put_u32(mdl, model + 84, 0);
+    put_u32(mdl, model + 148 + 8, 3); put_u32(mdl, model + 148 + 12, 0);
+    write(dir / "tiny.mdl", mdl);
+
+    Bytes vvd(64 + 12 + 3 * 48, 0);
+    put_u32(vvd, 0, 0x56534449U); put_u32(vvd, 4, 4); put_u32(vvd, 8, checksum);
+    put_u32(vvd, 12, 1); put_u32(vvd, 16, 3); put_u32(vvd, 48, 1); put_u32(vvd, 52, 64);
+    put_u32(vvd, 56, 76);
+    put_u32(vvd, 64, 0); put_u32(vvd, 68, 0); put_u32(vvd, 72, 3);
+    const std::array<std::array<float, 3>, 3> positions{{{{0,0,0}}, {{1,0,0}}, {{0,1,0}}}};
+    const std::array<std::array<float, 2>, 3> uvs{{{{0,0}}, {{1,0}}, {{0,1}}}};
+    for (std::size_t i = 0; i < 3; ++i) {
+        const auto base = 76 + i * 48;
+        for (std::size_t k = 0; k < 3; ++k) put_f32(vvd, base + 16 + k * 4, positions[i][k]);
+        put_f32(vvd, base + 28, 0); put_f32(vvd, base + 32, 0); put_f32(vvd, base + 36, 1);
+        put_f32(vvd, base + 40, uvs[i][0]); put_f32(vvd, base + 44, uvs[i][1]);
+    }
+    write(dir / "tiny.vvd", vvd);
+
+    Bytes vtx(131 + 27, 0);
+    put_u32(vtx, 0, 7); put_u32(vtx, 16, checksum); put_u32(vtx, 20, 1);
+    put_u32(vtx, 28, 1); put_u32(vtx, 32, 36);
+    put_u32(vtx, 36, 1); put_u32(vtx, 40, 8);
+    put_u32(vtx, 44, 1); put_u32(vtx, 48, 8);
+    put_u32(vtx, 52, 1); put_u32(vtx, 56, 12);
+    put_u32(vtx, 64, 1); put_u32(vtx, 68, 9);
+    put_u32(vtx, 73, 3); put_u32(vtx, 77, 25);
+    put_u32(vtx, 81, 3); put_u32(vtx, 85, 52);
+    put_u32(vtx, 89, 1); put_u32(vtx, 93, 58);
+    const std::array<std::size_t, 3> original_ids{0, 1, 2};
+    for (std::size_t i = 0; i < 3; ++i) put_u16(vtx, 98 + i * 9 + 4, static_cast<std::uint16_t>(original_ids[i]));
+    put_u16(vtx, 125, 0); put_u16(vtx, 127, 1); put_u16(vtx, 129, 2);
+    put_u32(vtx, 131, 3); put_u32(vtx, 135, 0); put_u32(vtx, 139, 3); put_u32(vtx, 143, 0);
+    vtx[131 + 18] = 1; // triangle list
+    write(dir / "tiny.dx90.vtx", vtx);
+}
+}
+
+int main() {
+    const auto dir = std::filesystem::temp_directory_path() / "libresource_model_tests";
+    std::filesystem::create_directories(dir);
+    make_files(dir);
+    const auto model = libresource::model::load_static_model(dir / "tiny.mdl", dir / "tiny.vvd", dir / "tiny.dx90.vtx");
+    assert(model.body_parts == 1);
+    assert(model.source_meshes == 1);
+    assert(model.meshes.size() == 1);
+    assert(model.triangles == 1);
+    assert(model.meshes[0].vertices.size() == 3);
+    assert(model.meshes[0].indices == std::vector<std::uint32_t>({0, 1, 2}));
+    assert(model.meshes[0].vertices[1].position[0] == 1.0F);
+    assert(model.meshes[0].vertices[2].uv[1] == 1.0F);
+    const auto obj = dir / "tiny.obj";
+    libresource::model::write_obj(model, obj);
+    std::ifstream output(obj);
+    const std::string contents((std::istreambuf_iterator<char>(output)), std::istreambuf_iterator<char>());
+    assert(contents.find("f 1/1/1 2/2/2 3/3/3") != std::string::npos);
+    assert(contents.find("vt 0 1") != std::string::npos);
+
+    auto shared_model = std::make_shared<const libresource::model::StaticModel>(model);
+    libresource::model::PlacedModel placed{"test_prop", {10, 20, 30}, {0, 90, 0}, shared_model};
+    libresource::bsp::TriangleMesh empty_world;
+    const auto scene_path = dir / "scene.obj";
+    libresource::model::write_scene_obj(empty_world, {placed}, scene_path);
+    std::ifstream scene_file(scene_path);
+    const std::string scene_contents((std::istreambuf_iterator<char>(scene_file)), std::istreambuf_iterator<char>());
+    assert(scene_contents.find("v 10 21 30") != std::string::npos);
+    assert(scene_contents.find("f 1/1/1 2/2/2 3/3/3") != std::string::npos);
+
+    bool rejected = false;
+    auto vtx = std::filesystem::path(dir / "tiny.dx90.vtx");
+    Bytes bad(1, 0);
+    write(vtx, bad);
+    try { (void)libresource::model::load_static_model(dir / "tiny.mdl", dir / "tiny.vvd", vtx); }
+    catch (const std::runtime_error&) { rejected = true; }
+    assert(rejected);
+    std::filesystem::remove_all(dir);
+}

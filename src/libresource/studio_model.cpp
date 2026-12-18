@@ -1,0 +1,323 @@
+#include "libresource/model/studio_model.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cctype>
+#include <cstddef>
+#include <cstring>
+#include <cstdint>
+#include <fstream>
+#include <limits>
+#include <stdexcept>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace libresource::model {
+namespace {
+
+using Bytes = std::vector<std::uint8_t>;
+constexpr std::uint32_t kMdlId = 0x54534449U; // IDST
+constexpr std::uint32_t kVvdId = 0x56534449U; // IDSV
+constexpr std::uint32_t kVtxVersion = 7U;
+constexpr std::uint32_t kVvdVersion = 4U;
+constexpr std::uint32_t kMdlVersion = 48U;
+constexpr std::size_t kVvdHeaderSize = 64;
+constexpr std::size_t kStudioVertexSize = 48;
+constexpr std::size_t kStudioModelSize = 148;
+constexpr std::size_t kStudioMeshSize64 = 112;
+constexpr std::size_t kVtxHeaderSize = 36;
+constexpr std::size_t kVtxVertexSize = 9;
+constexpr std::size_t kVtxBodyPartSize = 8;
+constexpr std::size_t kVtxModelSize = 8;
+constexpr std::size_t kVtxLodSize = 12;
+constexpr std::size_t kVtxMeshSize = 9;
+constexpr std::size_t kVtxStripGroupSize = 25;
+constexpr std::size_t kVtxStripSize = 27;
+
+[[nodiscard]] Bytes read_file(const std::filesystem::path& path) {
+    std::ifstream stream(path, std::ios::binary | std::ios::ate);
+    if (!stream) throw std::runtime_error("cannot open " + path.string());
+    const auto end = stream.tellg();
+    if (end < 0) throw std::runtime_error("cannot determine file size: " + path.string());
+    const auto size = static_cast<std::uint64_t>(end);
+    if (size > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
+        throw std::runtime_error("file is too large: " + path.string());
+    Bytes bytes(static_cast<std::size_t>(size));
+    stream.seekg(0);
+    if (!bytes.empty() && !stream.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size())))
+        throw std::runtime_error("failed reading " + path.string());
+    return bytes;
+}
+
+void require_range(const Bytes& data, std::uint64_t offset, std::uint64_t size, std::string_view what) {
+    if (offset > data.size() || size > data.size() - static_cast<std::size_t>(offset))
+        throw std::runtime_error("truncated or invalid " + std::string(what));
+}
+
+[[nodiscard]] std::uint32_t u32(const Bytes& data, std::uint64_t offset, std::string_view what) {
+    require_range(data, offset, 4, what);
+    const auto i = static_cast<std::size_t>(offset);
+    return static_cast<std::uint32_t>(data[i]) |
+        (static_cast<std::uint32_t>(data[i + 1]) << 8U) |
+        (static_cast<std::uint32_t>(data[i + 2]) << 16U) |
+        (static_cast<std::uint32_t>(data[i + 3]) << 24U);
+}
+
+[[nodiscard]] std::int32_t i32(const Bytes& data, std::uint64_t offset, std::string_view what) {
+    return static_cast<std::int32_t>(u32(data, offset, what));
+}
+
+[[nodiscard]] std::uint16_t u16(const Bytes& data, std::uint64_t offset, std::string_view what) {
+    require_range(data, offset, 2, what);
+    const auto i = static_cast<std::size_t>(offset);
+    return static_cast<std::uint16_t>(data[i]) | static_cast<std::uint16_t>(static_cast<std::uint16_t>(data[i + 1]) << 8U);
+}
+
+[[nodiscard]] float f32(const Bytes& data, std::uint64_t offset, std::string_view what) {
+    const std::uint32_t bits = u32(data, offset, what);
+    float value{};
+    static_assert(sizeof(value) == sizeof(bits));
+    std::memcpy(&value, &bits, sizeof(value));
+    if (!std::isfinite(value)) throw std::runtime_error("non-finite float in " + std::string(what));
+    return value;
+}
+
+[[nodiscard]] std::uint64_t relative(const Bytes& data, std::uint64_t base, std::int32_t displacement,
+                                     std::uint64_t count, std::uint64_t stride, std::string_view what) {
+    if (displacement < 0) throw std::runtime_error("negative offset in " + std::string(what));
+    const auto start = base + static_cast<std::uint32_t>(displacement);
+    if (count != 0 && stride > std::numeric_limits<std::uint64_t>::max() / count)
+        throw std::runtime_error("size overflow in " + std::string(what));
+    require_range(data, start, count * stride, what);
+    return start;
+}
+
+[[nodiscard]] std::uint32_t nonnegative(std::int32_t value, std::string_view what, std::uint32_t limit = 1'000'000U) {
+    if (value < 0 || static_cast<std::uint32_t>(value) > limit)
+        throw std::runtime_error("invalid count in " + std::string(what));
+    return static_cast<std::uint32_t>(value);
+}
+
+[[nodiscard]] std::string model_name(const Bytes& mdl, std::uint64_t model) {
+    require_range(mdl, model, 64, "MDL model name");
+    std::string name;
+    for (std::size_t i = 0; i < 64 && mdl[static_cast<std::size_t>(model) + i] != 0; ++i)
+        name.push_back(static_cast<char>(mdl[static_cast<std::size_t>(model) + i]));
+    if (name.empty()) name = "mesh";
+    for (auto& c : name) if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-' || c == '.')) c = '_';
+    return name;
+}
+
+struct VvdVertex { Vertex value; };
+
+[[nodiscard]] std::vector<std::uint32_t> triangulate_strip(const std::vector<std::uint16_t>& ids,
+                                                           std::uint32_t flags,
+                                                           const std::vector<std::uint32_t>& remap) {
+    std::vector<std::uint32_t> result;
+    if ((flags & 1U) != 0U) {
+        for (std::size_t i = 0; i + 2 < ids.size(); i += 3) {
+            const auto a = ids[i], b = ids[i + 1], c = ids[i + 2];
+            if (a == b || b == c || a == c) continue;
+            result.insert(result.end(), {remap[a], remap[b], remap[c]});
+        }
+    } else if ((flags & 2U) != 0U) {
+        for (std::size_t i = 0; i + 2 < ids.size(); ++i) {
+            auto a = ids[i], b = ids[i + 1], c = ids[i + 2];
+            if ((i & 1U) != 0U) std::swap(a, b);
+            if (a == b || b == c || a == c) continue;
+            result.insert(result.end(), {remap[a], remap[b], remap[c]});
+        }
+    }
+    return result;
+}
+
+} // namespace
+
+StaticModel load_static_model(std::span<const std::uint8_t> mdl_bytes,
+                              std::span<const std::uint8_t> vvd_bytes,
+                              std::span<const std::uint8_t> vtx_bytes) {
+    Bytes mdl(mdl_bytes.begin(), mdl_bytes.end());
+    const Bytes vvd(vvd_bytes.begin(), vvd_bytes.end());
+    const Bytes vtx(vtx_bytes.begin(), vtx_bytes.end());
+    require_range(mdl, 0, 240, "MDL header");
+    require_range(vvd, 0, kVvdHeaderSize, "VVD header");
+    require_range(vtx, 0, kVtxHeaderSize, "VTX header");
+    if (u32(mdl, 0, "MDL header") != kMdlId || u32(mdl, 4, "MDL header") != kMdlVersion)
+        throw std::runtime_error("expected Source studio MDL version 48");
+    const auto mdl_length = nonnegative(i32(mdl, 76, "MDL declared length"), "MDL declared length", 2'147'483'647U);
+    if (mdl_length < 240 || mdl_length > mdl.size()) throw std::runtime_error("MDL declared length is outside the file");
+    mdl.resize(mdl_length);
+    if (u32(vvd, 0, "VVD header") != kVvdId || u32(vvd, 4, "VVD header") != kVvdVersion)
+        throw std::runtime_error("expected Source VVD version 4");
+    if (u32(vtx, 0, "VTX header") != kVtxVersion)
+        throw std::runtime_error("expected Source VTX version 7");
+    const auto checksum = u32(mdl, 8, "MDL checksum");
+    if (u32(vvd, 8, "VVD checksum") != checksum || u32(vtx, 16, "VTX checksum") != checksum)
+        throw std::runtime_error("MDL, VVD and VTX checksums do not match");
+
+    const auto lod_count = nonnegative(i32(vvd, 12, "VVD LOD count"), "VVD LOD count", 8);
+    if (lod_count == 0) throw std::runtime_error("VVD has no LODs");
+    const auto lod0_vertices = nonnegative(i32(vvd, 16, "VVD LOD0 vertex count"), "VVD LOD0 vertex count");
+    const auto fixup_count = nonnegative(i32(vvd, 48, "VVD fixup count"), "VVD fixup count");
+    const auto fixup_offset = i32(vvd, 52, "VVD fixup offset");
+    const auto vertex_offset = i32(vvd, 56, "VVD vertex offset");
+    if (fixup_count != 0) (void)relative(vvd, 0, fixup_offset, fixup_count, 12, "VVD fixup table");
+    const auto vertex_data = relative(vvd, 0, vertex_offset, lod0_vertices, kStudioVertexSize, "VVD LOD0 vertices");
+    std::vector<VvdVertex> raw_vertices(lod0_vertices);
+    for (std::uint32_t i = 0; i < lod0_vertices; ++i) {
+        const auto offset = vertex_data + static_cast<std::uint64_t>(i) * kStudioVertexSize;
+        for (std::size_t k = 0; k < 3; ++k) raw_vertices[i].value.position[k] = f32(vvd, offset + 16 + k * 4, "VVD position");
+        for (std::size_t k = 0; k < 3; ++k) raw_vertices[i].value.normal[k] = f32(vvd, offset + 28 + k * 4, "VVD normal");
+        for (std::size_t k = 0; k < 2; ++k) raw_vertices[i].value.uv[k] = f32(vvd, offset + 40 + k * 4, "VVD UV");
+    }
+    std::vector<VvdVertex> vertices;
+    if (fixup_count == 0) {
+        vertices = std::move(raw_vertices);
+    } else {
+        vertices.reserve(lod0_vertices);
+        for (std::uint32_t i = 0; i < fixup_count; ++i) {
+            const auto fixup = static_cast<std::uint64_t>(fixup_offset) + static_cast<std::uint64_t>(i) * 12;
+            const auto lod = i32(vvd, fixup, "VVD fixup LOD");
+            const auto source = nonnegative(i32(vvd, fixup + 4, "VVD fixup source"), "VVD fixup source", lod0_vertices);
+            const auto count = nonnegative(i32(vvd, fixup + 8, "VVD fixup vertex count"), "VVD fixup vertex count", lod0_vertices);
+            if (lod < 0 || static_cast<std::uint64_t>(source) + count > raw_vertices.size() ||
+                vertices.size() + count > lod0_vertices)
+                throw std::runtime_error("VVD fixup range is invalid for LOD0");
+            vertices.insert(vertices.end(), raw_vertices.begin() + source, raw_vertices.begin() + source + count);
+        }
+        if (vertices.size() != lod0_vertices) throw std::runtime_error("VVD fixups do not cover the LOD0 vertex count");
+    }
+
+    const auto vtx_lod_count = nonnegative(i32(vtx, 20, "VTX LOD count"), "VTX LOD count", 8);
+    const auto vtx_bodyparts = nonnegative(i32(vtx, 28, "VTX body part count"), "VTX body part count");
+    if (vtx_lod_count == 0) throw std::runtime_error("VTX has no LODs");
+    const auto vtx_bodypart_base = relative(vtx, 0, i32(vtx, 32, "VTX body part offset"), vtx_bodyparts, kVtxBodyPartSize, "VTX body parts");
+    const auto mdl_bodyparts = nonnegative(i32(mdl, 232, "MDL body part count"), "MDL body part count");
+    const auto mdl_bodypart_base = relative(mdl, 0, i32(mdl, 236, "MDL body part offset"), mdl_bodyparts, 16, "MDL body parts");
+    if (mdl_bodyparts != vtx_bodyparts) throw std::runtime_error("MDL and VTX body part counts differ");
+
+    StaticModel output;
+    output.body_parts = mdl_bodyparts;
+    for (std::uint32_t body = 0; body < mdl_bodyparts; ++body) {
+        const auto mdl_bp = mdl_bodypart_base + static_cast<std::uint64_t>(body) * 16;
+        const auto mdl_models = nonnegative(i32(mdl, mdl_bp + 4, "MDL model count"), "MDL model count");
+        const auto mdl_model_base = relative(mdl, mdl_bp, i32(mdl, mdl_bp + 12, "MDL model offset"), mdl_models, kStudioModelSize, "MDL models");
+        const auto vtx_bp = vtx_bodypart_base + static_cast<std::uint64_t>(body) * kVtxBodyPartSize;
+        const auto vtx_models = nonnegative(i32(vtx, vtx_bp, "VTX model count"), "VTX model count");
+        const auto vtx_model_base = relative(vtx, vtx_bp, i32(vtx, vtx_bp + 4, "VTX model offset"), vtx_models, kVtxModelSize, "VTX models");
+        if (mdl_models != vtx_models) throw std::runtime_error("MDL and VTX model counts differ");
+        if (mdl_models == 0) continue;
+        // The default bodygroup selects model zero. Other alternatives are available via bodygroups at runtime.
+        const std::uint64_t mdl_model = mdl_model_base;
+        const std::uint64_t vtx_model = vtx_model_base;
+        const auto mdl_mesh_count = nonnegative(i32(mdl, mdl_model + 72, "MDL mesh count"), "MDL mesh count");
+        const auto mdl_mesh_base = relative(mdl, mdl_model, i32(mdl, mdl_model + 76, "MDL mesh offset"), mdl_mesh_count, kStudioMeshSize64, "MDL meshes");
+        const auto mdl_model_vertex_count = nonnegative(i32(mdl, mdl_model + 80, "MDL model vertex count"), "MDL model vertex count");
+        const auto mdl_model_vertex_offset = i32(mdl, mdl_model + 84, "MDL model vertex offset");
+        if (mdl_model_vertex_offset < 0 || mdl_model_vertex_offset % static_cast<std::int32_t>(kStudioVertexSize) != 0)
+            throw std::runtime_error("invalid MDL model vertex offset");
+        const auto model_vertex_base = static_cast<std::uint32_t>(mdl_model_vertex_offset / static_cast<std::int32_t>(kStudioVertexSize));
+        if (static_cast<std::uint64_t>(model_vertex_base) + mdl_model_vertex_count > vertices.size())
+            throw std::runtime_error("MDL model vertices exceed VVD vertex data");
+
+        const auto vtx_lod = relative(vtx, vtx_model, i32(vtx, vtx_model + 4, "VTX LOD offset"), vtx_lod_count, kVtxLodSize, "VTX LODs");
+        const auto vtx_lod0 = vtx_lod;
+        const auto vtx_mesh_count = nonnegative(i32(vtx, vtx_lod0, "VTX mesh count"), "VTX mesh count");
+        const auto vtx_mesh_base = relative(vtx, vtx_lod0, i32(vtx, vtx_lod0 + 4, "VTX mesh offset"), vtx_mesh_count, kVtxMeshSize, "VTX meshes");
+        if (vtx_mesh_count != mdl_mesh_count) throw std::runtime_error("MDL and VTX mesh counts differ");
+
+        for (std::uint32_t mesh_index = 0; mesh_index < mdl_mesh_count; ++mesh_index) {
+            const auto mdl_mesh = mdl_mesh_base + static_cast<std::uint64_t>(mesh_index) * kStudioMeshSize64;
+            const auto mesh_vertex_offset = nonnegative(i32(mdl, mdl_mesh + 12, "MDL mesh vertex offset"), "MDL mesh vertex offset", mdl_model_vertex_count);
+            const auto mesh_vertex_count = nonnegative(i32(mdl, mdl_mesh + 8, "MDL mesh vertex count"), "MDL mesh vertex count", mdl_model_vertex_count);
+            if (static_cast<std::uint64_t>(mesh_vertex_offset) + mesh_vertex_count > mdl_model_vertex_count)
+                throw std::runtime_error("MDL mesh vertex range exceeds model vertex data");
+
+            const auto vtx_mesh = vtx_mesh_base + static_cast<std::uint64_t>(mesh_index) * kVtxMeshSize;
+            const auto group_count = nonnegative(i32(vtx, vtx_mesh, "VTX strip group count"), "VTX strip group count");
+            const auto group_base = relative(vtx, vtx_mesh, i32(vtx, vtx_mesh + 4, "VTX strip group offset"), group_count, kVtxStripGroupSize, "VTX strip groups");
+            Mesh mesh;
+            mesh.name = model_name(mdl, mdl_model) + "_" + std::to_string(mesh_index);
+            for (std::uint32_t group_index = 0; group_index < group_count; ++group_index) {
+                const auto group = group_base + static_cast<std::uint64_t>(group_index) * kVtxStripGroupSize;
+                const auto group_vertices = nonnegative(i32(vtx, group, "VTX group vertex count"), "VTX group vertex count");
+                const auto group_vertex_base = relative(vtx, group, i32(vtx, group + 4, "VTX group vertex offset"), group_vertices, kVtxVertexSize, "VTX group vertices");
+                const auto group_indices = nonnegative(i32(vtx, group + 8, "VTX group index count"), "VTX group index count");
+                const auto group_index_base = relative(vtx, group, i32(vtx, group + 12, "VTX group index offset"), group_indices, 2, "VTX group indices");
+                const auto strip_count = nonnegative(i32(vtx, group + 16, "VTX strip count"), "VTX strip count");
+                const auto strip_base = relative(vtx, group, i32(vtx, group + 20, "VTX strip offset"), strip_count, kVtxStripSize, "VTX strips");
+                std::vector<std::uint32_t> remap(group_vertices);
+                for (std::uint32_t vertex_index = 0; vertex_index < group_vertices; ++vertex_index) {
+                    const auto record = group_vertex_base + static_cast<std::uint64_t>(vertex_index) * kVtxVertexSize;
+                    const auto original = u16(vtx, record + 4, "VTX original mesh vertex");
+                    if (original >= mesh_vertex_count) throw std::runtime_error("VTX vertex maps outside MDL mesh");
+                    const auto source = static_cast<std::uint64_t>(model_vertex_base) + mesh_vertex_offset + original;
+                    if (source >= vertices.size()) throw std::runtime_error("VTX vertex maps outside VVD data");
+                    remap[vertex_index] = static_cast<std::uint32_t>(mesh.vertices.size());
+                    mesh.vertices.push_back(vertices[static_cast<std::size_t>(source)].value);
+                }
+                std::vector<std::uint16_t> group_ids(group_indices);
+                for (std::uint32_t i = 0; i < group_indices; ++i) {
+                    group_ids[i] = u16(vtx, group_index_base + static_cast<std::uint64_t>(i) * 2, "VTX index");
+                    if (group_ids[i] >= group_vertices) throw std::runtime_error("VTX index exceeds strip group vertex count");
+                }
+                for (std::uint32_t strip_index = 0; strip_index < strip_count; ++strip_index) {
+                    const auto strip = strip_base + static_cast<std::uint64_t>(strip_index) * kVtxStripSize;
+                    const auto strip_num_indices = nonnegative(i32(vtx, strip, "VTX strip index count"), "VTX strip index count", group_indices);
+                    const auto strip_index_offset = nonnegative(i32(vtx, strip + 4, "VTX strip index offset"), "VTX strip index offset", group_indices);
+                    if (static_cast<std::uint64_t>(strip_index_offset) + strip_num_indices > group_indices)
+                        throw std::runtime_error("VTX strip index range exceeds group index buffer");
+                    std::vector<std::uint16_t> strip_ids(group_ids.begin() + strip_index_offset,
+                                                         group_ids.begin() + strip_index_offset + strip_num_indices);
+                    const auto triangles = triangulate_strip(strip_ids, vtx[static_cast<std::size_t>(strip + 18)], remap);
+                    mesh.indices.insert(mesh.indices.end(), triangles.begin(), triangles.end());
+                }
+            }
+            if (!mesh.indices.empty()) {
+                output.triangles += static_cast<std::uint32_t>(mesh.indices.size() / 3);
+                output.meshes.push_back(std::move(mesh));
+            }
+            ++output.source_meshes;
+        }
+    }
+    return output;
+}
+
+StaticModel load_static_model(const std::filesystem::path& mdl_path,
+                              const std::filesystem::path& vvd_path,
+                              const std::filesystem::path& vtx_path) {
+    const auto mdl = read_file(mdl_path);
+    const auto vvd = read_file(vvd_path);
+    const auto vtx = read_file(vtx_path);
+    return load_static_model(mdl, vvd, vtx);
+}
+
+void write_obj(const StaticModel& model, const std::filesystem::path& output_path) {
+    std::ofstream out(output_path);
+    if (!out) throw std::runtime_error("cannot create " + output_path.string());
+    out.precision(9);
+    std::uint64_t vertex_base = 1;
+    for (const auto& mesh : model.meshes) {
+        out << "o " << mesh.name << '\n';
+        for (const auto& vertex : mesh.vertices)
+            out << "v " << vertex.position[0] << ' ' << vertex.position[1] << ' ' << vertex.position[2] << '\n';
+        for (const auto& vertex : mesh.vertices)
+            out << "vt " << vertex.uv[0] << ' ' << vertex.uv[1] << '\n';
+        for (const auto& vertex : mesh.vertices)
+            out << "vn " << vertex.normal[0] << ' ' << vertex.normal[1] << ' ' << vertex.normal[2] << '\n';
+        for (std::size_t i = 0; i + 2 < mesh.indices.size(); i += 3) {
+            out << "f";
+            for (std::size_t k = 0; k < 3; ++k) {
+                const auto index = vertex_base + mesh.indices[i + k];
+                out << ' ' << index << '/' << index << '/' << index;
+            }
+            out << '\n';
+        }
+        vertex_base += mesh.vertices.size();
+    }
+    if (!out) throw std::runtime_error("failed writing " + output_path.string());
+}
+
+} // namespace libresource::model

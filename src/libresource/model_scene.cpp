@@ -1,0 +1,95 @@
+#include "libresource/model/scene.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdint>
+#include <fstream>
+#include <stdexcept>
+
+namespace libresource::model {
+namespace {
+std::array<float, 3> rotate(const std::array<float, 3>& value, const std::array<float, 3>& angles) {
+    constexpr float kRadians = 0.01745329251994329577F;
+    const float pitch = angles[0] * kRadians;
+    const float yaw = angles[1] * kRadians;
+    const float roll = angles[2] * kRadians;
+    const float sp = std::sin(pitch), cp = std::cos(pitch);
+    const float sy = std::sin(yaw), cy = std::cos(yaw);
+    const float sr = std::sin(roll), cr = std::cos(roll);
+    return {
+        (cp * cy) * value[0] + (sr * sp * cy - cr * sy) * value[1] + (cr * sp * cy + sr * sy) * value[2],
+        (cp * sy) * value[0] + (sr * sp * sy + cr * cy) * value[1] + (cr * sp * sy - sr * cy) * value[2],
+        (-sp) * value[0] + (sr * cp) * value[1] + (cr * cp) * value[2]
+    };
+}
+
+std::string safe_name(std::string name) {
+    for (auto& ch : name)
+        if (!(std::isalnum(static_cast<unsigned char>(ch)) || ch == '_' || ch == '-' || ch == '.')) ch = '_';
+    return name.empty() ? "prop" : name;
+}
+}
+
+void write_scene_obj(const bsp::TriangleMesh& world, const std::vector<PlacedModel>& props,
+                     const std::filesystem::path& output_path) {
+    std::ofstream out(output_path);
+    if (!out) throw std::runtime_error("cannot create OBJ file: " + output_path.string());
+    out.precision(9);
+    std::uint64_t vertex_base = 1;
+    std::uint64_t uv_base = 1;
+    std::uint64_t normal_base = 1;
+
+    out << "o world_bsp\n";
+    for (const auto& vertex : world.vertices)
+        out << "v " << vertex.position[0] << ' ' << vertex.position[1] << ' ' << vertex.position[2] << '\n';
+    for (const auto& vertex : world.vertices) out << "vt " << vertex.uv[0] << ' ' << vertex.uv[1] << '\n';
+    for (const auto& face : world.faces) {
+        out << "g bsp_material_" << face.material_index << '\n';
+        const auto end = static_cast<std::size_t>(face.first_index) + face.index_count;
+        for (std::size_t i = face.first_index; i + 2 < end; i += 3) {
+            out << "f";
+            for (std::size_t k = 0; k < 3; ++k) {
+                const auto index = vertex_base + world.indices[i + k];
+                out << ' ' << index << '/' << uv_base + world.indices[i + k];
+            }
+            out << '\n';
+        }
+    }
+    vertex_base += world.vertices.size();
+    uv_base += world.vertices.size();
+
+    for (std::size_t prop_index = 0; prop_index < props.size(); ++prop_index) {
+        const auto& prop = props[prop_index];
+        if (!prop.model) continue;
+        for (const auto& mesh : prop.model->meshes) {
+            out << "o " << safe_name(prop.name) << '_' << prop_index << '_' << safe_name(mesh.name) << '\n';
+            for (const auto& vertex : mesh.vertices) {
+                const auto position = rotate(vertex.position, prop.angles);
+                out << "v " << position[0] + prop.origin[0] << ' '
+                    << position[1] + prop.origin[1] << ' ' << position[2] + prop.origin[2] << '\n';
+            }
+            for (const auto& vertex : mesh.vertices) out << "vt " << vertex.uv[0] << ' ' << vertex.uv[1] << '\n';
+            for (const auto& vertex : mesh.vertices) {
+                auto normal = rotate(vertex.normal, prop.angles);
+                const auto length = std::sqrt(normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]);
+                if (length > 0.0F) for (auto& component : normal) component /= length;
+                out << "vn " << normal[0] << ' ' << normal[1] << ' ' << normal[2] << '\n';
+            }
+            for (std::size_t i = 0; i + 2 < mesh.indices.size(); i += 3) {
+                out << "f";
+                for (std::size_t k = 0; k < 3; ++k) {
+                    const auto index = static_cast<std::uint64_t>(mesh.indices[i + k]);
+                    out << ' ' << vertex_base + index << '/' << uv_base + index << '/' << normal_base + index;
+                }
+                out << '\n';
+            }
+            vertex_base += mesh.vertices.size();
+            uv_base += mesh.vertices.size();
+            normal_base += mesh.vertices.size();
+        }
+    }
+    if (!out) throw std::runtime_error("failed while writing OBJ file: " + output_path.string());
+}
+
+} // namespace libresource::model

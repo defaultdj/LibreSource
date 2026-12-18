@@ -14,9 +14,11 @@ This is early-stage software, **not a playable game engine yet**, and it cannot 
 - Reconstruct face polygons and per-face UVs from BSP vertices, edges, surfedges, texinfo and texdata; validate surfedge loops, fan-triangulate, and export as Wavefront OBJ. The renderer also bilinearly samples the first RGBExp32 light style at face vertices, providing a vertex-lit approximation. Displacements remain coarse boundary polygons.
 - Bootstrap Vulkan when the Vulkan SDK is found: create an instance, select a GPU with a graphics queue, and create a logical device.
 - When both Vulkan and `glslc` are available, render triangulated BSP geometry offscreen through a Vulkan graphics pipeline and write a PPM image (`bsp-render`). BSP texinfo generates per-face UVs; VMT `$basetexture` references resolve through the mounted game filesystem and decoded VTF base textures are sampled in Vulkan. The first RGBExp32 light style is sampled bilinearly at vertices (not uploaded as a full-resolution lightmap); missing/unsupported textures use a magenta fallback. A selected cluster can apply PVS face culling. The view remains a fixed isometric inspection render, not the interactive game renderer.
+- Load static Source SDK 2013 studio models from matching MDL v48 + VVD v4 + VTX v7 files. LOD 0 strip groups are remapped through VVD fixups and MDL mesh offsets, with triangle-list/triangle-strip topology exported as Wavefront OBJ. This is a bind-pose geometry preview: it does not apply bone skinning, flexes, materials, animation, or runtime bodygroup selection; it selects the first model in each body part.
+- Parse BSP static-prop game lumps (versions 4, 5, 6 and 10) and export BSP world geometry plus available prop models as one OBJ (`bsp-scene-obj`). Prop assets are read directly through the mounted loose-file/VPK search path, cached by model path, and positioned using BSP origin and Source pitch/yaw/roll. Optional `--cluster id` applies the selected cluster's PVS to both world faces and static props through each prop's BSP leaf list.
 - Inspect VPK archives and safely write one requested asset's bytes to stdout. The tools never execute or extract game content automatically.
 
-Compressed BSP lumps are identified but not decompressed yet. Interactive BSP rendering, full-resolution lightmap atlases, HDR and animated light styles, VPK CRC verification, Source models, audio, input, physics, scripting, networking, and game-specific runtime behavior remain future work.
+Compressed BSP lumps and flagged/compressed game-lump payloads are not decoded; static-prop records are currently supported for game-lump versions 4, 5, 6 and 10. Interactive BSP rendering, full-resolution lightmap atlases, HDR and animated light styles, VPK CRC verification, skeletal model skinning, model materials/animation, audio, input, physics, scripting, networking, and game-specific runtime behavior remain future work.
 
 ## Build and tests
 
@@ -52,6 +54,12 @@ Use files from your own installation; no game assets are included.
 ./build/libresource material-preview "/path/to/steamapps/common/Half-Life 2" "materials/brick/brickwall001a.vmt" ./brick.ppm
 ./build/libresource vtf-convert "/path/to/hl2/materials/brick/brickwall001a.vtf" ./brick.ppm
 ./build/libresource bsp-obj "/path/to/hl2/maps/d1_trainstation_01.bsp" ./d1_trainstation_01.obj
+# Static geometry preview from matching model files; writes OBJ with positions, normals and UVs
+./build/libresource model-obj "/path/to/hl2/models/props_c17/oildrum001.mdl" "/path/to/hl2/models/props_c17/oildrum001.vvd" "/path/to/hl2/models/props_c17/oildrum001.dx90.vtx" ./oildrum001.obj
+# Compose BSP geometry with static-prop model assets found in loose files/VPK archives
+./build/libresource bsp-scene-obj "/path/to/steamapps/common/Half-Life 2/hl2" "/path/to/hl2/maps/d1_trainstation_01.bsp" ./d1_trainstation_01_scene.obj
+# Optionally export only the selected PVS cluster's world faces and static props
+./build/libresource bsp-scene-obj "/path/to/steamapps/common/Half-Life 2/hl2" "/path/to/hl2/maps/d1_trainstation_01.bsp" ./cluster-12.obj --cluster 12
 # Requires Vulkan SDK plus glslc; writes an offscreen PPM image
 ./build/libresource bsp-render "/path/to/steamapps/common/Half-Life 2" "/path/to/hl2/maps/d1_trainstation_01.bsp" ./d1_trainstation_01.ppm 1280 720
 ./build/libresource bsp-render "/path/to/steamapps/common/Half-Life 2" "/path/to/hl2/maps/d1_trainstation_01.bsp" ./cluster-12.ppm --cluster 12
@@ -62,7 +70,7 @@ Use files from your own installation; no game assets are included.
 1. **Game data foundation** — VPK edge cases, filesystem search-path compatibility, broader VTF coverage, BSP compressed-lump support, pakfile and game-lump readers.
 2. **Interactive Vulkan renderer** — window/platform layer, surface, swapchain, present loop, resize/device-loss handling, and an orbit/free-look camera. (Offscreen pipeline smoke-test exists.)
 3. **First map rendering** — BSP visibility and geometry, lightmaps, basic materials and textures.
-4. **Assets and runtime** — models, animation, audio, input, physics, scripts and game-specific behavior.
+4. **Assets and runtime** — extend static model extraction into skeletal model rendering, materials and animation; then audio, input, physics, scripts and game-specific behavior.
 5. **Compatibility testing** — use legally obtained user data and build reproducible map/asset test cases.
 
 The goal is incremental, testable compatibility rather than a claim of immediate or complete Source compatibility.

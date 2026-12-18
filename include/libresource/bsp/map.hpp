@@ -40,6 +40,13 @@ struct MaterialReference {
     std::uint32_t face_count{};
 };
 
+struct StaticPropInstance {
+    std::string model_path;
+    std::array<float, 3> origin{};
+    std::array<float, 3> angles{}; // Source pitch, yaw, roll in degrees
+    std::int32_t skin{};
+};
+
 // Read-only parser for Valve Source BSP files (VBSP). The parser exposes lump
 // metadata and entity key/value data; it does not decompress compressed lumps.
 class Map {
@@ -53,6 +60,7 @@ public:
     [[nodiscard]] std::span<const std::uint8_t> lump_bytes(std::size_t index) const;
     [[nodiscard]] std::vector<std::string> face_materials() const;
     [[nodiscard]] std::vector<MaterialReference> materials() const;
+    [[nodiscard]] std::vector<StaticPropInstance> static_props(std::optional<std::uint32_t> visibility_cluster = std::nullopt) const;
     [[nodiscard]] std::vector<std::uint32_t> visible_faces(std::uint32_t cluster) const;
     [[nodiscard]] const std::filesystem::path& file_path() const noexcept { return file_path_; }
 

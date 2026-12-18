@@ -3,6 +3,8 @@
 #include "libresource/bsp/visibility.hpp"
 #include "libresource/filesystem/game_filesystem.hpp"
 #include "libresource/material/keyvalues.hpp"
+#include "libresource/model/studio_model.hpp"
+#include "libresource/model/scene.hpp"
 #include "libresource/texture/vtf.hpp"
 #include "libresource/vpk/archive.hpp"
 #ifdef LIBRESOURCE_HAS_VULKAN
@@ -21,10 +23,13 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -42,6 +47,8 @@ void usage() {
               << "  libresource material-preview <game-directory> <material.vmt> <output.ppm>\n"
               << "  libresource vtf-convert <input.vtf> <output.ppm>\n"
               << "  libresource bsp-obj <map.bsp> <output.obj>\n"
+              << "  libresource model-obj <model.mdl> <model.vvd> <model.dx90.vtx> <output.obj>\n"
+              << "  libresource bsp-scene-obj <game-directory> <map.bsp> <output.obj> [--cluster id]\n"
               << "  libresource bsp-render <game-directory> <map.bsp> <output.ppm> [width height] [--cluster id]\n"
               << "  libresource vulkan-info\n";
 }
@@ -293,6 +300,69 @@ int main(int argc, char** argv) {
             if (!output) throw std::runtime_error("failed while writing OBJ file: " + std::string(argv[3]));
             std::cout << "Exported " << mesh.stats.triangles << " triangles from " << mesh.stats.rendered_faces
                       << " faces to " << argv[3] << '\n';
+            return 0;
+        }
+        if (command == "model-obj") {
+            if (argc != 6) { usage(); return 2; }
+            const auto model = libresource::model::load_static_model(argv[2], argv[3], argv[4]);
+            libresource::model::write_obj(model, argv[5]);
+            std::cout << "Exported " << model.triangles << " triangles from " << model.meshes.size()
+                      << " meshes (" << model.body_parts << " body parts) to " << argv[5]
+                      << " [LOD0 bind-pose preview; materials and skinning omitted]\n";
+            return 0;
+        }
+        if (command == "bsp-scene-obj") {
+            if (argc != 5 && argc != 7) { usage(); return 2; }
+            std::optional<std::uint32_t> visibility_cluster;
+            if (argc == 7) {
+                if (std::string(argv[5]) != "--cluster") { usage(); return 2; }
+                const auto parsed = std::stoul(argv[6]);
+                if (parsed > std::numeric_limits<std::uint32_t>::max()) throw std::runtime_error("visibility cluster index is too large");
+                visibility_cluster = static_cast<std::uint32_t>(parsed);
+            }
+            libresource::filesystem::GameFileSystem game_files;
+            game_files.mount_game_directory(argv[2]);
+            const auto map = libresource::bsp::Map::open(argv[3]);
+            const auto world = libresource::bsp::build_triangle_mesh(map, visibility_cluster);
+            const auto static_props = map.static_props(visibility_cluster);
+            std::unordered_map<std::string, std::shared_ptr<const libresource::model::StaticModel>> model_cache;
+            std::unordered_set<std::string> failed_models;
+            std::vector<libresource::model::PlacedModel> placed_models;
+            placed_models.reserve(static_props.size());
+            for (const auto& prop : static_props) {
+                auto found = model_cache.find(prop.model_path);
+                if (found == model_cache.end() && !failed_models.contains(prop.model_path)) {
+                    try {
+                        const std::filesystem::path model_file(prop.model_path);
+                        std::string extension = model_file.extension().string();
+                        std::transform(extension.begin(), extension.end(), extension.begin(),
+                                       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+                        if (extension != ".mdl") throw std::runtime_error("static-prop model path does not end in .mdl");
+                        const auto stem = model_file.parent_path() / model_file.stem();
+                        auto vvd_path = stem; vvd_path += ".vvd";
+                        auto vtx_path = stem; vtx_path += ".dx90.vtx";
+                        const auto mdl_bytes = game_files.read(prop.model_path);
+                        const auto vvd_bytes = game_files.read(vvd_path.generic_string());
+                        const auto vtx_bytes = game_files.read(vtx_path.generic_string());
+                        if (!mdl_bytes || !vvd_bytes || !vtx_bytes)
+                            throw std::runtime_error("one or more MDL/VVD/VTX assets are missing from mounted game files");
+                        auto loaded = std::make_shared<const libresource::model::StaticModel>(
+                            libresource::model::load_static_model(*mdl_bytes, *vvd_bytes, *vtx_bytes));
+                        found = model_cache.emplace(prop.model_path, std::move(loaded)).first;
+                    } catch (const std::exception& error) {
+                        failed_models.insert(prop.model_path);
+                        std::cerr << "warning: skipping static prop " << prop.model_path << ": " << error.what() << '\n';
+                    }
+                }
+                if (found == model_cache.end()) continue;
+                placed_models.push_back({std::filesystem::path(prop.model_path).stem().string(),
+                                         prop.origin, prop.angles, found->second});
+            }
+            libresource::model::write_scene_obj(world, placed_models, argv[4]);
+            std::cout << "Exported BSP world and " << placed_models.size() << '/' << static_props.size()
+                      << " static props to " << argv[4] << " (" << world.stats.triangles << " world triangles)";
+            if (visibility_cluster) std::cout << " [PVS cluster " << *visibility_cluster << ']';
+            std::cout << '\n';
             return 0;
         }
         if (command == "bsp-entities") {

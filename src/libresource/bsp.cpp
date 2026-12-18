@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <bit>
 #include <cctype>
+#include <cmath>
 #include <fstream>
 #include <limits>
 #include <map>
@@ -236,6 +237,119 @@ std::vector<MaterialReference> Map::materials() const {
     std::vector<MaterialReference> result;
     result.reserve(references.size());
     for (auto& [key, reference] : references) { (void)key; result.push_back(std::move(reference)); }
+    return result;
+}
+
+std::vector<StaticPropInstance> Map::static_props(std::optional<std::uint32_t> visibility_cluster) const {
+    const auto directory = lump_bytes(35);
+    if (directory.empty()) return {};
+    const auto read_u16 = [](std::span<const std::uint8_t> bytes, std::size_t offset, const char* context) {
+        if (offset > bytes.size() || bytes.size() - offset < 2) throw std::runtime_error(std::string("truncated ") + context);
+        return static_cast<std::uint16_t>(bytes[offset] | (static_cast<std::uint16_t>(bytes[offset + 1]) << 8U));
+    };
+    const auto read_u32 = [](std::span<const std::uint8_t> bytes, std::size_t offset, const char* context) {
+        if (offset > bytes.size() || bytes.size() - offset < 4) throw std::runtime_error(std::string("truncated ") + context);
+        return static_cast<std::uint32_t>(bytes[offset]) |
+            (static_cast<std::uint32_t>(bytes[offset + 1]) << 8U) |
+            (static_cast<std::uint32_t>(bytes[offset + 2]) << 16U) |
+            (static_cast<std::uint32_t>(bytes[offset + 3]) << 24U);
+    };
+    const auto read_float = [&](std::span<const std::uint8_t> bytes, std::size_t offset, const char* context) {
+        const auto bits = read_u32(bytes, offset, context);
+        const auto value = std::bit_cast<float>(bits);
+        if (!std::isfinite(value)) throw std::runtime_error(std::string("non-finite value in ") + context);
+        return value;
+    };
+    if (directory.size() < 4) throw std::runtime_error("truncated BSP game-lump directory");
+    const auto game_lump_count = read_u32(directory, 0, "BSP game-lump count");
+    if (game_lump_count > (directory.size() - 4) / 16) throw std::runtime_error("BSP game-lump directory exceeds its lump bounds");
+    constexpr std::uint32_t kStaticPropsId = static_cast<std::uint32_t>('s') |
+        (static_cast<std::uint32_t>('p') << 8U) | (static_cast<std::uint32_t>('r') << 16U) | (static_cast<std::uint32_t>('p') << 24U);
+    std::vector<StaticPropInstance> result;
+    for (std::uint32_t lump_index = 0; lump_index < game_lump_count; ++lump_index) {
+        const auto entry = 4 + static_cast<std::size_t>(lump_index) * 16;
+        const auto id = read_u32(directory, entry, "BSP game-lump entry");
+        const auto flags = read_u16(directory, entry + 4, "BSP game-lump entry");
+        const auto version = read_u16(directory, entry + 6, "BSP game-lump entry");
+        const auto file_offset = read_u32(directory, entry + 8, "BSP game-lump entry");
+        const auto file_length = read_u32(directory, entry + 12, "BSP game-lump entry");
+        if (static_cast<std::uint64_t>(file_offset) + file_length > file_bytes_.size())
+            throw std::runtime_error("BSP game-lump payload exceeds file bounds");
+        if (id != kStaticPropsId) continue;
+        if (flags != 0) throw std::runtime_error("compressed or flagged static-prop game lump is unsupported");
+        const auto data = std::span<const std::uint8_t>(file_bytes_).subspan(file_offset, file_length);
+        const auto record_size = version == 4 ? 56U : version == 5 ? 60U : version == 6 ? 64U : version == 10 ? 72U : 0U;
+        if (record_size == 0) throw std::runtime_error("unsupported static-prop game-lump version " + std::to_string(version));
+        std::size_t cursor = 0;
+        const auto read_count = [&](const char* name) {
+            const auto value = static_cast<std::int32_t>(read_u32(data, cursor, name));
+            cursor += 4;
+            if (value < 0 || value > 1'000'000) throw std::runtime_error(std::string("invalid count in ") + name);
+            return static_cast<std::uint32_t>(value);
+        };
+        const auto dictionary_count = read_count("static-prop model dictionary");
+        if (dictionary_count > (data.size() - cursor) / 128) throw std::runtime_error("static-prop model dictionary exceeds lump bounds");
+        std::vector<std::string> model_names;
+        model_names.reserve(dictionary_count);
+        for (std::uint32_t i = 0; i < dictionary_count; ++i) {
+            const auto* name = data.data() + cursor;
+            const auto* terminator = std::find(name, name + 128, 0);
+            if (terminator == name + 128) throw std::runtime_error("unterminated model path in static-prop dictionary");
+            std::string path(reinterpret_cast<const char*>(name), static_cast<std::size_t>(terminator - name));
+            std::replace(path.begin(), path.end(), '\\', '/');
+            model_names.push_back(std::move(path));
+            cursor += 128;
+        }
+        const auto leaf_count = read_count("static-prop leaf list");
+        if (leaf_count > (data.size() - cursor) / 2) throw std::runtime_error("static-prop leaf list exceeds lump bounds");
+        const auto leaf_list_offset = cursor;
+        cursor += static_cast<std::size_t>(leaf_count) * 2;
+        std::vector<std::uint8_t> visible_clusters;
+        std::span<const std::uint8_t> bsp_leaves;
+        if (visibility_cluster) {
+            const auto visibility = Visibility::parse(lump_bytes(4));
+            if (*visibility_cluster >= visibility.cluster_count())
+                throw std::runtime_error("visibility cluster index is outside the BSP visibility table");
+            visible_clusters.assign(visibility.cluster_count(), 0);
+            for (const auto visible : visibility.visible_clusters(*visibility_cluster)) visible_clusters[visible] = 1;
+            bsp_leaves = lump_bytes(10);
+            if (bsp_leaves.size() % 32 != 0) throw std::runtime_error("malformed BSP leaf lump while filtering static props");
+        }
+        const auto prop_count = read_count("static-prop instance list");
+        if (static_cast<std::uint64_t>(prop_count) * record_size > data.size() - cursor)
+            throw std::runtime_error("static-prop records exceed lump bounds");
+        result.reserve(result.size() + prop_count);
+        for (std::uint32_t prop_index = 0; prop_index < prop_count; ++prop_index) {
+            const auto model_index = read_u16(data, cursor + 24, "static-prop model index");
+            const auto first_leaf = read_u16(data, cursor + 26, "static-prop first leaf");
+            const auto prop_leaf_count = read_u16(data, cursor + 28, "static-prop leaf count");
+            if (model_index >= model_names.size()) throw std::runtime_error("static-prop model index exceeds model dictionary");
+            if (static_cast<std::uint32_t>(first_leaf) + prop_leaf_count > leaf_count)
+                throw std::runtime_error("static-prop leaf range exceeds its leaf list");
+            bool prop_visible = !visibility_cluster || prop_leaf_count == 0;
+            if (visibility_cluster && prop_leaf_count != 0) {
+                for (std::uint32_t local_leaf = 0; local_leaf < prop_leaf_count; ++local_leaf) {
+                    const auto bsp_leaf = read_u16(data, leaf_list_offset + static_cast<std::size_t>(first_leaf + local_leaf) * 2,
+                                                   "static-prop BSP leaf index");
+                    if (static_cast<std::size_t>(bsp_leaf) * 32 + 6 > bsp_leaves.size())
+                        throw std::runtime_error("static prop references a BSP leaf outside the leaf lump");
+                    const auto cluster = std::bit_cast<std::int16_t>(read_u16(bsp_leaves, static_cast<std::size_t>(bsp_leaf) * 32 + 4,
+                                                                              "static-prop leaf cluster"));
+                    if (cluster >= 0 && static_cast<std::size_t>(cluster) < visible_clusters.size() && visible_clusters[static_cast<std::size_t>(cluster)] != 0) {
+                        prop_visible = true;
+                        break;
+                    }
+                }
+            }
+            StaticPropInstance prop;
+            prop.model_path = model_names[model_index];
+            for (std::size_t axis = 0; axis < 3; ++axis) prop.origin[axis] = read_float(data, cursor + axis * 4, "static-prop origin");
+            for (std::size_t axis = 0; axis < 3; ++axis) prop.angles[axis] = read_float(data, cursor + 12 + axis * 4, "static-prop angles");
+            prop.skin = static_cast<std::int32_t>(read_u32(data, cursor + 32, "static-prop skin"));
+            if (prop_visible) result.push_back(std::move(prop));
+            cursor += record_size;
+        }
+    }
     return result;
 }
 
