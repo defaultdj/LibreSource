@@ -21,7 +21,11 @@ void main() {
     vec3 previewLighting = max(lightColor, vec3(0.0)) * 0.88 + vec3(0.12);
     vec3 lit = linearBase * previewLighting;
     float outputAlpha = mix(base2.a, base.a, alpha);
-    if (materialSettings.alphaTestEnabled > 0.5 && outputAlpha < materialSettings.alphaTestReference)
+    // Source uses its default strict zero-alpha test when the reference is zero.
+    bool failsAlphaTest = materialSettings.alphaTestReference > 0.0
+        ? outputAlpha < materialSettings.alphaTestReference
+        : outputAlpha <= 0.0;
+    if (materialSettings.alphaTestEnabled > 0.5 && failsAlphaTest)
         discard;
     float fragmentAlpha = materialSettings.translucentEnabled > 0.5 ? outputAlpha : 1.0;
     outColor = vec4(pow(lit, vec3(1.0 / 2.2)), fragmentAlpha);
