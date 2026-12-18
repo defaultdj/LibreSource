@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -256,6 +257,32 @@ void write_preview_ppm(const std::filesystem::path& path, const libresource::ren
     }
     if (!output) throw std::runtime_error("failed while writing preview image: " + path.string());
 }
+
+libresource::render::RgbaImage compose_four_views(
+    const std::array<libresource::render::RgbaImage, 4>& views) {
+    const auto width = views[0].width, height = views[0].height;
+    if (width == 0 || height == 0 || width > 4096 || height > 4096)
+        throw std::runtime_error("invalid render dimensions for view sheet");
+    for (const auto& view : views) {
+        const auto expected = static_cast<std::uint64_t>(width) * height * 4;
+        if (view.width != width || view.height != height || view.pixels.size() != expected)
+            throw std::runtime_error("four-view sheet requires equally-sized valid images");
+    }
+    libresource::render::RgbaImage sheet{width * 2, height * 2,
+        std::vector<std::uint8_t>(static_cast<std::size_t>(width) * height * 16)};
+    for (std::size_t view_index = 0; view_index < views.size(); ++view_index) {
+        const auto x_offset = (view_index % 2) * width * 4;
+        const auto y_offset = (view_index / 2) * height;
+        for (std::uint32_t row = 0; row < height; ++row) {
+            const auto source_offset = static_cast<std::size_t>(row) * width * 4;
+            const auto destination_offset = (y_offset + row) * width * 2 * 4 + x_offset;
+            std::copy_n(views[view_index].pixels.begin() + static_cast<std::ptrdiff_t>(source_offset),
+                        static_cast<std::size_t>(width) * 4,
+                        sheet.pixels.begin() + static_cast<std::ptrdiff_t>(destination_offset));
+        }
+    }
+    return sheet;
+}
 #endif
 
 void render_map_preview(const libresource::bsp::Map& map,
@@ -282,14 +309,23 @@ void render_map_preview(const libresource::bsp::Map& map,
     const auto textures = libresource::model::load_scene_material_textures(mesh, files);
     const libresource::render::VulkanContext context;
     const libresource::render::OffscreenRenderer renderer(context);
-    const auto image = renderer.render(mesh, textures, width, height, true);
+    constexpr std::array<float, 4> yaws{45.0F, 135.0F, 225.0F, 315.0F};
+    std::array<libresource::render::RgbaImage, 4> views;
+    for (std::size_t i = 0; i < views.size(); ++i)
+        views[i] = renderer.render(mesh, textures, width, height, true, yaws[i]);
+    const auto albedo_image = renderer.render(mesh, textures, width, height, false, yaws[0]);
+    const auto view_sheet = compose_four_views(views);
     auto albedo_path = output_path;
     albedo_path.replace_filename(output_path.stem().string() + "_albedo" + output_path.extension().string());
-    const auto albedo_image = renderer.render(mesh, textures, width, height, false);
+    auto views_path = output_path;
+    views_path.replace_filename(output_path.stem().string() + "_views" + output_path.extension().string());
     std::filesystem::create_directories(output_path.parent_path());
-    write_preview_ppm(output_path, image);
+    write_preview_ppm(output_path, views[0]);
     write_preview_ppm(albedo_path, albedo_image);
-    std::cout << "\nAlbedo-only diagnostic (no vertex lighting): " << albedo_path.string() << '\n';
+    write_preview_ppm(views_path, view_sheet);
+    std::cout << "\nAlbedo-only diagnostic: " << albedo_path.string()
+              << "\n2x2 sheet: top-left yaw 45°, top-right 135°, bottom-left 225°, bottom-right 315°: "
+              << views_path.string() << '\n';
 #endif
 }
 
@@ -380,7 +416,7 @@ void inspect_map(libresource::filesystem::GameFileSystem& files, const std::stri
         if (!message.empty()) std::cout << "World message: " << message << '\n';
         if (static_props_error.empty()) std::cout << "Static props: " << static_props.size() << '\n';
         else std::cout << "Static props: не удалось прочитать — " << static_props_error << '\n';
-        std::cout << "\nE — экспортировать геометрию мира в OBJ   R — render preview + albedo diagnostic   Q/Esc/Enter — назад\n" << std::flush;
+        std::cout << "\nE — экспортировать геометрию мира в OBJ   R — render multi-angle previews   Q/Esc/Enter — назад\n" << std::flush;
         for (;;) {
             const auto key = read_key();
             if (key == Key::quit || key == Key::back || key == Key::enter) {

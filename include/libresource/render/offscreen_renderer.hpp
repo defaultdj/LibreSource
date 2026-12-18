@@ -24,7 +24,8 @@ public:
     explicit OffscreenRenderer(const VulkanContext& context) : context_(context) {}
     [[nodiscard]] RgbaImage render(const bsp::TriangleMesh& mesh, std::span<const texture::RgbaTexture> textures,
                                    std::uint32_t width, std::uint32_t height,
-                                   bool apply_vertex_lighting = true) const;
+                                   bool apply_vertex_lighting = true,
+                                   float view_yaw_degrees = 45.0F) const;
 
 private:
     const VulkanContext& context_;

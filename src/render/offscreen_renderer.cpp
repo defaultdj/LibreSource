@@ -164,9 +164,10 @@ struct GpuVertex { std::array<float, 3> position; std::array<float, 2> uv; std::
 
 RgbaImage OffscreenRenderer::render(const bsp::TriangleMesh& mesh, std::span<const texture::RgbaTexture> textures,
                                     std::uint32_t width, std::uint32_t height,
-                                    bool apply_vertex_lighting) const {
+                                    bool apply_vertex_lighting, float view_yaw_degrees) const {
     if (width == 0 || height == 0 || width > 4096 || height > 4096)
         throw std::runtime_error("render dimensions must be between 1 and 4096 pixels");
+    if (!std::isfinite(view_yaw_degrees)) throw std::runtime_error("camera yaw must be finite");
     if (mesh.indices.size() > std::numeric_limits<std::uint32_t>::max())
         throw std::runtime_error("mesh has too many indices for Vulkan drawIndexed");
     const auto pixel_count = static_cast<std::uint64_t>(width) * height;
@@ -190,20 +191,24 @@ RgbaImage OffscreenRenderer::render(const bsp::TriangleMesh& mesh, std::span<con
             throw std::runtime_error("invalid decoded texture image");
     }
 
-    // Project the BSP world into an isometric inspection view and fit it to the target.
+    // Orbit the fixed-elevation isometric camera around the BSP world and fit each view.
     std::vector<ScreenPoint> projected;
     projected.reserve(mesh.vertices.size());
     double min_x = std::numeric_limits<double>::infinity(), max_x = -min_x;
     double min_y = min_x, max_y = -min_x, min_depth = min_x, max_depth = -min_x;
-    constexpr double inv_sqrt2 = 0.7071067811865475;
-    constexpr double inv_sqrt6 = 0.4082482904638630;
-    constexpr double inv_sqrt3 = 0.5773502691896258;
+    constexpr double pi = 3.14159265358979323846;
+    constexpr double sin_elevation = 0.5773502691896258;
+    constexpr double cos_elevation = 0.8164965809277260;
+    const double yaw = static_cast<double>(view_yaw_degrees) * pi / 180.0;
+    const double sin_yaw = std::sin(yaw);
+    const double cos_yaw = std::cos(yaw);
     for (const auto& vertex : mesh.vertices) {
         const double x = vertex.position[0], y = vertex.position[1], z = vertex.position[2];
         if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) throw std::runtime_error("mesh has non-finite coordinates");
-        const double px = (x - y) * inv_sqrt2;
-        const double py = (x + y) * inv_sqrt6 - z * 2.0 * inv_sqrt6;
-        const double depth = (x + y + z) * inv_sqrt3;
+        const double horizontal_depth = cos_yaw * x + sin_yaw * y;
+        const double px = sin_yaw * x - cos_yaw * y;
+        const double py = sin_elevation * horizontal_depth - cos_elevation * z;
+        const double depth = cos_elevation * horizontal_depth + sin_elevation * z;
         projected.push_back({px, py, depth});
         min_x = std::min(min_x, px); max_x = std::max(max_x, px);
         min_y = std::min(min_y, py); max_y = std::max(max_y, py);
