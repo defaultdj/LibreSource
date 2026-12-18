@@ -253,7 +253,7 @@ int main() {
             add_float(dispverts, 0); add_float(dispverts, 0);
             add_float(dispverts, i == 12 ? 1.0F : 0.0F);
             add_float(dispverts, i == 12 ? 8.0F : 0.0F);
-            add_float(dispverts, 0);
+            add_float(dispverts, i == 12 ? 0.25F : 0.0F);
         }
         append_lump(displacement_bytes, 33, dispverts);
         const auto displacement_map = libresource::bsp::Map::from_bytes(
@@ -270,7 +270,8 @@ int main() {
                            std::array<std::uint32_t, 12>{0, 5, 6, 0, 6, 1, 1, 6, 2, 2, 6, 7}.begin()),
                 "BSP displacement cell diagonals do not match Source's alternating pattern");
         require(displacement_mesh.vertices[12].position == std::array<float, 3>{64, 64, 8} &&
-                displacement_mesh.vertices[12].uv == std::array<float, 2>{0.5F, 0.5F},
+                displacement_mesh.vertices[12].uv == std::array<float, 2>{0.5F, 0.5F} &&
+                displacement_mesh.vertices[12].blend_alpha == 0.25F,
                 "displacement vertex offset or texture coordinates are incorrect");
         libresource::bsp::write_triangle_mesh_obj(mesh, obj_path);
         std::ifstream obj_input(obj_path);

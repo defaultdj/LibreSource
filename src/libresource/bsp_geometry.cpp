@@ -195,9 +195,10 @@ TriangleMesh build_triangle_mesh(const Map& map, std::optional<std::uint32_t> vi
             }
             return result;
         };
-        const auto make_vertex = [&](const std::array<float, 3>& position) {
+        const auto make_vertex = [&](const std::array<float, 3>& position, float blend_alpha) {
             MeshVertex vertex;
             vertex.position = position;
+            vertex.blend_alpha = std::clamp(blend_alpha, 0.0F, 1.0F);
             vertex.light = sample_light(vertex);
             if (texinfo >= 0) {
                 const auto* mapping = texinfo_data.data() + texinfo_offset;
@@ -270,15 +271,16 @@ TriangleMesh build_triangle_mesh(const Map& map, std::optional<std::uint32_t> vi
                         (static_cast<std::size_t>(displacement_vertex_start) + row * side + column) * 20;
                     const std::array<float, 3> disp_vector{f32(dispvert), f32(dispvert + 4), f32(dispvert + 8)};
                     const float distance = f32(dispvert + 12);
+                    const float blend_alpha = f32(dispvert + 16);
                     for (std::size_t axis = 0; axis < 3; ++axis) {
                         const float edge_start = corners[0][axis] * (1.0F - u) + corners[1][axis] * u;
                         const float edge_end = corners[3][axis] * (1.0F - u) + corners[2][axis] * u;
                         position[axis] = edge_start * (1.0F - v) + edge_end * v + disp_vector[axis] * distance;
                     }
-                    if (!std::isfinite(distance) || !std::isfinite(position[0]) ||
-                        !std::isfinite(position[1]) || !std::isfinite(position[2]))
+                    if (!std::isfinite(distance) || !std::isfinite(blend_alpha) ||
+                        !std::isfinite(position[0]) || !std::isfinite(position[1]) || !std::isfinite(position[2]))
                         throw std::runtime_error("BSP displacement contains non-finite vertex data");
-                    mesh.vertices.push_back(make_vertex(position));
+                    mesh.vertices.push_back(make_vertex(position, blend_alpha));
                 }
             }
             for (std::uint32_t row = 0; row + 1 < side; ++row) {
@@ -305,7 +307,7 @@ TriangleMesh build_triangle_mesh(const Map& map, std::optional<std::uint32_t> vi
         polygon_indices.reserve(polygon.size());
         for (const auto source_index : polygon) {
             polygon_indices.push_back(static_cast<std::uint32_t>(mesh.vertices.size()));
-            mesh.vertices.push_back(make_vertex(source_vertices[source_index].position));
+            mesh.vertices.push_back(make_vertex(source_vertices[source_index].position, 1.0F));
         }
         if (mesh.indices.size() > std::numeric_limits<std::uint32_t>::max() - (polygon.size() - 2) * 3)
             throw std::runtime_error("triangulated BSP mesh exceeds 32-bit index range");

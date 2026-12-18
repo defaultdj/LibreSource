@@ -14,6 +14,7 @@ struct MeshVertex {
     std::array<float, 3> position{};
     std::array<float, 2> uv{};
     std::array<float, 3> light{1.0F, 1.0F, 1.0F};
+    float blend_alpha{1.0F};
 };
 
 struct FaceRange {

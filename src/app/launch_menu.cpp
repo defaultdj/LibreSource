@@ -306,14 +306,14 @@ void render_map_preview(const libresource::bsp::Map& map,
     else
         std::cerr << "warning: static props omitted from preview: " << static_props_error << '\n';
     libresource::model::append_placed_models(mesh, placed_models);
-    const auto textures = libresource::model::load_scene_material_textures(mesh, files);
+    const auto textures = libresource::model::load_scene_material_texture_sets(mesh, files);
     const libresource::render::VulkanContext context;
     const libresource::render::OffscreenRenderer renderer(context);
     constexpr std::array<float, 4> yaws{45.0F, 135.0F, 225.0F, 315.0F};
     std::array<libresource::render::RgbaImage, 4> views;
     for (std::size_t i = 0; i < views.size(); ++i)
-        views[i] = renderer.render(mesh, textures, width, height, true, yaws[i]);
-    const auto albedo_image = renderer.render(mesh, textures, width, height, false, yaws[0]);
+        views[i] = renderer.render(mesh, textures.base, textures.secondary, width, height, true, yaws[i]);
+    const auto albedo_image = renderer.render(mesh, textures.base, textures.secondary, width, height, false, yaws[0]);
     const auto view_sheet = compose_four_views(views);
     auto albedo_path = output_path;
     albedo_path.replace_filename(output_path.stem().string() + "_albedo" + output_path.extension().string());

@@ -6,8 +6,10 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -35,7 +37,15 @@ void write_scene_obj(const bsp::TriangleMesh& world, const std::vector<PlacedMod
                      const std::filesystem::path& output_path,
                      const std::unordered_map<std::string, std::string>& diffuse_texture_files = {});
 
-// Loads one decoded diffuse image per scene material, using a visible fallback when unsupported.
+struct SceneMaterialTextures {
+    std::vector<texture::RgbaTexture> base;
+    std::vector<std::optional<texture::RgbaTexture>> secondary;
+};
+
+// Loads diffuse maps and optional $basetexture2 maps for WorldVertexTransition materials.
+[[nodiscard]] SceneMaterialTextures load_scene_material_texture_sets(
+    const bsp::TriangleMesh& scene, filesystem::GameFileSystem& game_files);
+// Convenience loader for clients that only need a single diffuse image per material.
 [[nodiscard]] std::vector<texture::RgbaTexture> load_scene_material_textures(
     const bsp::TriangleMesh& scene, filesystem::GameFileSystem& game_files);
 

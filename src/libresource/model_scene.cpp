@@ -93,17 +93,28 @@ std::optional<std::string> find_vmt_diffuse_path(
     return find_vmt_diffuse_path(game_files, include->value, visited, depth + 1, no_texture_reason);
 }
 
-std::optional<texture::RgbaTexture> load_vmt_base_texture(
+std::optional<std::string> find_vmt_secondary_texture_path(
     filesystem::GameFileSystem& game_files, const std::string& vmt_path,
-    std::string* no_texture_reason = nullptr, std::string* resolved_vtf_path = nullptr) {
-    std::unordered_set<std::string> visited;
-    const auto base_texture_path = find_vmt_diffuse_path(game_files, vmt_path, visited, 0, no_texture_reason);
-    if (!base_texture_path) {
-        if (no_texture_reason && no_texture_reason->empty())
-            *no_texture_reason = "VMT/Patch chain has no base texture";
-        return std::nullopt;
-    }
-    auto base_texture = *base_texture_path;
+    std::unordered_set<std::string>& visited, unsigned depth) {
+    if (depth > 16) throw std::runtime_error("VMT include nesting exceeds 16 levels");
+    const auto normalized_path = normalize_material_script_path(vmt_path);
+    if (!visited.insert(lower_ascii(normalized_path)).second)
+        throw std::runtime_error("cyclic VMT include: " + normalized_path);
+    const auto vmt_bytes = game_files.read(normalized_path);
+    if (!vmt_bytes) throw std::runtime_error("VMT is missing: " + normalized_path);
+    std::string source(vmt_bytes->begin(), vmt_bytes->end());
+    if (const auto nul = source.find('\0'); nul != std::string::npos) source.resize(nul);
+    const auto parsed = material::KeyValues::parse(source);
+    if (const auto* texture = parsed.find("$basetexture2"); texture && !texture->is_object() && !texture->value.empty())
+        return texture->value;
+    const auto* include = parsed.find("include");
+    if (!include || include->is_object() || include->value.empty()) return std::nullopt;
+    return find_vmt_secondary_texture_path(game_files, include->value, visited, depth + 1);
+}
+
+std::optional<texture::RgbaTexture> load_vtf_texture_path(
+    filesystem::GameFileSystem& game_files, std::string base_texture,
+    std::string* no_texture_reason, std::string* resolved_vtf_path) {
     std::replace(base_texture.begin(), base_texture.end(), '\\', '/');
     auto lowercase = lower_ascii(base_texture);
     if (lowercase.starts_with("materials/")) {
@@ -120,6 +131,28 @@ std::optional<texture::RgbaTexture> load_vmt_base_texture(
     const auto vtf_bytes = game_files.read(vtf_path);
     if (!vtf_bytes) throw std::runtime_error("VTF is missing: " + vtf_path);
     return texture::decode_vtf(*vtf_bytes);
+}
+
+std::optional<texture::RgbaTexture> load_vmt_base_texture(
+    filesystem::GameFileSystem& game_files, const std::string& vmt_path,
+    std::string* no_texture_reason = nullptr, std::string* resolved_vtf_path = nullptr) {
+    std::unordered_set<std::string> visited;
+    const auto base_texture_path = find_vmt_diffuse_path(game_files, vmt_path, visited, 0, no_texture_reason);
+    if (!base_texture_path) {
+        if (no_texture_reason && no_texture_reason->empty())
+            *no_texture_reason = "VMT/Patch chain has no base texture";
+        return std::nullopt;
+    }
+    return load_vtf_texture_path(game_files, *base_texture_path, no_texture_reason, resolved_vtf_path);
+}
+
+std::optional<texture::RgbaTexture> load_vmt_base_texture2(
+    filesystem::GameFileSystem& game_files, const std::string& vmt_path,
+    std::string* resolved_vtf_path = nullptr) {
+    std::unordered_set<std::string> visited;
+    const auto base_texture_path = find_vmt_secondary_texture_path(game_files, vmt_path, visited, 0);
+    if (!base_texture_path) return std::nullopt;
+    return load_vtf_texture_path(game_files, *base_texture_path, nullptr, resolved_vtf_path);
 }
 
 void write_texture_ppm(const std::filesystem::path& path, const texture::RgbaTexture& image) {
@@ -318,13 +351,16 @@ void write_scene_obj(const bsp::TriangleMesh& world, const std::vector<PlacedMod
     if (!out) throw std::runtime_error("failed while writing OBJ file: " + output_path.string());
 }
 
-std::vector<texture::RgbaTexture> load_scene_material_textures(
+SceneMaterialTextures load_scene_material_texture_sets(
     const bsp::TriangleMesh& scene, filesystem::GameFileSystem& game_files) {
-    std::vector<texture::RgbaTexture> images;
+    SceneMaterialTextures result;
+    auto& images = result.base;
     images.reserve(scene.materials.size());
+    result.secondary.reserve(scene.materials.size());
     std::size_t textured_count = 0;
     std::size_t untextured_count = 0;
     std::size_t decode_fallback_count = 0;
+    std::size_t secondary_texture_count = 0;
     std::vector<std::size_t> face_counts(scene.materials.size(), 0);
     std::vector<std::size_t> triangle_counts(scene.materials.size(), 0);
     for (const auto& face : scene.faces) {
@@ -340,6 +376,7 @@ std::vector<texture::RgbaTexture> load_scene_material_textures(
             std::to_string(triangle_counts[material_index]) + " triangles]";
         if (material_slot.vmt_path.empty()) {
             images.push_back(texture::RgbaTexture{1, 1, 0, {255, 255, 255, 255}});
+            result.secondary.push_back(std::nullopt);
             ++untextured_count;
             untextured_details.push_back(material_slot.name + " (no VMT path)" + usage);
             continue;
@@ -352,24 +389,40 @@ std::vector<texture::RgbaTexture> load_scene_material_textures(
             if (image) {
                 images.push_back(std::move(*image));
                 ++textured_count;
+                std::string resolved_secondary_path;
+                std::optional<texture::RgbaTexture> secondary;
+                try {
+                    secondary = load_vmt_base_texture2(game_files, material_slot.vmt_path,
+                                                       &resolved_secondary_path);
+                } catch (const std::exception& error) {
+                    std::cerr << "warning: " << material_slot.name << " secondary texture: "
+                              << error.what() << " (using base texture for both layers)\n";
+                }
+                const bool has_vertex_blend = secondary.has_value();
+                if (has_vertex_blend) ++secondary_texture_count;
+                result.secondary.push_back(std::move(secondary));
                 if (triangle_counts[material_index] != 0)
                     textured_details.emplace_back(triangle_counts[material_index], material_slot.name +
-                        " -> " + resolved_vtf_path + usage);
+                        " -> " + resolved_vtf_path +
+                        (has_vertex_blend ? " + " + resolved_secondary_path : std::string{}) + usage);
             } else {
                 images.push_back(texture::RgbaTexture{1, 1, 0, {255, 255, 255, 255}});
+                result.secondary.push_back(std::nullopt);
                 ++untextured_count;
                 untextured_details.push_back(material_slot.name + " (" + no_texture_reason + ")" + usage);
             }
         } catch (const std::exception& error) {
             std::cerr << "warning: " << material_slot.name << ": " << error.what() << " (using magenta fallback)\n";
             images.push_back(texture::RgbaTexture{1, 1, 0, {255, 0, 255, 255}});
+            result.secondary.push_back(std::nullopt);
             ++decode_fallback_count;
         }
     }
     std::cerr << "info: decoded " << textured_count << '/' << scene.materials.size()
               << " VMT diffuse textures (material slots, not surface coverage); " << untextured_count << " materials have none"
               << " (white/vertex-light fallback), " << decode_fallback_count
-              << " used magenta fallback\n";
+              << " used magenta fallback; " << secondary_texture_count
+              << " materials have $basetexture2 for vertex blending\n";
     std::stable_sort(textured_details.begin(), textured_details.end(),
                      [](const auto& lhs, const auto& rhs) { return lhs.first > rhs.first; });
     constexpr std::size_t max_texture_details = 12;
@@ -381,7 +434,13 @@ std::vector<texture::RgbaTexture> load_scene_material_textures(
     if (untextured_details.size() > max_untextured_details)
         std::cerr << "info: ... and " << untextured_details.size() - max_untextured_details
                   << " more untextured materials\n";
-    return images;
+    return result;
+}
+
+std::vector<texture::RgbaTexture> load_scene_material_textures(
+    const bsp::TriangleMesh& scene, filesystem::GameFileSystem& game_files) {
+    auto textures = load_scene_material_texture_sets(scene, game_files);
+    return std::move(textures.base);
 }
 
 std::size_t export_textured_scene_obj(const bsp::TriangleMesh& world, const std::vector<PlacedModel>& props,

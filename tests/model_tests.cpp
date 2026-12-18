@@ -157,12 +157,25 @@ int main() {
     put_u32(vtf, 52, 0); vtf[56] = 1; put_u32(vtf, 57, 0xffffffffU); put_u16(vtf, 63, 1);
     vtf.insert(vtf.end(), {255, 0, 0, 255});
     write(dir / "materials/models/test/red.vtf", vtf);
+    auto blue_vtf = vtf;
+    blue_vtf[blue_vtf.size() - 4] = 0; blue_vtf[blue_vtf.size() - 3] = 0;
+    blue_vtf[blue_vtf.size() - 2] = 255;
+    write(dir / "materials/models/test/blue.vtf", blue_vtf);
+    { std::ofstream vmt(dir / "materials/models/test/transition.vmt");
+      vmt << R"(WorldVertexTransition { "$basetexture" "models/test/red" "$basetexture2" "models/test/blue" })"; }
     auto render_mesh = empty_world;
     libresource::model::append_placed_models(render_mesh, {placed});
     const auto render_textures = libresource::model::load_scene_material_textures(render_mesh, game_files);
     assert(render_textures.size() == 1 && render_textures[0].width == 1 && render_textures[0].height == 1);
     assert(render_textures[0].pixels[0] == 255 && render_textures[0].pixels[1] == 0 &&
            render_textures[0].pixels[2] == 0 && render_textures[0].pixels[3] == 255);
+    libresource::bsp::TriangleMesh transition_mesh;
+    transition_mesh.materials.push_back({"transition", "materials/models/test/transition.vmt"});
+    const auto transition_textures = libresource::model::load_scene_material_texture_sets(transition_mesh, game_files);
+    assert(transition_textures.base.size() == 1 && transition_textures.secondary.size() == 1 &&
+           transition_textures.secondary[0].has_value());
+    assert(transition_textures.base[0].pixels[0] == 255 && transition_textures.base[0].pixels[2] == 0 &&
+           transition_textures.secondary[0]->pixels[0] == 0 && transition_textures.secondary[0]->pixels[2] == 255);
     { std::ofstream vmt(dir / "materials/models/test/no_diffuse.vmt");
       vmt << R"(LightmappedGeneric { "$surfaceprop" "concrete" })"; }
     { std::ofstream vmt(dir / "materials/models/test/render_target.vmt");

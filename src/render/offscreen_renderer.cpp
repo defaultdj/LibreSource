@@ -41,13 +41,17 @@ struct Resources {
         if (color.view) vkDestroyImageView(device, color.view, nullptr);
         if (depth.view) vkDestroyImageView(device, depth.view, nullptr);
         for (auto& texture : textures) if (texture.view) vkDestroyImageView(device, texture.view, nullptr);
+        for (auto& texture : secondary_textures) if (texture.view) vkDestroyImageView(device, texture.view, nullptr);
         if (color.handle) vkDestroyImage(device, color.handle, nullptr);
         if (depth.handle) vkDestroyImage(device, depth.handle, nullptr);
         for (auto& texture : textures) if (texture.handle) vkDestroyImage(device, texture.handle, nullptr);
+        for (auto& texture : secondary_textures) if (texture.handle) vkDestroyImage(device, texture.handle, nullptr);
         if (color.memory) vkFreeMemory(device, color.memory, nullptr);
         if (depth.memory) vkFreeMemory(device, depth.memory, nullptr);
         for (auto& texture : textures) if (texture.memory) vkFreeMemory(device, texture.memory, nullptr);
+        for (auto& texture : secondary_textures) if (texture.memory) vkFreeMemory(device, texture.memory, nullptr);
         for (auto& staging : texture_staging) destroy_buffer(staging);
+        for (auto& staging : secondary_texture_staging) destroy_buffer(staging);
         destroy_buffer(index_buffer);
         destroy_buffer(vertex_buffer);
         destroy_buffer(readback_buffer);
@@ -68,7 +72,9 @@ struct Resources {
     VkSampler sampler{VK_NULL_HANDLE};
     Buffer vertex_buffer, index_buffer, readback_buffer;
     std::vector<Buffer> texture_staging;
+    std::vector<Buffer> secondary_texture_staging;
     std::vector<Image> textures;
+    std::vector<Image> secondary_textures;
     std::vector<VkDescriptorSet> descriptor_sets;
     Image color, depth;
 };
@@ -159,12 +165,20 @@ VkShaderModule shader_module(VkDevice device, const std::string& path) {
 }
 
 struct ScreenPoint { double x, y, depth; };
-struct GpuVertex { std::array<float, 3> position; std::array<float, 2> uv; std::array<float, 3> light; };
+struct GpuVertex { std::array<float, 3> position; std::array<float, 2> uv; std::array<float, 3> light; float blend_alpha; };
 } // namespace
 
 RgbaImage OffscreenRenderer::render(const bsp::TriangleMesh& mesh, std::span<const texture::RgbaTexture> textures,
                                     std::uint32_t width, std::uint32_t height,
                                     bool apply_vertex_lighting, float view_yaw_degrees) const {
+    return render(mesh, textures, {}, width, height, apply_vertex_lighting, view_yaw_degrees);
+}
+
+RgbaImage OffscreenRenderer::render(
+    const bsp::TriangleMesh& mesh, std::span<const texture::RgbaTexture> textures,
+    std::span<const std::optional<texture::RgbaTexture>> secondary_textures,
+    std::uint32_t width, std::uint32_t height, bool apply_vertex_lighting,
+    float view_yaw_degrees) const {
     if (width == 0 || height == 0 || width > 4096 || height > 4096)
         throw std::runtime_error("render dimensions must be between 1 and 4096 pixels");
     if (!std::isfinite(view_yaw_degrees)) throw std::runtime_error("camera yaw must be finite");
@@ -185,10 +199,19 @@ RgbaImage OffscreenRenderer::render(const bsp::TriangleMesh& mesh, std::span<con
     const auto active_textures = textures.empty() ? std::span<const texture::RgbaTexture>(fallback_textures) : textures;
     if (!mesh.materials.empty() && active_textures.size() != mesh.materials.size())
         throw std::runtime_error("one decoded texture is required for each BSP material slot");
+    if (!secondary_textures.empty() && secondary_textures.size() != active_textures.size())
+        throw std::runtime_error("secondary material textures must match the base-texture slot count");
     for (const auto& texture_image : active_textures) {
         if (texture_image.width == 0 || texture_image.height == 0 || texture_image.width > 16384 || texture_image.height > 16384 ||
             static_cast<std::uint64_t>(texture_image.width) * texture_image.height * 4 != texture_image.pixels.size())
             throw std::runtime_error("invalid decoded texture image");
+    }
+    for (const auto& secondary : secondary_textures) {
+        if (!secondary) continue;
+        const auto& image = *secondary;
+        if (image.width == 0 || image.height == 0 || image.width > 16384 || image.height > 16384 ||
+            static_cast<std::uint64_t>(image.width) * image.height * 4 != image.pixels.size())
+            throw std::runtime_error("invalid secondary decoded texture image");
     }
 
     // Orbit the fixed-elevation isometric camera around the BSP world and fit each view.
@@ -230,7 +253,8 @@ RgbaImage OffscreenRenderer::render(const bsp::TriangleMesh& mesh, std::span<con
         const float clip_z = static_cast<float>(0.05 + 0.9 * (max_depth - point.depth) / depth_span);
         const std::array<float, 3> vertex_light = apply_vertex_lighting
             ? mesh.vertices[i].light : std::array<float, 3>{1.0F, 1.0F, 1.0F};
-        gpu_vertices.push_back({{clip_x, clip_y, clip_z}, mesh.vertices[i].uv, vertex_light});
+        gpu_vertices.push_back({{clip_x, clip_y, clip_z}, mesh.vertices[i].uv, vertex_light,
+                                std::clamp(mesh.vertices[i].blend_alpha, 0.0F, 1.0F)});
     }
 
     const auto device = context_.device();
@@ -277,6 +301,24 @@ RgbaImage OffscreenRenderer::render(const bsp::TriangleMesh& mesh, std::span<con
         create_image(device, physical, source.width, source.height, VK_FORMAT_R8G8B8A8_UNORM,
                      VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
                      resources.textures[i]);
+    }
+    if (!secondary_textures.empty()) {
+        resources.secondary_textures.resize(active_textures.size());
+        resources.secondary_texture_staging.resize(active_textures.size());
+        for (std::size_t i = 0; i < secondary_textures.size(); ++i) {
+            if (!secondary_textures[i]) continue;
+            const auto& source = *secondary_textures[i];
+            const VkDeviceSize texture_bytes = static_cast<VkDeviceSize>(source.pixels.size());
+            create_buffer(device, physical, texture_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host_memory,
+                          resources.secondary_texture_staging[i]);
+            check(vkMapMemory(device, resources.secondary_texture_staging[i].memory, 0, texture_bytes, 0, &mapped),
+                  "vkMapMemory(secondary texture staging)");
+            std::memcpy(mapped, source.pixels.data(), source.pixels.size());
+            vkUnmapMemory(device, resources.secondary_texture_staging[i].memory);
+            create_image(device, physical, source.width, source.height, VK_FORMAT_R8G8B8A8_UNORM,
+                         VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
+                         resources.secondary_textures[i]);
+        }
     }
 
     VkSamplerCreateInfo sampler_info{};
@@ -350,10 +392,11 @@ RgbaImage OffscreenRenderer::render(const bsp::TriangleMesh& mesh, std::span<con
     binding.binding = 0;
     binding.stride = sizeof(GpuVertex);
     binding.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
-    const std::array<VkVertexInputAttributeDescription, 3> attributes{{
+    const std::array<VkVertexInputAttributeDescription, 4> attributes{{
         {0, 0, VK_FORMAT_R32G32B32_SFLOAT, static_cast<std::uint32_t>(offsetof(GpuVertex, position))},
         {1, 0, VK_FORMAT_R32G32_SFLOAT, static_cast<std::uint32_t>(offsetof(GpuVertex, uv))},
-        {2, 0, VK_FORMAT_R32G32B32_SFLOAT, static_cast<std::uint32_t>(offsetof(GpuVertex, light))}
+        {2, 0, VK_FORMAT_R32G32B32_SFLOAT, static_cast<std::uint32_t>(offsetof(GpuVertex, light))},
+        {3, 0, VK_FORMAT_R32_SFLOAT, static_cast<std::uint32_t>(offsetof(GpuVertex, blend_alpha))}
     }};
     VkPipelineVertexInputStateCreateInfo vertex_input{};
     vertex_input.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
@@ -394,21 +437,23 @@ RgbaImage OffscreenRenderer::render(const bsp::TriangleMesh& mesh, std::span<con
     blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
     blend.attachmentCount = 1;
     blend.pAttachments = &blend_attachment;
-    VkDescriptorSetLayoutBinding texture_binding{};
-    texture_binding.binding = 0;
-    texture_binding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    texture_binding.descriptorCount = 1;
-    texture_binding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    std::array<VkDescriptorSetLayoutBinding, 2> texture_bindings{};
+    for (std::uint32_t binding_index = 0; binding_index < texture_bindings.size(); ++binding_index) {
+        texture_bindings[binding_index].binding = binding_index;
+        texture_bindings[binding_index].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        texture_bindings[binding_index].descriptorCount = 1;
+        texture_bindings[binding_index].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    }
     VkDescriptorSetLayoutCreateInfo descriptor_layout_info{};
     descriptor_layout_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    descriptor_layout_info.bindingCount = 1;
-    descriptor_layout_info.pBindings = &texture_binding;
+    descriptor_layout_info.bindingCount = static_cast<std::uint32_t>(texture_bindings.size());
+    descriptor_layout_info.pBindings = texture_bindings.data();
     check(vkCreateDescriptorSetLayout(device, &descriptor_layout_info, nullptr, &resources.descriptor_layout),
           "vkCreateDescriptorSetLayout");
-    if (active_textures.size() > std::numeric_limits<std::uint32_t>::max())
+    if (active_textures.size() > std::numeric_limits<std::uint32_t>::max() / 2)
         throw std::runtime_error("too many material textures for Vulkan descriptor pool");
     const auto descriptor_count = static_cast<std::uint32_t>(active_textures.size());
-    VkDescriptorPoolSize pool_size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, descriptor_count};
+    VkDescriptorPoolSize pool_size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, descriptor_count * 2};
     VkDescriptorPoolCreateInfo descriptor_pool_info{};
     descriptor_pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     descriptor_pool_info.maxSets = descriptor_count;
@@ -423,19 +468,27 @@ RgbaImage OffscreenRenderer::render(const bsp::TriangleMesh& mesh, std::span<con
     set_alloc.descriptorSetCount = descriptor_count;
     set_alloc.pSetLayouts = layouts.data();
     check(vkAllocateDescriptorSets(device, &set_alloc, resources.descriptor_sets.data()), "vkAllocateDescriptorSets");
-    std::vector<VkDescriptorImageInfo> image_infos(descriptor_count);
-    std::vector<VkWriteDescriptorSet> descriptor_writes(descriptor_count);
+    std::vector<VkDescriptorImageInfo> image_infos(static_cast<std::size_t>(descriptor_count) * 2);
+    std::vector<VkWriteDescriptorSet> descriptor_writes(static_cast<std::size_t>(descriptor_count) * 2);
     for (std::uint32_t i = 0; i < descriptor_count; ++i) {
-        image_infos[i] = {resources.sampler, resources.textures[i].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        auto& write = descriptor_writes[i];
-        write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        write.dstSet = resources.descriptor_sets[i];
-        write.dstBinding = 0;
-        write.descriptorCount = 1;
-        write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        write.pImageInfo = &image_infos[i];
+        const auto base_view = resources.textures[i].view;
+        const auto secondary_view = resources.secondary_textures.empty() ||
+            resources.secondary_textures[i].view == VK_NULL_HANDLE
+                ? base_view : resources.secondary_textures[i].view;
+        image_infos[i * 2] = {resources.sampler, base_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        image_infos[i * 2 + 1] = {resources.sampler, secondary_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        for (std::uint32_t slot = 0; slot < 2; ++slot) {
+            auto& write = descriptor_writes[i * 2 + slot];
+            write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            write.dstSet = resources.descriptor_sets[i];
+            write.dstBinding = slot;
+            write.descriptorCount = 1;
+            write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            write.pImageInfo = &image_infos[i * 2 + slot];
+        }
     }
-    vkUpdateDescriptorSets(device, descriptor_count, descriptor_writes.data(), 0, nullptr);
+    vkUpdateDescriptorSets(device, static_cast<std::uint32_t>(descriptor_writes.size()),
+                          descriptor_writes.data(), 0, nullptr);
 
     VkPipelineLayoutCreateInfo layout_info{};
     layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
@@ -514,6 +567,39 @@ RgbaImage OffscreenRenderer::render(const bsp::TriangleMesh& mesh, std::span<con
         to_shader.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         to_shader.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         to_shader.image = resources.textures[i].handle;
+        to_shader.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                             0, 0, nullptr, 0, nullptr, 1, &to_shader);
+    }
+    for (std::size_t i = 0; i < resources.secondary_textures.size(); ++i) {
+        if (resources.secondary_textures[i].handle == VK_NULL_HANDLE) continue;
+        const auto& source = *secondary_textures[i];
+        VkImageMemoryBarrier to_transfer{};
+        to_transfer.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        to_transfer.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        to_transfer.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        to_transfer.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        to_transfer.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_transfer.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_transfer.image = resources.secondary_textures[i].handle;
+        to_transfer.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 0, nullptr, 0, nullptr, 1, &to_transfer);
+        VkBufferImageCopy texture_copy{};
+        texture_copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        texture_copy.imageExtent = {source.width, source.height, 1};
+        vkCmdCopyBufferToImage(command, resources.secondary_texture_staging[i].handle,
+                               resources.secondary_textures[i].handle,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &texture_copy);
+        VkImageMemoryBarrier to_shader{};
+        to_shader.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        to_shader.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        to_shader.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        to_shader.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        to_shader.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        to_shader.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_shader.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_shader.image = resources.secondary_textures[i].handle;
         to_shader.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                              0, 0, nullptr, 0, nullptr, 1, &to_shader);

@@ -5,6 +5,7 @@
 #include "libresource/texture/vtf.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -18,12 +19,18 @@ struct RgbaImage {
 
 // Small offscreen Vulkan renderer used for BSP bring-up and regression images.
 // The renderer uses a fixed neutral material and an inspection view. BSP
-// displacement grids are reconstructed, but Source materials, full lightmaps,
-// and displacement LOD/neighbor stitching are not implemented.
+// displacement grids are reconstructed and can blend a secondary texture via
+// vertex alpha, but full Source materials/lightmaps and displacement LOD/neighbor
+// stitching are not implemented.
 class OffscreenRenderer {
 public:
     explicit OffscreenRenderer(const VulkanContext& context) : context_(context) {}
     [[nodiscard]] RgbaImage render(const bsp::TriangleMesh& mesh, std::span<const texture::RgbaTexture> textures,
+                                   std::uint32_t width, std::uint32_t height,
+                                   bool apply_vertex_lighting = true,
+                                   float view_yaw_degrees = 45.0F) const;
+    [[nodiscard]] RgbaImage render(const bsp::TriangleMesh& mesh, std::span<const texture::RgbaTexture> textures,
+                                   std::span<const std::optional<texture::RgbaTexture>> secondary_textures,
                                    std::uint32_t width, std::uint32_t height,
                                    bool apply_vertex_lighting = true,
                                    float view_yaw_degrees = 45.0F) const;
