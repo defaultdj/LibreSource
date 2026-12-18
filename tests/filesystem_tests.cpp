@@ -25,7 +25,7 @@ void make_vpk(const std::filesystem::path& path) {
     std::vector<std::uint8_t> tree;
     cstring(tree, "txt"); cstring(tree, "materials"); cstring(tree, "frompack");
     put32(tree, 0); put16(tree, 0); put16(tree, 0x7fff); put32(tree, 0);
-    put32(tree, static_cast<std::uint32_t>(payload.size())); put16(tree, 0xffff); put16(tree, 0xffff);
+    put32(tree, static_cast<std::uint32_t>(payload.size())); put16(tree, 0xffff);
     cstring(tree, ""); cstring(tree, ""); cstring(tree, "");
     std::vector<std::uint8_t> bytes;
     put32(bytes, 0x55AA1234); put32(bytes, 1); put32(bytes, static_cast<std::uint32_t>(tree.size()));

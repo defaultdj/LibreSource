@@ -125,7 +125,6 @@ Archive Archive::open(const std::filesystem::path& directory_archive) {
                 entry.length = reader.u32();
                 if (reader.u16() != kTerminator) throw std::runtime_error("invalid VPK entry terminator");
                 entry.preload_data = reader.bytes(preload_size);
-                if (reader.u16() != kTerminator) throw std::runtime_error("invalid VPK file terminator");
                 archive.info_.entries.push_back(std::move(entry));
             }
         }

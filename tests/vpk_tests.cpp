@@ -31,7 +31,7 @@ int main() {
         std::vector<std::uint8_t> tree;
         string0(tree, "txt"); string0(tree, " "); string0(tree, "hello");
         put32(tree, 0); put16(tree, 3); put16(tree, 0x7fff); put32(tree, 0); put32(tree, 5); put16(tree, 0xffff);
-        tree.insert(tree.end(), {'p', 'r', 'e'}); put16(tree, 0xffff);
+        tree.insert(tree.end(), {'p', 'r', 'e'});
         string0(tree, ""); string0(tree, ""); string0(tree, "");
         std::vector<std::uint8_t> file;
         put32(file, 0x55AA1234); put32(file, 1); put32(file, static_cast<std::uint32_t>(tree.size()));
