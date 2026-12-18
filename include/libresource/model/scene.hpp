@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace libresource::model {
@@ -20,6 +21,7 @@ struct PlacedModel {
 
 // Combines BSP world geometry and placed static-model geometry in Wavefront OBJ.
 void write_scene_obj(const bsp::TriangleMesh& world, const std::vector<PlacedModel>& props,
-                     const std::filesystem::path& output_path);
+                     const std::filesystem::path& output_path,
+                     const std::unordered_map<std::string, std::string>& diffuse_texture_files = {});
 
 } // namespace libresource::model

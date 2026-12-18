@@ -11,6 +11,7 @@
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -37,8 +38,11 @@ void write(const std::filesystem::path& path, const Bytes& bytes) {
 
 void make_files(const std::filesystem::path& dir) {
     constexpr std::uint32_t checksum = 0x12345678U;
-    Bytes mdl(516, 0);
+    Bytes mdl(676, 0);
     put_u32(mdl, 0, 0x54534449U); put_u32(mdl, 4, 48); put_u32(mdl, 8, checksum); put_u32(mdl, 76, static_cast<std::uint32_t>(mdl.size()));
+    put_u32(mdl, 204, 2); put_u32(mdl, 208, 516); // two texture records
+    put_u32(mdl, 212, 1); put_u32(mdl, 216, 656); // one texture search directory
+    put_u32(mdl, 220, 1); put_u32(mdl, 224, 2); put_u32(mdl, 228, 672); // one slot, two skin families
     put_u32(mdl, 232, 1); put_u32(mdl, 236, 240);
     put_u32(mdl, 240 + 4, 1); put_u32(mdl, 240 + 12, 16);
     const std::size_t model = 256;
@@ -47,6 +51,12 @@ void make_files(const std::filesystem::path& dir) {
     put_u32(mdl, model + 72, 1); put_u32(mdl, model + 76, 148);
     put_u32(mdl, model + 80, 3); put_u32(mdl, model + 84, 0);
     put_u32(mdl, model + 148 + 8, 3); put_u32(mdl, model + 148 + 12, 0);
+    put_u32(mdl, 516, 128); put_u32(mdl, 580, 68);
+    std::copy_n("red", 3, mdl.begin() + 644);
+    std::copy_n("blue", 4, mdl.begin() + 648);
+    put_u32(mdl, 656, 660);
+    std::copy_n("models/test", 11, mdl.begin() + 660);
+    put_u16(mdl, 672, 0); put_u16(mdl, 674, 1);
     write(dir / "tiny.mdl", mdl);
 
     Bytes vvd(64 + 12 + 3 * 48, 0);
@@ -96,22 +106,33 @@ int main() {
     assert(model.meshes[0].indices == std::vector<std::uint32_t>({0, 1, 2}));
     assert(model.meshes[0].vertices[1].position[0] == 1.0F);
     assert(model.meshes[0].vertices[2].uv[1] == 1.0F);
+    assert(model.meshes[0].material_name == "red");
+    assert(model.meshes[0].material_vmt_path == "materials/models/test/red.vmt");
+    const auto blue_skin = libresource::model::load_static_model(dir / "tiny.mdl", dir / "tiny.vvd", dir / "tiny.dx90.vtx", 1);
+    assert(blue_skin.meshes[0].material_name == "blue");
     const auto obj = dir / "tiny.obj";
     libresource::model::write_obj(model, obj);
     std::ifstream output(obj);
     const std::string contents((std::istreambuf_iterator<char>(output)), std::istreambuf_iterator<char>());
     assert(contents.find("f 1/1/1 2/2/2 3/3/3") != std::string::npos);
     assert(contents.find("vt 0 1") != std::string::npos);
+    assert(contents.find("usemtl red") != std::string::npos);
 
     auto shared_model = std::make_shared<const libresource::model::StaticModel>(model);
     libresource::model::PlacedModel placed{"test_prop", {10, 20, 30}, {0, 90, 0}, shared_model};
     libresource::bsp::TriangleMesh empty_world;
     const auto scene_path = dir / "scene.obj";
-    libresource::model::write_scene_obj(empty_world, {placed}, scene_path);
+    const std::unordered_map<std::string, std::string> texture_bindings{{"materials/models/test/red.vmt", "scene_textures/red.ppm"}};
+    libresource::model::write_scene_obj(empty_world, {placed}, scene_path, texture_bindings);
     std::ifstream scene_file(scene_path);
     const std::string scene_contents((std::istreambuf_iterator<char>(scene_file)), std::istreambuf_iterator<char>());
     assert(scene_contents.find("v 10 21 30") != std::string::npos);
+    assert(scene_contents.find("usemtl mdl_red") != std::string::npos);
     assert(scene_contents.find("f 1/1/1 2/2/2 3/3/3") != std::string::npos);
+    std::ifstream mtl_file(dir / "scene.mtl");
+    const std::string mtl_contents((std::istreambuf_iterator<char>(mtl_file)), std::istreambuf_iterator<char>());
+    assert(mtl_contents.find("newmtl mdl_red") != std::string::npos);
+    assert(mtl_contents.find("map_Kd scene_textures/red.ppm") != std::string::npos);
 
     bool rejected = false;
     auto vtx = std::filesystem::path(dir / "tiny.dx90.vtx");

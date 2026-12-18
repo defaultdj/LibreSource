@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <fstream>
+#include <map>
 #include <stdexcept>
 
 namespace libresource::model {
@@ -29,12 +30,43 @@ std::string safe_name(std::string name) {
         if (!(std::isalnum(static_cast<unsigned char>(ch)) || ch == '_' || ch == '-' || ch == '.')) ch = '_';
     return name.empty() ? "prop" : name;
 }
+std::string bsp_material_id(std::size_t index, const bsp::MaterialSlot& material) {
+    return "bsp_" + std::to_string(index) + "_" + safe_name(material.name.empty() ? "fallback" : material.name);
+}
+std::string model_material_id(const Mesh& mesh) {
+    return "mdl_" + safe_name(mesh.material_name.empty() ? "unassigned" : mesh.material_name);
+}
 }
 
 void write_scene_obj(const bsp::TriangleMesh& world, const std::vector<PlacedModel>& props,
-                     const std::filesystem::path& output_path) {
+                     const std::filesystem::path& output_path,
+                     const std::unordered_map<std::string, std::string>& diffuse_texture_files) {
+    const auto material_path = output_path.parent_path() / (output_path.stem().string() + ".mtl");
+    std::ofstream mtl(material_path);
+    if (!mtl) throw std::runtime_error("cannot create material library: " + material_path.string());
+    std::map<std::string, std::string> materials;
+    for (std::size_t i = 0; i < world.materials.size(); ++i)
+        materials.emplace(bsp_material_id(i, world.materials[i]), world.materials[i].vmt_path);
+    for (const auto& prop : props) {
+        if (!prop.model) continue;
+        for (const auto& mesh : prop.model->meshes)
+            if (!mesh.material_name.empty()) materials.emplace(model_material_id(mesh), mesh.material_vmt_path);
+    }
+    mtl.precision(9);
+    for (const auto& [name, vmt_path] : materials) {
+        mtl << "newmtl " << name << '\n' << "Kd 1 1 1\n" << "illum 2\n";
+        if (!vmt_path.empty()) {
+            mtl << "# Source VMT: " << vmt_path << '\n';
+            const auto texture = diffuse_texture_files.find(vmt_path);
+            if (texture != diffuse_texture_files.end()) mtl << "map_Kd " << texture->second << '\n';
+        }
+        mtl << '\n';
+    }
+    if (!mtl) throw std::runtime_error("failed writing material library: " + material_path.string());
+
     std::ofstream out(output_path);
     if (!out) throw std::runtime_error("cannot create OBJ file: " + output_path.string());
+    out << "mtllib " << material_path.filename().string() << '\n';
     out.precision(9);
     std::uint64_t vertex_base = 1;
     std::uint64_t uv_base = 1;
@@ -46,6 +78,8 @@ void write_scene_obj(const bsp::TriangleMesh& world, const std::vector<PlacedMod
     for (const auto& vertex : world.vertices) out << "vt " << vertex.uv[0] << ' ' << vertex.uv[1] << '\n';
     for (const auto& face : world.faces) {
         out << "g bsp_material_" << face.material_index << '\n';
+        if (face.material_index < world.materials.size())
+            out << "usemtl " << bsp_material_id(face.material_index, world.materials[face.material_index]) << '\n';
         const auto end = static_cast<std::size_t>(face.first_index) + face.index_count;
         for (std::size_t i = face.first_index; i + 2 < end; i += 3) {
             out << "f";
@@ -64,6 +98,7 @@ void write_scene_obj(const bsp::TriangleMesh& world, const std::vector<PlacedMod
         if (!prop.model) continue;
         for (const auto& mesh : prop.model->meshes) {
             out << "o " << safe_name(prop.name) << '_' << prop_index << '_' << safe_name(mesh.name) << '\n';
+            if (!mesh.material_name.empty()) out << "usemtl " << model_material_id(mesh) << '\n';
             for (const auto& vertex : mesh.vertices) {
                 const auto position = rotate(vertex.position, prop.angles);
                 out << "v " << position[0] + prop.origin[0] << ' '

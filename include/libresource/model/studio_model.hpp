@@ -17,6 +17,8 @@ struct Vertex {
 
 struct Mesh {
     std::string name;
+    std::string material_name;
+    std::string material_vmt_path;
     std::vector<Vertex> vertices;
     std::vector<std::uint32_t> indices;
 };
@@ -33,10 +35,12 @@ struct StaticModel {
 // bone transforms, flexes, materials and animation are intentionally omitted.
 [[nodiscard]] StaticModel load_static_model(std::span<const std::uint8_t> mdl_bytes,
                                             std::span<const std::uint8_t> vvd_bytes,
-                                            std::span<const std::uint8_t> vtx_bytes);
+                                            std::span<const std::uint8_t> vtx_bytes,
+                                            std::uint32_t skin_family = 0);
 [[nodiscard]] StaticModel load_static_model(const std::filesystem::path& mdl_path,
                                             const std::filesystem::path& vvd_path,
-                                            const std::filesystem::path& vtx_path);
+                                            const std::filesystem::path& vtx_path,
+                                            std::uint32_t skin_family = 0);
 
 // Writes one OBJ object per source mesh and a matching Wavefront face-index stream.
 void write_obj(const StaticModel& model, const std::filesystem::path& output_path);

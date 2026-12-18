@@ -26,6 +26,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -50,7 +51,7 @@ void usage() {
               << "  libresource material-preview <game-directory> <material.vmt> <output.ppm>\n"
               << "  libresource vtf-convert <input.vtf> <output.ppm>\n"
               << "  libresource bsp-obj <map.bsp> <output.obj>\n"
-              << "  libresource model-obj <model.mdl> <model.vvd> <model.dx90.vtx> <output.obj>\n"
+              << "  libresource model-obj <model.mdl> <model.vvd> <model.dx90.vtx> <output.obj> [--skin id]\n"
               << "  libresource bsp-scene-obj <game-directory> <map.bsp> <output.obj> [--cluster id]\n"
               << "  libresource bsp-render <game-directory> <map.bsp> <output.ppm> [width height] [--cluster id]\n"
               << "  libresource vulkan-info\n";
@@ -94,6 +95,26 @@ void write_ppm(const std::filesystem::path& path, std::uint32_t width, std::uint
         output.put(static_cast<char>(rgba[i + 2]));
     }
     if (!output) throw std::runtime_error("failed while writing PPM file: " + path.string());
+}
+
+libresource::texture::RgbaTexture load_vmt_base_texture(
+    libresource::filesystem::GameFileSystem& filesystem, const std::string& vmt_path) {
+    const auto vmt_bytes = filesystem.read(vmt_path);
+    if (!vmt_bytes) throw std::runtime_error("VMT is missing: " + vmt_path);
+    std::string source(vmt_bytes->begin(), vmt_bytes->end());
+    if (const auto nul = source.find('\0'); nul != std::string::npos) source.resize(nul);
+    const auto material = libresource::material::KeyValues::parse(source);
+    auto base_texture = material.base_texture();
+    if (base_texture.empty()) throw std::runtime_error("VMT has no $basetexture");
+    std::replace(base_texture.begin(), base_texture.end(), '\\', '/');
+    if (base_texture.starts_with("materials/")) base_texture.erase(0, 10);
+    std::string lower = base_texture;
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (lower.ends_with(".vtf")) base_texture.resize(base_texture.size() - 4);
+    const auto vtf_path = "materials/" + base_texture + ".vtf";
+    const auto vtf_bytes = filesystem.read(vtf_path);
+    if (!vtf_bytes) throw std::runtime_error("VTF is missing: " + vtf_path);
+    return libresource::texture::decode_vtf(*vtf_bytes);
 }
 
 #ifdef LIBRESOURCE_HAS_VULKAN_RENDERER
@@ -331,8 +352,15 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (command == "model-obj") {
-            if (argc != 6) { usage(); return 2; }
-            const auto model = libresource::model::load_static_model(argv[2], argv[3], argv[4]);
+            if (argc != 6 && argc != 8) { usage(); return 2; }
+            std::uint32_t skin = 0;
+            if (argc == 8) {
+                if (std::string(argv[6]) != "--skin") { usage(); return 2; }
+                const auto parsed = std::stoul(argv[7]);
+                if (parsed > std::numeric_limits<std::uint32_t>::max()) throw std::runtime_error("skin family index is too large");
+                skin = static_cast<std::uint32_t>(parsed);
+            }
+            const auto model = libresource::model::load_static_model(argv[2], argv[3], argv[4], skin);
             libresource::model::write_obj(model, argv[5]);
             std::cout << "Exported " << model.triangles << " triangles from " << model.meshes.size()
                       << " meshes (" << model.body_parts << " body parts) to " << argv[5]
@@ -360,14 +388,16 @@ int main(int argc, char** argv) {
             std::vector<libresource::model::PlacedModel> placed_models;
             placed_models.reserve(static_props.size());
             for (const auto& prop : static_props) {
-                auto found = model_cache.find(prop.model_path);
-                if (found == model_cache.end() && !failed_models.contains(prop.model_path)) {
+                const auto model_key = prop.model_path + "#skin=" + std::to_string(prop.skin);
+                auto found = model_cache.find(model_key);
+                if (found == model_cache.end() && !failed_models.contains(model_key)) {
                     try {
                         const std::filesystem::path model_file(prop.model_path);
                         std::string extension = model_file.extension().string();
                         std::transform(extension.begin(), extension.end(), extension.begin(),
                                        [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
                         if (extension != ".mdl") throw std::runtime_error("static-prop model path does not end in .mdl");
+                        if (prop.skin < 0) throw std::runtime_error("static-prop has a negative skin family");
                         const auto stem = model_file.parent_path() / model_file.stem();
                         auto vvd_path = stem; vvd_path += ".vvd";
                         auto vtx_path = stem; vtx_path += ".dx90.vtx";
@@ -377,20 +407,42 @@ int main(int argc, char** argv) {
                         if (!mdl_bytes || !vvd_bytes || !vtx_bytes)
                             throw std::runtime_error("one or more MDL/VVD/VTX assets are missing from mounted game files");
                         auto loaded = std::make_shared<const libresource::model::StaticModel>(
-                            libresource::model::load_static_model(*mdl_bytes, *vvd_bytes, *vtx_bytes));
-                        found = model_cache.emplace(prop.model_path, std::move(loaded)).first;
+                            libresource::model::load_static_model(*mdl_bytes, *vvd_bytes, *vtx_bytes,
+                                                                   static_cast<std::uint32_t>(prop.skin)));
+                        found = model_cache.emplace(model_key, std::move(loaded)).first;
                     } catch (const std::exception& error) {
-                        failed_models.insert(prop.model_path);
-                        std::cerr << "warning: skipping static prop " << prop.model_path << ": " << error.what() << '\n';
+                        failed_models.insert(model_key);
+                        std::cerr << "warning: skipping static prop " << prop.model_path << " (skin " << prop.skin << "): " << error.what() << '\n';
                     }
                 }
                 if (found == model_cache.end()) continue;
                 placed_models.push_back({std::filesystem::path(prop.model_path).stem().string(),
                                          prop.origin, prop.angles, found->second});
             }
-            libresource::model::write_scene_obj(world, placed_models, argv[4]);
+            std::set<std::string> material_paths;
+            for (const auto& material : world.materials) if (!material.vmt_path.empty()) material_paths.insert(material.vmt_path);
+            for (const auto& prop : placed_models)
+                for (const auto& mesh : prop.model->meshes)
+                    if (!mesh.material_vmt_path.empty()) material_paths.insert(mesh.material_vmt_path);
+            const std::filesystem::path output_path(argv[4]);
+            const auto texture_directory = output_path.parent_path() / (output_path.stem().string() + "_textures");
+            std::unordered_map<std::string, std::string> diffuse_texture_files;
+            std::size_t texture_index = 0;
+            for (const auto& vmt_path : material_paths) {
+                try {
+                    const auto texture = load_vmt_base_texture(game_files, vmt_path);
+                    std::filesystem::create_directories(texture_directory);
+                    const auto filename = "texture_" + std::to_string(texture_index++) + ".ppm";
+                    write_ppm(texture_directory / filename, texture.width, texture.height, texture.pixels);
+                    diffuse_texture_files.emplace(vmt_path, (texture_directory.filename() / filename).generic_string());
+                } catch (const std::exception& error) {
+                    std::cerr << "warning: no diffuse texture for " << vmt_path << ": " << error.what() << '\n';
+                }
+            }
+            libresource::model::write_scene_obj(world, placed_models, output_path, diffuse_texture_files);
             std::cout << "Exported BSP world and " << placed_models.size() << '/' << static_props.size()
-                      << " static props to " << argv[4] << " (" << world.stats.triangles << " world triangles)";
+                      << " static props to " << argv[4] << " (" << world.stats.triangles << " world triangles, "
+                      << diffuse_texture_files.size() << " material textures)";
             if (visibility_cluster) std::cout << " [PVS cluster " << *visibility_cluster << ']';
             std::cout << '\n';
             return 0;

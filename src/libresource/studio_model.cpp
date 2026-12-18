@@ -110,6 +110,32 @@ void require_range(const Bytes& data, std::uint64_t offset, std::uint64_t size, 
     return name;
 }
 
+void validate_material_path(std::string_view path) {
+    if (path.empty() || path.front() == '/' || path.find(':') != std::string_view::npos)
+        throw std::runtime_error("unsafe MDL material path");
+    std::size_t cursor = 0;
+    while (cursor <= path.size()) {
+        const auto end = path.find('/', cursor);
+        const auto component = path.substr(cursor, end == std::string_view::npos ? path.size() - cursor : end - cursor);
+        if (component == "..") throw std::runtime_error("unsafe MDL material path");
+        if (end == std::string_view::npos) break;
+        cursor = end + 1;
+    }
+}
+
+[[nodiscard]] std::string relative_string(const Bytes& data, std::uint64_t base, std::int32_t displacement,
+                                          std::string_view what) {
+    if (displacement <= 0) throw std::runtime_error("invalid string offset in " + std::string(what));
+    const auto offset = base + static_cast<std::uint32_t>(displacement);
+    require_range(data, offset, 1, what);
+    const auto begin = data.begin() + static_cast<std::ptrdiff_t>(offset);
+    const auto end = std::find(begin, data.end(), 0);
+    if (end == data.end()) throw std::runtime_error("unterminated string in " + std::string(what));
+    std::string result(begin, end);
+    if (result.empty()) throw std::runtime_error("empty string in " + std::string(what));
+    return result;
+}
+
 struct VvdVertex { Vertex value; };
 
 [[nodiscard]] std::vector<std::uint32_t> triangulate_strip(const std::vector<std::uint16_t>& ids,
@@ -137,7 +163,8 @@ struct VvdVertex { Vertex value; };
 
 StaticModel load_static_model(std::span<const std::uint8_t> mdl_bytes,
                               std::span<const std::uint8_t> vvd_bytes,
-                              std::span<const std::uint8_t> vtx_bytes) {
+                              std::span<const std::uint8_t> vtx_bytes,
+                              std::uint32_t skin_family) {
     Bytes mdl(mdl_bytes.begin(), mdl_bytes.end());
     const Bytes vvd(vvd_bytes.begin(), vvd_bytes.end());
     const Bytes vtx(vtx_bytes.begin(), vtx_bytes.end());
@@ -156,6 +183,30 @@ StaticModel load_static_model(std::span<const std::uint8_t> mdl_bytes,
     const auto checksum = u32(mdl, 8, "MDL checksum");
     if (u32(vvd, 8, "VVD checksum") != checksum || u32(vtx, 16, "VTX checksum") != checksum)
         throw std::runtime_error("MDL, VVD and VTX checksums do not match");
+
+    const auto texture_count = nonnegative(i32(mdl, 204, "MDL texture count"), "MDL texture count");
+    const auto texture_base = relative(mdl, 0, i32(mdl, 208, "MDL texture offset"), texture_count, 64, "MDL textures");
+    std::vector<std::string> texture_names;
+    texture_names.reserve(texture_count);
+    for (std::uint32_t i = 0; i < texture_count; ++i) {
+        const auto record = texture_base + static_cast<std::uint64_t>(i) * 64;
+        texture_names.push_back(relative_string(mdl, record, i32(mdl, record, "MDL texture name offset"), "MDL texture name"));
+    }
+    const auto texture_dir_count = nonnegative(i32(mdl, 212, "MDL texture directory count"), "MDL texture directory count");
+    const auto texture_dir_base = relative(mdl, 0, i32(mdl, 216, "MDL texture directory offset"), texture_dir_count, 4, "MDL texture directories");
+    std::vector<std::string> texture_dirs;
+    texture_dirs.reserve(texture_dir_count);
+    for (std::uint32_t i = 0; i < texture_dir_count; ++i) {
+        const auto relative_offset = i32(mdl, texture_dir_base + static_cast<std::uint64_t>(i) * 4, "MDL texture directory string offset");
+        texture_dirs.push_back(relative_string(mdl, 0, relative_offset, "MDL texture directory"));
+    }
+    const auto skin_ref_count = nonnegative(i32(mdl, 220, "MDL skin reference count"), "MDL skin reference count");
+    const auto skin_family_count = nonnegative(i32(mdl, 224, "MDL skin family count"), "MDL skin family count");
+    const auto skin_entries = static_cast<std::uint64_t>(skin_ref_count) * skin_family_count;
+    if (skin_entries > 4'000'000U) throw std::runtime_error("MDL skin table is too large");
+    const auto skin_base = relative(mdl, 0, i32(mdl, 228, "MDL skin table offset"), skin_entries, 2, "MDL skin table");
+    if (skin_ref_count != 0 && skin_family_count == 0) throw std::runtime_error("MDL has skin references but no skin families");
+    const auto selected_skin = skin_family_count == 0 ? 0U : skin_family % skin_family_count;
 
     const auto lod_count = nonnegative(i32(vvd, 12, "VVD LOD count"), "VVD LOD count", 8);
     if (lod_count == 0) throw std::runtime_error("VVD has no LODs");
@@ -240,6 +291,34 @@ StaticModel load_static_model(std::span<const std::uint8_t> mdl_bytes,
             const auto group_base = relative(vtx, vtx_mesh, i32(vtx, vtx_mesh + 4, "VTX strip group offset"), group_count, kVtxStripGroupSize, "VTX strip groups");
             Mesh mesh;
             mesh.name = model_name(mdl, mdl_model) + "_" + std::to_string(mesh_index);
+            const auto material_slot = nonnegative(i32(mdl, mdl_mesh, "MDL mesh material index"), "MDL mesh material index");
+            std::uint32_t texture_index = material_slot;
+            if (skin_ref_count != 0) {
+                if (material_slot >= skin_ref_count) throw std::runtime_error("MDL mesh material slot exceeds skin table");
+                const auto skin_entry = static_cast<std::uint64_t>(selected_skin) * skin_ref_count + material_slot;
+                texture_index = u16(mdl, skin_base + skin_entry * 2, "MDL skin texture index");
+            }
+            if (texture_index < texture_names.size()) {
+                auto texture_name = texture_names[texture_index];
+                std::replace(texture_name.begin(), texture_name.end(), '\\', '/');
+                if (texture_name.starts_with("materials/")) texture_name.erase(0, 10);
+                std::string lower_texture = texture_name;
+                std::transform(lower_texture.begin(), lower_texture.end(), lower_texture.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                if (lower_texture.ends_with(".vmt")) texture_name.resize(texture_name.size() - 4);
+                validate_material_path(texture_name);
+                mesh.material_name = texture_name;
+                std::string material_path = texture_name;
+                if (material_path.find('/') == std::string::npos && !texture_dirs.empty()) {
+                    auto directory = texture_dirs.front();
+                    std::replace(directory.begin(), directory.end(), '\\', '/');
+                    if (directory.starts_with("materials/")) directory.erase(0, 10);
+                    if (directory.ends_with('/')) directory.pop_back();
+                    material_path = directory + "/" + material_path;
+                }
+                validate_material_path(material_path);
+                mesh.material_vmt_path = "materials/" + material_path + ".vmt";
+            }
             for (std::uint32_t group_index = 0; group_index < group_count; ++group_index) {
                 const auto group = group_base + static_cast<std::uint64_t>(group_index) * kVtxStripGroupSize;
                 const auto group_vertices = nonnegative(i32(vtx, group, "VTX group vertex count"), "VTX group vertex count");
@@ -287,11 +366,12 @@ StaticModel load_static_model(std::span<const std::uint8_t> mdl_bytes,
 
 StaticModel load_static_model(const std::filesystem::path& mdl_path,
                               const std::filesystem::path& vvd_path,
-                              const std::filesystem::path& vtx_path) {
+                              const std::filesystem::path& vtx_path,
+                              std::uint32_t skin_family) {
     const auto mdl = read_file(mdl_path);
     const auto vvd = read_file(vvd_path);
     const auto vtx = read_file(vtx_path);
-    return load_static_model(mdl, vvd, vtx);
+    return load_static_model(mdl, vvd, vtx, skin_family);
 }
 
 void write_obj(const StaticModel& model, const std::filesystem::path& output_path) {
@@ -307,6 +387,11 @@ void write_obj(const StaticModel& model, const std::filesystem::path& output_pat
             out << "vt " << vertex.uv[0] << ' ' << vertex.uv[1] << '\n';
         for (const auto& vertex : mesh.vertices)
             out << "vn " << vertex.normal[0] << ' ' << vertex.normal[1] << ' ' << vertex.normal[2] << '\n';
+        if (!mesh.material_name.empty()) {
+            auto material = mesh.material_name;
+            for (auto& ch : material) if (!(std::isalnum(static_cast<unsigned char>(ch)) || ch == '_' || ch == '-' || ch == '.')) ch = '_';
+            out << "usemtl " << material << '\n';
+        }
         for (std::size_t i = 0; i + 2 < mesh.indices.size(); i += 3) {
             out << "f";
             for (std::size_t k = 0; k < 3; ++k) {
