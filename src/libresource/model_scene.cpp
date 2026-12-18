@@ -488,10 +488,14 @@ SceneMaterialTextures load_scene_material_texture_sets(
                 const bool has_vertex_blend = secondary.has_value();
                 if (has_vertex_blend) ++secondary_texture_count;
                 result.secondary.push_back(std::move(secondary));
-                if (triangle_counts[material_index] != 0)
+                if (triangle_counts[material_index] != 0) {
+                    const auto alpha_test_description = alpha_settings.test
+                        ? " [alpha test, reference " + std::to_string(alpha_settings.reference) + "]" : std::string{};
                     textured_details.emplace_back(triangle_counts[material_index], material_slot.name +
                         " -> " + resolved_vtf_path +
-                        (has_vertex_blend ? " + " + resolved_secondary_path : std::string{}) + usage);
+                        (has_vertex_blend ? " + " + resolved_secondary_path : std::string{}) +
+                        alpha_test_description + usage);
+                }
             } else {
                 images.push_back(texture::RgbaTexture{1, 1, 0, {255, 255, 255, 255}});
                 result.secondary.push_back(std::nullopt);
@@ -509,7 +513,8 @@ SceneMaterialTextures load_scene_material_texture_sets(
               << " VMT diffuse textures (material slots, not surface coverage); " << untextured_count << " materials have none"
               << " (white/vertex-light fallback), " << decode_fallback_count
               << " used magenta fallback; " << secondary_texture_count
-              << " materials have $basetexture2 for vertex blending\n";
+              << " materials have $basetexture2 for vertex blending; " << alpha_test_count
+              << " materials enable alpha-test cutouts\n";
     std::stable_sort(textured_details.begin(), textured_details.end(),
                      [](const auto& lhs, const auto& rhs) { return lhs.first > rhs.first; });
     constexpr std::size_t max_texture_details = 12;
