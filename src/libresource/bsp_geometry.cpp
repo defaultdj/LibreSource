@@ -53,6 +53,21 @@ TriangleMesh build_triangle_mesh(const Map& map, std::optional<std::uint32_t> vi
     const auto edge_count = checked_count(edge_data, 4, "edges");
     const auto surfedge_count = checked_count(surfedge_data, 4, "surfedges");
     const auto face_count = checked_count(face_data, 56, "faces");
+    std::uint32_t world_first_face = 0;
+    std::uint32_t world_face_end = face_count;
+    const auto model_data = map.lump_bytes(14);
+    if (!model_data.empty()) {
+        if (checked_count(model_data, 48, "models") == 0)
+            throw std::runtime_error("BSP model lump contains no world model");
+        const auto* world_model = model_data.data();
+        const auto first_face = i32(world_model + 40);
+        const auto model_face_count = i32(world_model + 44);
+        if (first_face < 0 || model_face_count < 0 ||
+            static_cast<std::uint64_t>(first_face) + static_cast<std::uint64_t>(model_face_count) > face_count)
+            throw std::runtime_error("BSP world model face range exceeds the face lump");
+        world_first_face = static_cast<std::uint32_t>(first_face);
+        world_face_end = world_first_face + static_cast<std::uint32_t>(model_face_count);
+    }
     std::vector<std::uint8_t> visible_face(face_count, 1);
     if (visibility_cluster) {
         std::fill(visible_face.begin(), visible_face.end(), 0);
@@ -90,6 +105,10 @@ TriangleMesh build_triangle_mesh(const Map& map, std::optional<std::uint32_t> vi
     mesh.stats.source_faces = face_count;
     for (std::uint32_t face_index = 0; face_index < face_count; ++face_index) {
         const auto* face = face_data.data() + static_cast<std::size_t>(face_index) * 56;
+        if (face_index < world_first_face || face_index >= world_face_end) {
+            ++mesh.stats.skipped_faces;
+            continue;
+        }
         if (visible_face[face_index] == 0) { ++mesh.stats.skipped_faces; continue; }
         const auto first_edge = i32(face + 4);
         const auto edge_total = u16(face + 8);

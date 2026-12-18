@@ -237,6 +237,25 @@ int main() {
         require(mesh.faces[0].material_index == 1, "face material index was not assigned");
         require(mesh.vertices[2].uv[0] == 1.0F && mesh.vertices[2].uv[1] == 1.0F,
                 "BSP texinfo did not produce expected normalized UVs");
+        auto entity_model_bytes = bytes;
+        const auto original_faces_offset = get32(entity_model_bytes, 8 + 7 * 16);
+        std::vector<std::uint8_t> world_and_entity_faces(
+            entity_model_bytes.begin() + original_faces_offset,
+            entity_model_bytes.begin() + original_faces_offset + 56);
+        world_and_entity_faces.insert(world_and_entity_faces.end(),
+            entity_model_bytes.begin() + original_faces_offset,
+            entity_model_bytes.begin() + original_faces_offset + 56);
+        append_lump(entity_model_bytes, 7, world_and_entity_faces);
+        std::vector<std::uint8_t> models(2 * 48, 0);
+        patch32(models, 40, 0); patch32(models, 44, 1); // world model owns face zero
+        patch32(models, 48 + 40, 1); patch32(models, 48 + 44, 1); // brush entity owns face one
+        append_lump(entity_model_bytes, 14, models);
+        const auto entity_model_map = libresource::bsp::Map::from_bytes(
+            std::move(entity_model_bytes), "maps/entity_model_test.bsp");
+        const auto world_only_mesh = libresource::bsp::build_triangle_mesh(entity_model_map);
+        require(world_only_mesh.stats.source_faces == 2 && world_only_mesh.stats.rendered_faces == 1 &&
+                world_only_mesh.stats.skipped_faces == 1 && world_only_mesh.stats.triangles == 2,
+                "brush-entity model faces leaked into the world-only BSP preview");
         require(mesh.vertices[0].light[0] == 0.0F && mesh.vertices[1].light[0] > 0.99F &&
                 mesh.vertices[2].light[2] > 0.99F && mesh.vertices[3].light[1] > 0.99F,
                 "RGBExp32 per-vertex lightmap sampling was not decoded");
