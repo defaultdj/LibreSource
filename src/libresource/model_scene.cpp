@@ -95,7 +95,7 @@ std::optional<std::string> find_vmt_diffuse_path(
 
 std::optional<texture::RgbaTexture> load_vmt_base_texture(
     filesystem::GameFileSystem& game_files, const std::string& vmt_path,
-    std::string* no_texture_reason = nullptr) {
+    std::string* no_texture_reason = nullptr, std::string* resolved_vtf_path = nullptr) {
     std::unordered_set<std::string> visited;
     const auto base_texture_path = find_vmt_diffuse_path(game_files, vmt_path, visited, 0, no_texture_reason);
     if (!base_texture_path) {
@@ -116,6 +116,7 @@ std::optional<texture::RgbaTexture> load_vmt_base_texture(
     }
     if (lowercase.ends_with(".vtf")) base_texture.resize(base_texture.size() - 4);
     const auto vtf_path = "materials/" + base_texture + ".vtf";
+    if (resolved_vtf_path) *resolved_vtf_path = vtf_path;
     const auto vtf_bytes = game_files.read(vtf_path);
     if (!vtf_bytes) throw std::runtime_error("VTF is missing: " + vtf_path);
     return texture::decode_vtf(*vtf_bytes);
@@ -332,6 +333,7 @@ std::vector<texture::RgbaTexture> load_scene_material_textures(
         triangle_counts[face.material_index] += face.index_count / 3;
     }
     std::vector<std::string> untextured_details;
+    std::vector<std::pair<std::size_t, std::string>> textured_details;
     for (std::size_t material_index = 0; material_index < scene.materials.size(); ++material_index) {
         const auto& material_slot = scene.materials[material_index];
         const auto usage = " [" + std::to_string(face_counts[material_index]) + " faces, " +
@@ -344,10 +346,15 @@ std::vector<texture::RgbaTexture> load_scene_material_textures(
         }
         try {
             std::string no_texture_reason;
-            auto image = load_vmt_base_texture(game_files, material_slot.vmt_path, &no_texture_reason);
+            std::string resolved_vtf_path;
+            auto image = load_vmt_base_texture(game_files, material_slot.vmt_path,
+                                               &no_texture_reason, &resolved_vtf_path);
             if (image) {
                 images.push_back(std::move(*image));
                 ++textured_count;
+                if (triangle_counts[material_index] != 0)
+                    textured_details.emplace_back(triangle_counts[material_index], material_slot.name +
+                        " -> " + resolved_vtf_path + usage);
             } else {
                 images.push_back(texture::RgbaTexture{1, 1, 0, {255, 255, 255, 255}});
                 ++untextured_count;
@@ -363,6 +370,11 @@ std::vector<texture::RgbaTexture> load_scene_material_textures(
               << " VMT diffuse textures (material slots, not surface coverage); " << untextured_count << " materials have none"
               << " (white/vertex-light fallback), " << decode_fallback_count
               << " used magenta fallback\n";
+    std::stable_sort(textured_details.begin(), textured_details.end(),
+                     [](const auto& lhs, const auto& rhs) { return lhs.first > rhs.first; });
+    constexpr std::size_t max_texture_details = 12;
+    for (std::size_t i = 0; i < std::min(textured_details.size(), max_texture_details); ++i)
+        std::cerr << "info: textured material: " << textured_details[i].second << '\n';
     constexpr std::size_t max_untextured_details = 12;
     for (std::size_t i = 0; i < std::min(untextured_details.size(), max_untextured_details); ++i)
         std::cerr << "info: untextured material: " << untextured_details[i] << '\n';
