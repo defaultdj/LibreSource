@@ -40,7 +40,9 @@ int main() {
     try {
         std::filesystem::remove_all(root);
         std::filesystem::create_directories(root / "materials");
+        std::filesystem::create_directories(root / "maps" / "chapter1");
         { std::ofstream loose(root / "materials" / "Loose.VMT"); loose << "loose-wins"; }
+        { std::ofstream map_file(root / "maps" / "chapter1" / "TestMap.BSP", std::ios::binary); map_file << "fixture"; }
         make_vpk(root / "pak01_dir.vpk");
 
         libresource::filesystem::GameFileSystem fs;
@@ -51,6 +53,15 @@ int main() {
         const auto loose = fs.read("materials/loose.vmt");
         require(loose && std::string(loose->begin(), loose->end()) == "loose-wins", "case-insensitive loose read failed");
         require(!fs.read("missing.file"), "missing file unexpectedly found");
+        require(fs.find_files("maps", ".bsp") == std::vector<std::string>({"maps/chapter1/testmap.bsp"}),
+                "recursive game-file listing did not find case-insensitive loose BSP path");
+        require(fs.find_files("materials", ".txt") == std::vector<std::string>({"materials/frompack.txt"}),
+                "game-file listing did not enumerate VPK paths");
+        require(fs.find_files("maps", ".bsp", 0).empty(), "zero-limit file listing was not empty");
+        bool list_traversal_rejected = false;
+        try { (void)fs.find_files("../outside", ".bsp"); }
+        catch (const std::runtime_error&) { list_traversal_rejected = true; }
+        require(list_traversal_rejected, "file listing accepted parent traversal");
         bool traversal_rejected = false;
         try { (void)fs.read("../outside.txt"); }
         catch (const std::runtime_error&) { traversal_rejected = true; }

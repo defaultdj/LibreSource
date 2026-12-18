@@ -195,6 +195,9 @@ int main() {
 #endif
 
         const auto map = libresource::bsp::Map::open(path);
+        const auto memory_map = libresource::bsp::Map::from_bytes(bytes, "maps/packed_test.bsp");
+        require(memory_map.version() == map.version() && memory_map.file_path() == "maps/packed_test.bsp" &&
+                memory_map.entities().size() == map.entities().size(), "in-memory BSP parsing differs from file parsing");
         require(map.visible_faces(0) == std::vector<std::uint32_t>({0}), "PVS leaf-to-face mapping failed");
         require(map.version() == 20, "wrong BSP version");
         require(map.revision() == 7, "wrong BSP revision");

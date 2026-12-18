@@ -11,6 +11,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 #ifdef LIBRESOURCE_HAS_LZMA
 #include <lzma.h>
 #endif
@@ -434,13 +435,25 @@ std::vector<std::uint32_t> Map::visible_faces(std::uint32_t cluster) const {
 }
 
 Map Map::open(const std::filesystem::path& file) {
+    return parse_owned(load_file(file), file);
+}
+
+Map Map::from_bytes(std::span<const std::uint8_t> bytes, const std::filesystem::path& source_name) {
+    return parse_owned(std::vector<std::uint8_t>(bytes.begin(), bytes.end()), source_name);
+}
+
+Map Map::from_bytes(std::vector<std::uint8_t> bytes, const std::filesystem::path& source_name) {
+    return parse_owned(std::move(bytes), source_name);
+}
+
+Map Map::parse_owned(std::vector<std::uint8_t> file_bytes, const std::filesystem::path& source_name) {
     Map map;
-    map.file_path_ = file;
-    map.file_bytes_ = load_file(file);
+    map.file_path_ = source_name;
+    map.file_bytes_ = std::move(file_bytes);
     const auto& bytes = map.file_bytes_;
-    if (bytes.size() < kHeaderSize) throw std::runtime_error("BSP header is truncated: " + file.string());
+    if (bytes.size() < kHeaderSize) throw std::runtime_error("BSP header is truncated: " + source_name.string());
     ByteReader reader(bytes);
-    if (reader.u32() != kIdentifier) throw std::runtime_error("invalid BSP identifier (expected VBSP): " + file.string());
+    if (reader.u32() != kIdentifier) throw std::runtime_error("invalid BSP identifier (expected VBSP): " + source_name.string());
 
     map.version_ = reader.u32();
     if (map.version_ < 17 || map.version_ > 21)

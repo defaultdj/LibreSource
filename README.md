@@ -6,7 +6,7 @@ This is early-stage software, **not a playable game engine yet**, and it cannot 
 
 ## Current capabilities
 
-- Launch a keyboard-driven terminal menu with `libresource launch <game-path>` (or `./run.sh <game-path>` / `run.bat <game-path>` to configure, build and launch). The launcher accepts either a game folder containing `gameinfo.txt` or a parent install folder with a game folder directly below it. Menu navigation plays short synthesized UI tones; when recognized UI WAVs are present in mounted game files, the menu uses those instead. This is an early launch shell, not the game's original VGUI menu, and it does not yet start a playable map.
+- Launch a keyboard-driven terminal menu with `libresource launch <game-path>` (or `./run.sh <game-path>` / `run.bat <game-path>` to configure, build and launch). The launcher accepts either a game folder containing `gameinfo.txt` or a parent install folder with a game folder directly below it. Menu navigation plays short synthesized UI tones; when recognized UI WAVs are present in mounted game files, the menu uses those instead. The map browser enumerates `.bsp` files from loose game folders and VPK indexes; selecting one parses it in place and reports basic world/entity/geometry/static-prop metadata. This is an early launch shell, not the game's original VGUI menu, and it does not yet start a playable map.
 - Mount a game directory and read loose files or VPK assets. Loose files win over archives within a mount, game paths are case-insensitive, and path traversal is rejected.
 - Parse Source VBSP maps (versions 17–21): validate the header and lump bounds, report lump sizes/record counts, parse entity key/value text, inspect worldspawn metadata, and resolve face-to-material names from the BSP texture lumps. With liblzma available at build time, Source LZMA-compressed lumps are decoded transparently with output-size and dictionary safety limits.
 - Decode Source visibility-lump PVS/PAS RLE rows and map visible clusters back to faces through BSP leaves. `bsp-render --cluster` can exclude faces outside a selected cluster's PVS.
@@ -81,7 +81,7 @@ Use files from your own installation; no game assets are included.
 ## Development roadmap
 
 1. **Game data foundation** — VPK edge cases, filesystem search-path compatibility, broader VTF coverage, and broader game-lump readers (Source LZMA lump decode and BSP ZIP pakfile access are implemented).
-2. **Launchable shell** — accept a user game path, detect a Source game folder, open a keyboard-driven menu and provide UI sounds. A terminal prototype is now implemented; next is a graphical menu and useful launch actions.
+2. **Launchable shell** — accept a user game path, detect a Source game folder, open a keyboard-driven menu and provide UI sounds. A terminal prototype with BSP map browsing/inspection is now implemented; next is a graphical menu and an interactive map preview.
 3. **Interactive Vulkan renderer** — window/platform layer, surface, swapchain, present loop, resize/device-loss handling, and an orbit/free-look camera. (Offscreen pipeline smoke-test exists.)
 4. **First playable map preview** — connect the menu to BSP visibility and geometry, lightmaps, basic materials and textures.
 5. **Assets and runtime** — extend static model extraction into skeletal model rendering, materials and animation; then game-specific audio, input, physics, scripts and behavior.

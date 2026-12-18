@@ -6,6 +6,7 @@
 #include <limits>
 #include <stdexcept>
 #include <system_error>
+#include <unordered_set>
 
 namespace libresource::filesystem {
 namespace {
@@ -31,6 +32,13 @@ std::string safe_game_path(std::string_view input) {
     }
     if (result.empty()) throw std::runtime_error("game path does not name a file");
     return result;
+}
+
+std::string lowercase_game_path(std::string value) {
+    std::replace(value.begin(), value.end(), '\\', '/');
+    std::transform(value.begin(), value.end(), value.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    return value;
 }
 
 bool is_within(const std::filesystem::path& child, const std::filesystem::path& parent) {
@@ -128,5 +136,52 @@ std::optional<std::vector<std::uint8_t>> GameFileSystem::read(std::string_view g
         }
     }
     return std::nullopt;
+}
+
+std::vector<std::string> GameFileSystem::find_files(std::string_view directory, std::string_view extension,
+                                                     std::size_t limit) const {
+    const auto normalized_directory = safe_game_path(directory);
+    std::string normalized_extension(extension);
+    std::transform(normalized_extension.begin(), normalized_extension.end(), normalized_extension.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    if (normalized_extension.empty() || normalized_extension.front() != '.' ||
+        normalized_extension.find_first_of("/\\:") != std::string::npos)
+        throw std::runtime_error("file extension must be a simple suffix beginning with a dot");
+    if (limit == 0) return {};
+
+    const auto prefix = normalized_directory + '/';
+    std::unordered_set<std::string> found;
+    const auto consider = [&](std::string path) {
+        path = lowercase_game_path(std::move(path));
+        if (path.size() <= prefix.size() || !path.starts_with(prefix) || !path.ends_with(normalized_extension)) return;
+        found.insert(std::move(path));
+    };
+    for (const auto& archive : bsp_pakfiles_)
+        for (const auto& path : archive.entries()) consider(path);
+
+    for (const auto& mount : mounts_) {
+        std::error_code error;
+        const auto loose_directory = find_case_insensitive(mount.info.root, normalized_directory);
+        if (loose_directory) {
+            const auto safe_root = std::filesystem::weakly_canonical(mount.info.root, error);
+            const auto safe_directory = error ? std::filesystem::path{} : std::filesystem::weakly_canonical(*loose_directory, error);
+            if (!error && is_within(safe_directory, safe_root) && std::filesystem::is_directory(safe_directory, error) && !error) {
+                for (std::filesystem::recursive_directory_iterator item(
+                         safe_directory, std::filesystem::directory_options::skip_permission_denied, error), end;
+                     !error && item != end; item.increment(error)) {
+                    if (!item->is_regular_file(error) || error) { error.clear(); continue; }
+                    const auto relative = item->path().lexically_relative(mount.info.root).generic_string();
+                    consider(relative);
+                }
+            }
+        }
+        for (const auto& archive : mount.archives)
+            for (const auto& entry : archive.info().entries) consider(entry.path);
+    }
+
+    std::vector<std::string> result(found.begin(), found.end());
+    std::sort(result.begin(), result.end());
+    if (result.size() > limit) result.resize(limit);
+    return result;
 }
 } // namespace libresource::filesystem

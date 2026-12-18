@@ -24,6 +24,9 @@ public:
     void mount_game_directory(const std::filesystem::path& root);
     void mount_bsp_pakfile(std::span<const std::uint8_t> bytes);
     [[nodiscard]] std::optional<std::vector<std::uint8_t>> read(std::string_view game_path) const;
+    // Lists matching game-relative paths from loose files, VPK archives and BSP pakfiles.
+    [[nodiscard]] std::vector<std::string> find_files(std::string_view directory, std::string_view extension,
+                                                       std::size_t limit = 1024) const;
     [[nodiscard]] const std::vector<MountInfo>& mounts() const noexcept { return mount_info_; }
 
 private:

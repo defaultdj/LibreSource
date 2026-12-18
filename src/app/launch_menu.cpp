@@ -1,6 +1,8 @@
 #include "libresource/app/launch_menu.hpp"
 
 #include "libresource/audio/menu_audio.hpp"
+#include "libresource/bsp/geometry.hpp"
+#include "libresource/bsp/map.hpp"
 #include "libresource/filesystem/game_filesystem.hpp"
 #include "libresource/material/keyvalues.hpp"
 
@@ -13,6 +15,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -30,7 +33,7 @@
 
 namespace libresource::app {
 namespace {
-enum class Key { up, down, enter, back, quit, other, option1, option2, option3, option4 };
+enum class Key { up, down, enter, back, quit, other, option1, option2, option3, option4, option5 };
 
 bool input_is_terminal() {
 #ifdef _WIN32
@@ -95,6 +98,7 @@ Key read_key() {
         if (first == '2') return Key::option2;
         if (first == '3') return Key::option3;
         if (first == '4') return Key::option4;
+        if (first == '5') return Key::option5;
         return Key::other;
     }
 #else
@@ -124,6 +128,7 @@ Key read_key() {
         if (first == '2') return Key::option2;
         if (first == '3') return Key::option3;
         if (first == '4') return Key::option4;
+        if (first == '5') return Key::option5;
         return Key::other;
     }
 #endif
@@ -137,6 +142,7 @@ Key read_key() {
     if (line == "2") return Key::option2;
     if (line == "3") return Key::option3;
     if (line == "4") return Key::option4;
+    if (line == "5") return Key::option5;
     return Key::other;
 }
 
@@ -242,6 +248,83 @@ void show_sound_test(const std::array<std::optional<std::vector<std::uint8_t>>, 
     }
 }
 
+void inspect_map(const libresource::filesystem::GameFileSystem& files, const std::string& game_path) {
+    clear_screen();
+    std::cout << "ОБЗОР КАРТЫ\n\nФайл: " << game_path << '\n';
+    try {
+        auto bytes = files.read(game_path);
+        if (!bytes) throw std::runtime_error("файл карты не найден в игровых данных");
+        const auto byte_size = bytes->size();
+        const auto map = libresource::bsp::Map::from_bytes(std::move(*bytes), game_path);
+        const auto mesh = libresource::bsp::build_triangle_mesh(map);
+        std::string message;
+        for (const auto& entity : map.entities()) {
+            if (entity.value("classname") == "worldspawn") {
+                message = entity.value("message");
+                break;
+            }
+        }
+        std::cout << "BSP version: " << map.version() << "  revision: " << map.revision() << '\n'
+                  << "Размер: " << byte_size << " байт\n"
+                  << "Сущностей: " << map.entities().size() << "  материалов: " << map.materials().size() << '\n'
+                  << "BSP faces: " << map.lumps()[7].record_count()
+                  << "  отрисовываемых faces: " << mesh.stats.rendered_faces
+                  << "  triangles: " << mesh.stats.triangles << '\n';
+        if (!message.empty()) std::cout << "World message: " << message << '\n';
+        try {
+            std::cout << "Static props: " << map.static_props().size() << '\n';
+        } catch (const std::exception& error) {
+            std::cout << "Static props: не удалось прочитать — " << error.what() << '\n';
+        }
+    } catch (const std::exception& error) {
+        std::cout << "Не удалось разобрать карту: " << error.what() << '\n';
+    }
+    pause_for_key();
+}
+
+void show_map_browser(const libresource::filesystem::GameFileSystem& files,
+                      libresource::audio::MenuAudio& audio,
+                      const std::array<std::optional<std::vector<std::uint8_t>>, 3>& sounds) {
+    const auto maps = files.find_files("maps", ".bsp", 512);
+    if (maps.empty()) {
+        clear_screen();
+        std::cout << "КАРТЫ\n\nВ смонтированной игре не найдено файлов maps/*.bsp.\n"
+                  << "Проверьте, что указана папка игры с gameinfo.txt.\n";
+        pause_for_key();
+        return;
+    }
+    std::size_t selected = 0;
+    for (;;) {
+        clear_screen();
+        std::cout << "КАРТЫ ИЗ УСТАНОВКИ  (" << maps.size() << ")\n\n";
+        const auto first = selected > 7 ? selected - 7 : 0;
+        const auto last = std::min(maps.size(), first + 15);
+        for (std::size_t i = first; i < last; ++i) {
+            const auto name = std::filesystem::path(maps[i]).filename().string();
+            std::cout << (i == selected ? "  > " : "    ") << name << '\n';
+        }
+        std::cout << "\n↑/↓ — выбор   Enter — сведения о карте   Q/Esc — назад\n" << std::flush;
+        const auto key = read_key();
+        if (key == Key::quit || key == Key::back) {
+            audio.play_cue(libresource::audio::MenuCue::back);
+            return;
+        }
+        if (key == Key::up && selected > 0) {
+            selected--;
+            if (sounds[0] && audio.play_wave(*sounds[0])) {}
+            else audio.play_cue(libresource::audio::MenuCue::navigate);
+        } else if (key == Key::down && selected + 1 < maps.size()) {
+            selected++;
+            if (sounds[0] && audio.play_wave(*sounds[0])) {}
+            else audio.play_cue(libresource::audio::MenuCue::navigate);
+        } else if (key == Key::enter) {
+            if (sounds[1] && audio.play_wave(*sounds[1])) {}
+            else audio.play_cue(libresource::audio::MenuCue::confirm);
+            inspect_map(files, maps[selected]);
+        }
+    }
+}
+
 void show_tools() {
     clear_screen();
     std::cout << "РЕЖИМ ИССЛЕДОВАНИЯ\n\n"
@@ -261,15 +344,16 @@ void draw_menu(std::size_t selected, const std::string& game_name, bool terminal
               << "══════════════════════════════════════════════\n"
               << "Игра: " << game_name << '\n'
               << "Аудио: " << (audio.output_available() ? "готово" : audio.output_error()) << "\n\n";
-    constexpr std::array<std::string_view, 4> options{
-        "Проверить установку и контент", "Прослушать звуки меню", "Инструменты и статус проекта", "Выход"};
+    constexpr std::array<std::string_view, 5> options{
+        "Проверить установку и контент", "Просмотреть карты", "Прослушать звуки меню",
+        "Инструменты и статус проекта", "Выход"};
     for (std::size_t i = 0; i < options.size(); ++i) {
-        if (terminal) std::cout << (i == selected ? "  \033[96m> " : "    ") << options[i]
+        if (terminal) std::cout << "  " << (i == selected ? "\033[96m> " : "  ") << (i + 1) << ". " << options[i]
                                 << (i == selected ? "\033[0m" : "") << '\n';
         else std::cout << (i == selected ? " > " : "   ") << (i + 1) << ". " << options[i] << '\n';
     }
     std::cout << "\n↑/↓ или W/S — выбор    Enter — открыть    Q/Esc — выход\n"
-              << "Первая версия: меню и UI-звуки; запуск игровых карт появится позже.\n" << std::flush;
+              << "Можно просматривать BSP-данные; запуск карты пока не реализован.\n" << std::flush;
 }
 } // namespace
 
@@ -307,7 +391,7 @@ int launch_menu(const std::filesystem::path& requested_path) {
         draw_menu(selected, game_name, terminal, audio);
         const auto key = read_key();
         if (key == Key::up || key == Key::down) {
-            selected = key == Key::up ? (selected + 3) % 4 : (selected + 1) % 4;
+            selected = key == Key::up ? (selected + 4) % 5 : (selected + 1) % 5;
             if (sounds[0] && audio.play_wave(*sounds[0])) {}
             else audio.play_cue(libresource::audio::MenuCue::navigate);
             continue;
@@ -316,16 +400,18 @@ int launch_menu(const std::filesystem::path& requested_path) {
             audio.play_cue(libresource::audio::MenuCue::back);
             return 0;
         }
-        if (key == Key::option1 || key == Key::option2 || key == Key::option3 || key == Key::option4) {
-            selected = key == Key::option1 ? 0 : key == Key::option2 ? 1 : key == Key::option3 ? 2 : 3;
+        if (key == Key::option1 || key == Key::option2 || key == Key::option3 || key == Key::option4 || key == Key::option5) {
+            selected = key == Key::option1 ? 0 : key == Key::option2 ? 1 : key == Key::option3 ? 2 :
+                       key == Key::option4 ? 3 : 4;
         } else if (key != Key::enter) {
             continue;
         }
         if (sounds[1] && audio.play_wave(*sounds[1])) {}
         else audio.play_cue(libresource::audio::MenuCue::confirm);
         if (selected == 0) show_installation(*game_root, files, sounds, audio);
-        else if (selected == 1) show_sound_test(sounds, audio);
-        else if (selected == 2) show_tools();
+        else if (selected == 1) show_map_browser(files, audio, sounds);
+        else if (selected == 2) show_sound_test(sounds, audio);
+        else if (selected == 3) show_tools();
         else return 0;
     }
 }

@@ -54,6 +54,9 @@ struct StaticPropInstance {
 class Map {
 public:
     static Map open(const std::filesystem::path& file);
+    // Parses a BSP held in memory, e.g. one read from a VPK archive.
+    static Map from_bytes(std::span<const std::uint8_t> bytes, const std::filesystem::path& source_name);
+    static Map from_bytes(std::vector<std::uint8_t> bytes, const std::filesystem::path& source_name);
 
     [[nodiscard]] std::uint32_t version() const noexcept { return version_; }
     [[nodiscard]] std::int32_t revision() const noexcept { return revision_; }
@@ -67,6 +70,8 @@ public:
     [[nodiscard]] const std::filesystem::path& file_path() const noexcept { return file_path_; }
 
 private:
+    static Map parse_owned(std::vector<std::uint8_t> bytes, const std::filesystem::path& source_name);
+
     std::filesystem::path file_path_;
     std::uint32_t version_{};
     std::int32_t revision_{};
