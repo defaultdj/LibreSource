@@ -11,6 +11,9 @@
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
+#ifdef LIBRESOURCE_HAS_LZMA
+#include <lzma.h>
+#endif
 
 namespace libresource::bsp {
 namespace {
@@ -95,6 +98,44 @@ std::vector<std::uint8_t> load_file(const std::filesystem::path& file) {
     return bytes;
 }
 
+#ifdef LIBRESOURCE_HAS_LZMA
+std::vector<std::uint8_t> decompress_source_lzma(std::span<const std::uint8_t> input, std::uint32_t expected_size) {
+    constexpr std::size_t header_size = 17;
+    const auto read_u32 = [](const std::uint8_t* bytes) {
+        return static_cast<std::uint32_t>(bytes[0]) |
+            (static_cast<std::uint32_t>(bytes[1]) << 8U) |
+            (static_cast<std::uint32_t>(bytes[2]) << 16U) |
+            (static_cast<std::uint32_t>(bytes[3]) << 24U);
+    };
+    if (input.size() < header_size || input[0] != 'L' || input[1] != 'Z' || input[2] != 'M' || input[3] != 'A')
+        throw std::runtime_error("invalid Source LZMA lump header");
+    const auto decoded_size = read_u32(input.data() + 4);
+    const auto compressed_size = read_u32(input.data() + 8);
+    if (decoded_size != expected_size) throw std::runtime_error("Source LZMA size does not match BSP lump header");
+    if (decoded_size > 1024U * 1024U * 1024U) throw std::runtime_error("decompressed BSP lump exceeds 1 GiB safety limit");
+    if (compressed_size != input.size() - header_size) throw std::runtime_error("Source LZMA compressed size does not match lump bounds");
+
+    lzma_filter filters[2]{{LZMA_FILTER_LZMA1, nullptr}, {LZMA_VLI_UNKNOWN, nullptr}};
+    const auto property_result = lzma_properties_decode(&filters[0], nullptr, input.data() + 12, 5);
+    if (property_result != LZMA_OK) throw std::runtime_error("invalid LZMA properties in BSP lump");
+    const auto* options = static_cast<const lzma_options_lzma*>(filters[0].options);
+    if (options != nullptr && options->dict_size > 256U * 1024U * 1024U) {
+        lzma_filters_free(filters, nullptr);
+        throw std::runtime_error("BSP LZMA dictionary exceeds 256 MiB safety limit");
+    }
+
+    std::vector<std::uint8_t> output(decoded_size);
+    std::size_t input_position = header_size;
+    std::size_t output_position = 0;
+    const auto result = lzma_raw_buffer_decode(filters, nullptr, input.data(), &input_position, input.size(),
+                                               output.data(), &output_position, output.size());
+    lzma_filters_free(filters, nullptr);
+    if (result != LZMA_OK || input_position != input.size() || output_position != output.size())
+        throw std::runtime_error("failed to decode Source LZMA BSP lump (liblzma status " + std::to_string(result) + ")");
+    return output;
+}
+#endif
+
 class EntityLexer {
 public:
     explicit EntityLexer(std::string_view input) : input_(input) {}
@@ -161,7 +202,13 @@ std::string Entity::value(const std::string& key) const {
 std::span<const std::uint8_t> Map::lump_bytes(std::size_t index) const {
     if (index >= lumps_.size()) throw std::out_of_range("BSP lump index is out of range");
     const auto& lump = lumps_[index];
-    if (lump.four_cc != 0) throw std::runtime_error("compressed BSP lump is not decoded: " + lump.name);
+    if (lump.four_cc != 0) {
+#ifdef LIBRESOURCE_HAS_LZMA
+        return decoded_lumps_[index];
+#else
+        throw std::runtime_error("compressed BSP lump requires a build with liblzma: " + lump.name);
+#endif
+    }
     if (lump.length == 0) return {};
     return {file_bytes_.data() + lump.offset, lump.length};
 }
@@ -414,11 +461,19 @@ Map Map::open(const std::filesystem::path& file) {
     }
     map.revision_ = reader.i32();
     if (reader.position() != kHeaderSize) throw std::runtime_error("internal BSP header layout error");
+#ifdef LIBRESOURCE_HAS_LZMA
+    for (std::size_t index = 0; index < map.lumps_.size(); ++index) {
+        const auto& lump = map.lumps_[index];
+        if (lump.four_cc == 0) continue;
+        const auto compressed = std::span<const std::uint8_t>(bytes).subspan(lump.offset, lump.length);
+        map.decoded_lumps_[index] = decompress_source_lzma(compressed, lump.four_cc);
+    }
+#endif
 
-    const auto& entities = map.lumps_[0];
-    if (entities.length > 0) {
-        const auto* start = reinterpret_cast<const char*>(bytes.data() + entities.offset);
-        std::string_view text(start, entities.length);
+    const auto entities_data = map.lump_bytes(0);
+    if (!entities_data.empty()) {
+        const auto* start = reinterpret_cast<const char*>(entities_data.data());
+        std::string_view text(start, entities_data.size());
         if (const auto terminator = text.find('\0'); terminator != std::string_view::npos) text = text.substr(0, terminator);
         map.entities_ = parse_entities(text);
     }

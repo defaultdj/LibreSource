@@ -1,9 +1,11 @@
 #pragma once
 
 #include "libresource/vpk/archive.hpp"
+#include "libresource/bsp/pakfile.hpp"
 
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -15,11 +17,12 @@ struct MountInfo {
     std::size_t vpk_archives{};
 };
 
-// A read-only Source-style search path. Mounts are searched in insertion order;
-// loose files take priority over VPK files within each mount.
+// A read-only Source-style search path. BSP pakfiles are searched first, then
+// mounts in insertion order; loose files take priority over VPK files per mount.
 class GameFileSystem {
 public:
     void mount_game_directory(const std::filesystem::path& root);
+    void mount_bsp_pakfile(std::span<const std::uint8_t> bytes);
     [[nodiscard]] std::optional<std::vector<std::uint8_t>> read(std::string_view game_path) const;
     [[nodiscard]] const std::vector<MountInfo>& mounts() const noexcept { return mount_info_; }
 
@@ -30,6 +33,7 @@ private:
     };
     std::vector<Mount> mounts_;
     std::vector<MountInfo> mount_info_;
+    std::vector<bsp::PakFile> bsp_pakfiles_;
 };
 
 } // namespace libresource::filesystem

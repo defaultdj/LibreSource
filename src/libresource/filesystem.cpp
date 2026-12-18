@@ -85,6 +85,10 @@ std::optional<std::vector<std::uint8_t>> read_loose(const std::filesystem::path&
 }
 } // namespace
 
+void GameFileSystem::mount_bsp_pakfile(std::span<const std::uint8_t> bytes) {
+    bsp_pakfiles_.push_back(bsp::PakFile::parse(bytes));
+}
+
 void GameFileSystem::mount_game_directory(const std::filesystem::path& root) {
     std::error_code error;
     const auto canonical_root = std::filesystem::canonical(root, error);
@@ -115,6 +119,8 @@ void GameFileSystem::mount_game_directory(const std::filesystem::path& root) {
 
 std::optional<std::vector<std::uint8_t>> GameFileSystem::read(std::string_view game_path) const {
     const auto relative = safe_game_path(game_path);
+    for (const auto& archive : bsp_pakfiles_)
+        if (auto bytes = archive.read(relative)) return bytes;
     for (const auto& mount : mounts_) {
         if (auto bytes = read_loose(mount.info.root, relative)) return bytes;
         for (const auto& archive : mount.archives) {

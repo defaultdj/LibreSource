@@ -9,6 +9,9 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#ifdef LIBRESOURCE_HAS_LZMA
+#include <lzma.h>
+#endif
 
 namespace {
 constexpr std::size_t header_size = 1036;
@@ -43,6 +46,26 @@ std::vector<std::uint8_t> make_header() {
     require(bytes.size() == header_size, "test header has wrong size");
     return bytes;
 }
+#ifdef LIBRESOURCE_HAS_LZMA
+std::vector<std::uint8_t> make_source_lzma_lump(const std::vector<std::uint8_t>& data) {
+    lzma_options_lzma options{};
+    require(!lzma_lzma_preset(&options, LZMA_PRESET_DEFAULT), "failed to set test LZMA options");
+    lzma_filter filters[2]{{LZMA_FILTER_LZMA1, &options}, {LZMA_VLI_UNKNOWN, nullptr}};
+    std::array<std::uint8_t, 5> properties{};
+    require(lzma_properties_encode(&filters[0], properties.data()) == LZMA_OK, "failed to encode test LZMA properties");
+    std::vector<std::uint8_t> compressed(data.size() + 1024);
+    std::size_t compressed_size = 0;
+    require(lzma_raw_buffer_encode(filters, nullptr, data.data(), data.size(), compressed.data(), &compressed_size,
+                                  compressed.size()) == LZMA_OK, "failed to compress test BSP lump");
+    compressed.resize(compressed_size);
+    std::vector<std::uint8_t> lump{'L', 'Z', 'M', 'A'};
+    put32(lump, static_cast<std::uint32_t>(data.size()));
+    put32(lump, static_cast<std::uint32_t>(compressed.size()));
+    lump.insert(lump.end(), properties.begin(), properties.end());
+    lump.insert(lump.end(), compressed.begin(), compressed.end());
+    return lump;
+}
+#endif
 void write_file(const std::filesystem::path& path, const std::vector<std::uint8_t>& bytes) {
     std::ofstream output(path, std::ios::binary);
     output.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
@@ -52,6 +75,9 @@ void write_file(const std::filesystem::path& path, const std::vector<std::uint8_
 int main() {
     const auto path = std::filesystem::temp_directory_path() / "libresource-map-ok.bsp";
     const auto bad_path = std::filesystem::temp_directory_path() / "libresource-map-bad.bsp";
+#ifdef LIBRESOURCE_HAS_LZMA
+    const auto compressed_path = std::filesystem::temp_directory_path() / "libresource-map-compressed.bsp";
+#endif
     try {
         const std::string entity_text = "{\n\"classname\" \"worldspawn\"\n\"message\" \"Test \\\"Map\\\"\"\n}\n{\"classname\" \"light\" \"_light\" \"255 200 100 200\"}\n";
         auto bytes = make_header();
@@ -151,6 +177,22 @@ int main() {
         patch32(bytes, game_directory_offset + 4 + 12, static_cast<std::uint32_t>(static_props.size()));
         bytes.insert(bytes.end(), static_props.begin(), static_props.end());
         write_file(path, bytes);
+#ifdef LIBRESOURCE_HAS_LZMA
+        const std::string compressed_entity_text = R"({"classname" "worldspawn"})";
+        std::vector<std::uint8_t> compressed_entity_bytes(compressed_entity_text.begin(), compressed_entity_text.end());
+        compressed_entity_bytes.push_back(0);
+        auto compressed_bsp = make_header();
+        const auto compressed_lump = make_source_lzma_lump(compressed_entity_bytes);
+        append_lump(compressed_bsp, 0, compressed_lump);
+        patch32(compressed_bsp, 8 + 12, static_cast<std::uint32_t>(compressed_entity_bytes.size()));
+        write_file(compressed_path, compressed_bsp);
+        const auto compressed_map = libresource::bsp::Map::open(compressed_path);
+        require(compressed_map.entities().size() == 1 && compressed_map.entities()[0].value("classname") == "worldspawn",
+                "Source LZMA-compressed entity lump was not decoded");
+        require(std::equal(compressed_map.lump_bytes(0).begin(), compressed_map.lump_bytes(0).end(),
+                           compressed_entity_bytes.begin(), compressed_entity_bytes.end()),
+                "decoded BSP lump bytes differ from original data");
+#endif
 
         const auto map = libresource::bsp::Map::open(path);
         require(map.visible_faces(0) == std::vector<std::uint32_t>({0}), "PVS leaf-to-face mapping failed");
@@ -197,10 +239,16 @@ int main() {
         catch (const std::runtime_error&) { rejected = true; }
         require(rejected, "out-of-bounds lump was not rejected");
         std::filesystem::remove(path); std::filesystem::remove(bad_path);
+#ifdef LIBRESOURCE_HAS_LZMA
+        std::filesystem::remove(compressed_path);
+#endif
         std::cout << "BSP geometry tests passed\n";
         return 0;
     } catch (const std::exception& error) {
         std::filesystem::remove(path); std::filesystem::remove(bad_path);
+#ifdef LIBRESOURCE_HAS_LZMA
+        std::filesystem::remove(compressed_path);
+#endif
         std::cerr << "BSP geometry test failed: " << error.what() << '\n';
         return 1;
     }

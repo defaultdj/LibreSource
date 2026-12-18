@@ -22,10 +22,12 @@ struct LumpInfo {
     std::string name;
     std::uint32_t record_size{};
     [[nodiscard]] std::uint32_t record_count() const noexcept {
-        return record_size == 0 ? 0 : length / record_size;
+        const auto data_length = four_cc != 0 ? four_cc : length;
+        return record_size == 0 ? 0 : data_length / record_size;
     }
     [[nodiscard]] std::uint32_t trailing_bytes() const noexcept {
-        return record_size == 0 ? 0 : length % record_size;
+        const auto data_length = four_cc != 0 ? four_cc : length;
+        return record_size == 0 ? 0 : data_length % record_size;
     }
 };
 
@@ -47,8 +49,8 @@ struct StaticPropInstance {
     std::int32_t skin{};
 };
 
-// Read-only parser for Valve Source BSP files (VBSP). The parser exposes lump
-// metadata and entity key/value data; it does not decompress compressed lumps.
+// Read-only parser for Valve Source BSP files (VBSP). Source LZMA-compressed
+// lumps are decoded when built with liblzma; other lump data remains read-only.
 class Map {
 public:
     static Map open(const std::filesystem::path& file);
@@ -71,6 +73,7 @@ private:
     std::array<LumpInfo, kLumpCount> lumps_{};
     std::vector<Entity> entities_;
     std::vector<std::uint8_t> file_bytes_;
+    std::array<std::vector<std::uint8_t>, kLumpCount> decoded_lumps_;
 };
 
 } // namespace libresource::bsp

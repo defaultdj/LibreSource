@@ -1,4 +1,5 @@
 #include "libresource/bsp/map.hpp"
+#include "libresource/bsp/pakfile.hpp"
 #include "libresource/bsp/geometry.hpp"
 #include "libresource/bsp/visibility.hpp"
 #include "libresource/filesystem/game_filesystem.hpp"
@@ -41,6 +42,8 @@ void usage() {
               << "  libresource vpk-info <*_dir.vpk>\n"
               << "  libresource vpk-cat <*_dir.vpk> <game-relative-path>\n"
               << "  libresource bsp-info <map.bsp>\n"
+              << "  libresource bsp-pak-list <map.bsp>\n"
+              << "  libresource bsp-pak-cat <map.bsp> <game-relative-path>\n"
               << "  libresource bsp-vis <map.bsp> <cluster-index>\n"
               << "  libresource bsp-entities <map.bsp>\n"
               << "  libresource bsp-materials <game-directory> <map.bsp>\n"
@@ -141,6 +144,25 @@ int main(int argc, char** argv) {
 #endif
             return 0;
         }
+        if (command == "bsp-pak-list") {
+            if (argc != 3) { usage(); return 2; }
+            const auto map = libresource::bsp::Map::open(argv[2]);
+            const auto bytes = map.lump_bytes(40);
+            if (bytes.empty()) { std::cout << "BSP pakfile is empty\n"; return 0; }
+            const auto archive = libresource::bsp::PakFile::parse(bytes);
+            for (const auto& entry : archive.entries()) std::cout << entry << '\n';
+            std::cout << archive.entries().size() << " entries\n";
+            return 0;
+        }
+        if (command == "bsp-pak-cat") {
+            if (argc != 4) { usage(); return 2; }
+            const auto map = libresource::bsp::Map::open(argv[2]);
+            const auto archive = libresource::bsp::PakFile::parse(map.lump_bytes(40));
+            const auto asset = archive.read(argv[3]);
+            if (!asset) { std::cerr << "Asset not found in BSP pakfile: " << argv[3] << '\n'; return 1; }
+            std::cout.write(reinterpret_cast<const char*>(asset->data()), static_cast<std::streamsize>(asset->size()));
+            return std::cout ? 0 : 1;
+        }
         if (command == "bsp-info") {
             if (argc != 3) { usage(); return 2; }
             const auto map = libresource::bsp::Map::open(argv[2]);
@@ -156,7 +178,13 @@ int main(int argc, char** argv) {
                     std::cout << ", " << lump.record_count() << " records";
                     if (lump.trailing_bytes() != 0) std::cout << " + " << lump.trailing_bytes() << " trailing bytes";
                 }
-                if (lump.four_cc != 0) std::cout << " [compressed/encoded lump; decode not implemented]";
+                if (lump.four_cc != 0) {
+#ifdef LIBRESOURCE_HAS_LZMA
+                    std::cout << " [Source LZMA compressed; decoded]";
+#else
+                    std::cout << " [Source LZMA compressed; install liblzma and rebuild to decode]";
+#endif
+                }
                 std::cout << '\n';
             }
             const auto& world = map.entities().empty() ? libresource::bsp::Entity{} : map.entities().front();
@@ -323,6 +351,8 @@ int main(int argc, char** argv) {
             libresource::filesystem::GameFileSystem game_files;
             game_files.mount_game_directory(argv[2]);
             const auto map = libresource::bsp::Map::open(argv[3]);
+            const auto map_pakfile = map.lump_bytes(40);
+            if (!map_pakfile.empty()) game_files.mount_bsp_pakfile(map_pakfile);
             const auto world = libresource::bsp::build_triangle_mesh(map, visibility_cluster);
             const auto static_props = map.static_props(visibility_cluster);
             std::unordered_map<std::string, std::shared_ptr<const libresource::model::StaticModel>> model_cache;

@@ -3,6 +3,8 @@ project(LibreSource VERSION 0.1.0 LANGUAGES CXX)
 
 option(LIBRESOURCE_BUILD_TESTS "Build LibreSource tests" ON)
 option(LIBRESOURCE_ENABLE_VULKAN "Build the Vulkan device bootstrap when the SDK is available" ON)
+option(LIBRESOURCE_ENABLE_LZMA "Decode Source LZMA-compressed BSP lumps when liblzma is available" ON)
+option(LIBRESOURCE_ENABLE_ZLIB "Decode deflated BSP pakfile entries when zlib is available" ON)
 
 add_library(libresource_core
     src/libresource/vpk.cpp
@@ -12,6 +14,7 @@ add_library(libresource_core
     src/libresource/material.cpp
     src/libresource/vtf.cpp
     src/libresource/bsp_visibility.cpp
+    src/libresource/bsp_pakfile.cpp
     src/libresource/studio_model.cpp
     src/libresource/model_scene.cpp
 )
@@ -22,6 +25,26 @@ if(MSVC)
     target_compile_options(libresource_core PRIVATE /W4 /permissive-)
 else()
     target_compile_options(libresource_core PRIVATE -Wall -Wextra -Wpedantic -Wconversion)
+endif()
+
+if(LIBRESOURCE_ENABLE_LZMA)
+    find_package(LibLZMA QUIET)
+    if(LibLZMA_FOUND)
+        target_link_libraries(libresource_core PUBLIC LibLZMA::LibLZMA)
+        target_compile_definitions(libresource_core PUBLIC LIBRESOURCE_HAS_LZMA=1)
+    else()
+        message(STATUS "liblzma not found; compressed BSP lump decoding disabled")
+    endif()
+endif()
+
+if(LIBRESOURCE_ENABLE_ZLIB)
+    find_package(ZLIB QUIET)
+    if(ZLIB_FOUND)
+        target_link_libraries(libresource_core PUBLIC ZLIB::ZLIB)
+        target_compile_definitions(libresource_core PUBLIC LIBRESOURCE_HAS_ZLIB=1)
+    else()
+        message(STATUS "zlib not found; deflated BSP pakfile entries will be unavailable")
+    endif()
 endif()
 
 if(LIBRESOURCE_ENABLE_VULKAN)
@@ -65,7 +88,7 @@ target_link_libraries(libresource PRIVATE libresource_core)
 
 if(LIBRESOURCE_BUILD_TESTS)
     enable_testing()
-    foreach(test_name IN ITEMS vpk filesystem bsp material vtf visibility model)
+    foreach(test_name IN ITEMS vpk filesystem bsp pakfile material vtf visibility model)
         add_executable(libresource_${test_name}_tests tests/${test_name}_tests.cpp)
         target_link_libraries(libresource_${test_name}_tests PRIVATE libresource_core)
         add_test(NAME libresource_${test_name}_tests COMMAND libresource_${test_name}_tests)

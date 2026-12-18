@@ -7,7 +7,7 @@ This is early-stage software, **not a playable game engine yet**, and it cannot 
 ## Current capabilities
 
 - Mount a game directory and read loose files or VPK assets. Loose files win over archives within a mount, game paths are case-insensitive, and path traversal is rejected.
-- Parse Source VBSP maps (versions 17–21): validate the header and lump bounds, report lump sizes/record counts, parse entity key/value text, inspect worldspawn metadata, and resolve face-to-material names from the BSP texture lumps.
+- Parse Source VBSP maps (versions 17–21): validate the header and lump bounds, report lump sizes/record counts, parse entity key/value text, inspect worldspawn metadata, and resolve face-to-material names from the BSP texture lumps. With liblzma available at build time, Source LZMA-compressed lumps are decoded transparently with output-size and dictionary safety limits.
 - Decode Source visibility-lump PVS/PAS RLE rows and map visible clusters back to faces through BSP leaves. `bsp-render --cluster` can exclude faces outside a selected cluster's PVS.
 - Parse VMT/KeyValues material scripts, including comments, nested objects, escaped strings and UTF-8 BOMs; `bsp-materials` resolves the referenced VMT files through the mounted game search path and reports shader/base-texture metadata.
 - Decode common VTF v7.0–7.2 single-frame 2D images: RGBA/BGRA/BGRX8888, RGB/BGR888 and DXT1/DXT3/DXT5. `material-preview` follows a VMT `$basetexture` through the game search path and writes a PPM preview.
@@ -15,14 +15,14 @@ This is early-stage software, **not a playable game engine yet**, and it cannot 
 - Bootstrap Vulkan when the Vulkan SDK is found: create an instance, select a GPU with a graphics queue, and create a logical device.
 - When both Vulkan and `glslc` are available, render triangulated BSP geometry offscreen through a Vulkan graphics pipeline and write a PPM image (`bsp-render`). BSP texinfo generates per-face UVs; VMT `$basetexture` references resolve through the mounted game filesystem and decoded VTF base textures are sampled in Vulkan. The first RGBExp32 light style is sampled bilinearly at vertices (not uploaded as a full-resolution lightmap); missing/unsupported textures use a magenta fallback. A selected cluster can apply PVS face culling. The view remains a fixed isometric inspection render, not the interactive game renderer.
 - Load static Source SDK 2013 studio models from matching MDL v48 + VVD v4 + VTX v7 files. LOD 0 strip groups are remapped through VVD fixups and MDL mesh offsets, with triangle-list/triangle-strip topology exported as Wavefront OBJ. This is a bind-pose geometry preview: it does not apply bone skinning, flexes, materials, animation, or runtime bodygroup selection; it selects the first model in each body part.
-- Parse BSP static-prop game lumps (versions 4, 5, 6 and 10) and export BSP world geometry plus available prop models as one OBJ (`bsp-scene-obj`). Prop assets are read directly through the mounted loose-file/VPK search path, cached by model path, and positioned using BSP origin and Source pitch/yaw/roll. Optional `--cluster id` applies the selected cluster's PVS to both world faces and static props through each prop's BSP leaf list.
-- Inspect VPK archives and safely write one requested asset's bytes to stdout. The tools never execute or extract game content automatically.
+- Parse BSP static-prop game lumps (versions 4, 5, 6 and 10) and export BSP world geometry plus available prop models as one OBJ (`bsp-scene-obj`). Prop assets are read directly through BSP pakfile and mounted loose-file/VPK search paths, cached by model path, and positioned using BSP origin and Source pitch/yaw/roll. Optional `--cluster id` applies the selected cluster's PVS to both world faces and static props through each prop's BSP leaf list.
+- Parse the ZIP archive embedded in a BSP pakfile, list entries (`bsp-pak-list`) and write one requested asset to stdout (`bsp-pak-cat`). BSP pakfile assets take priority in `GameFileSystem`, so static-prop model companions can resolve from the map archive. Stored ZIP entries work without optional dependencies; deflate requires zlib. The tools never execute or extract game content automatically.
 
-Compressed BSP lumps and flagged/compressed game-lump payloads are not decoded; static-prop records are currently supported for game-lump versions 4, 5, 6 and 10. Interactive BSP rendering, full-resolution lightmap atlases, HDR and animated light styles, VPK CRC verification, skeletal model skinning, model materials/animation, audio, input, physics, scripting, networking, and game-specific runtime behavior remain future work.
+Flagged/compressed game-lump payloads are not decoded; static-prop records are currently supported for game-lump versions 4, 5, 6 and 10. Interactive BSP rendering, full-resolution lightmap atlases, HDR and animated light styles, VPK CRC verification, skeletal model skinning, model materials/animation, audio, input, physics, scripting, networking, and game-specific runtime behavior remain future work.
 
 ## Build and tests
 
-Requirements: CMake 3.20+ and a C++20 compiler. Vulkan is optional for the data tools; install the Vulkan SDK to build the GPU bootstrap. `bsp-render` additionally requires `glslc`, normally included with the Vulkan SDK.
+Requirements: CMake 3.20+ and a C++20 compiler. Vulkan is optional for the data tools; install the Vulkan SDK to build the GPU bootstrap. `bsp-render` additionally requires `glslc`, normally included with the Vulkan SDK. liblzma and zlib are optional; when found at configure time, they enable Source BSP lump decompression and deflated BSP pakfile assets, respectively. Stored BSP pakfile assets need no zlib.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -48,6 +48,8 @@ Use files from your own installation; no game assets are included.
 
 # Inspect Source BSP lumps and entity text
 ./build/libresource bsp-info "/path/to/hl2/maps/d1_trainstation_01.bsp"
+./build/libresource bsp-pak-list "/path/to/hl2/maps/d1_trainstation_01.bsp"
+./build/libresource bsp-pak-cat "/path/to/hl2/maps/d1_trainstation_01.bsp" "materials/custom/example.vmt"
 ./build/libresource bsp-vis "/path/to/hl2/maps/d1_trainstation_01.bsp" 12
 ./build/libresource bsp-entities "/path/to/hl2/maps/d1_trainstation_01.bsp"
 ./build/libresource bsp-materials "/path/to/steamapps/common/Half-Life 2" "/path/to/hl2/maps/d1_trainstation_01.bsp"
@@ -67,7 +69,7 @@ Use files from your own installation; no game assets are included.
 
 ## Development roadmap
 
-1. **Game data foundation** — VPK edge cases, filesystem search-path compatibility, broader VTF coverage, BSP compressed-lump support, pakfile and game-lump readers.
+1. **Game data foundation** — VPK edge cases, filesystem search-path compatibility, broader VTF coverage, and broader game-lump readers (Source LZMA lump decode and BSP ZIP pakfile access are implemented).
 2. **Interactive Vulkan renderer** — window/platform layer, surface, swapchain, present loop, resize/device-loss handling, and an orbit/free-look camera. (Offscreen pipeline smoke-test exists.)
 3. **First map rendering** — BSP visibility and geometry, lightmaps, basic materials and textures.
 4. **Assets and runtime** — extend static model extraction into skeletal model rendering, materials and animation; then audio, input, physics, scripts and game-specific behavior.
