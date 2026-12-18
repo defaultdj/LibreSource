@@ -431,7 +431,8 @@ void write_scene_obj(const bsp::TriangleMesh& world, const std::vector<PlacedMod
 }
 
 SceneMaterialTextures load_scene_material_texture_sets(
-    const bsp::TriangleMesh& scene, filesystem::GameFileSystem& game_files) {
+    const bsp::TriangleMesh& scene, filesystem::GameFileSystem& game_files,
+    const SceneMaterialProgress& progress) {
     SceneMaterialTextures result;
     auto& images = result.base;
     images.reserve(scene.materials.size());
@@ -455,6 +456,7 @@ SceneMaterialTextures load_scene_material_texture_sets(
     std::vector<std::string> untextured_details;
     std::vector<std::pair<std::size_t, std::string>> textured_details;
     for (std::size_t material_index = 0; material_index < scene.materials.size(); ++material_index) {
+        if (progress) progress(material_index + 1, scene.materials.size());
         const auto& material_slot = scene.materials[material_index];
         const auto usage = " [" + std::to_string(face_counts[material_index]) + " faces, " +
             std::to_string(triangle_counts[material_index]) + " triangles]";
@@ -520,6 +522,7 @@ SceneMaterialTextures load_scene_material_texture_sets(
             ++decode_fallback_count;
         }
     }
+    if (progress) progress(scene.materials.size(), scene.materials.size());
     std::cerr << "info: decoded " << textured_count << '/' << scene.materials.size()
               << " VMT diffuse textures (material slots, not surface coverage); " << untextured_count << " materials have none"
               << " (white/vertex-light fallback), " << decode_fallback_count

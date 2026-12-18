@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -46,8 +47,10 @@ struct SceneMaterialTextures {
 };
 
 // Loads diffuse maps, optional $basetexture2 maps, and basic VMT alpha-test settings.
+using SceneMaterialProgress = std::function<void(std::size_t current, std::size_t total)>;
 [[nodiscard]] SceneMaterialTextures load_scene_material_texture_sets(
-    const bsp::TriangleMesh& scene, filesystem::GameFileSystem& game_files);
+    const bsp::TriangleMesh& scene, filesystem::GameFileSystem& game_files,
+    const SceneMaterialProgress& progress = {});
 // Convenience loader for clients that only need a single diffuse image per material.
 [[nodiscard]] std::vector<texture::RgbaTexture> load_scene_material_textures(
     const bsp::TriangleMesh& scene, filesystem::GameFileSystem& game_files);

@@ -105,7 +105,7 @@ else()
 endif()
 
 add_executable(libresource src/main.cpp src/app/launch_menu.cpp)
-target_link_libraries(libresource PRIVATE libresource_core libresource_audio)
+target_link_libraries(libresource PRIVATE libresource_core libresource_audio Threads::Threads)
 
 if(LIBRESOURCE_ENABLE_SDL_VIEWER AND LIBRESOURCE_VULKAN_RENDERER_AVAILABLE)
     find_package(SDL3 CONFIG QUIET)

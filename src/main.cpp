@@ -20,6 +20,8 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cctype>
 #include <cstdint>
 #include <filesystem>
@@ -34,11 +36,47 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace {
+class ProgressIndicator {
+public:
+    explicit ProgressIndicator(std::string label) : label_(std::move(label)), worker_([this] { run(); }) {}
+    ~ProgressIndicator() {
+        running_.store(false, std::memory_order_relaxed);
+        if (worker_.joinable()) worker_.join();
+        std::cout << '\r' << label_ << (complete_ ? " complete" : " stopped") << "                 \n" << std::flush;
+    }
+    void update(std::size_t current, std::size_t total) noexcept {
+        current_.store(current, std::memory_order_relaxed);
+        total_.store(total, std::memory_order_relaxed);
+    }
+    void mark_complete() noexcept { complete_ = true; }
+
+private:
+    void run() {
+        constexpr char frames[] = {'|', '/', '-', '\\'};
+        std::size_t frame = 0;
+        while (running_.load(std::memory_order_relaxed)) {
+            std::cout << '\r' << label_ << ' ' << frames[frame++ % 4] << ' '
+                      << current_.load(std::memory_order_relaxed) << '/'
+                      << total_.load(std::memory_order_relaxed) << "     " << std::flush;
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    }
+
+    std::string label_;
+    std::atomic<bool> running_{true};
+    std::atomic<std::size_t> current_{};
+    std::atomic<std::size_t> total_{};
+    bool complete_{};
+    std::thread worker_;
+};
+
 void usage() {
     std::cerr << "LibreSource developer tools\n"
               << "Usage:\n"
@@ -361,7 +399,15 @@ int main(int argc, char** argv) {
             const auto placed_models = libresource::model::load_static_prop_models(game_files, static_props);
             libresource::model::append_placed_models(mesh, placed_models);
             std::cout << "[5/6] Loading material textures...\n" << std::flush;
-            const auto texture_images = libresource::model::load_scene_material_texture_sets(mesh, game_files);
+            libresource::model::SceneMaterialTextures texture_images;
+            {
+                ProgressIndicator progress("Decoding material textures");
+                texture_images = libresource::model::load_scene_material_texture_sets(
+                    mesh, game_files, [&progress](std::size_t current, std::size_t total) {
+                        progress.update(current, total);
+                    });
+                progress.mark_complete();
+            }
             std::cout << "Loaded " << mesh.stats.triangles << " triangles (including "
                       << placed_models.size() << '/' << static_props.size() << " static props).\n"
                       << "[6/6] Initializing Vulkan and opening the viewer...\n"
