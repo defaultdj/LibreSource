@@ -5,15 +5,18 @@
 #include "libresource/bsp/map.hpp"
 #include "libresource/filesystem/game_filesystem.hpp"
 #include "libresource/material/keyvalues.hpp"
+#include "libresource/model/scene.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cstdint>
 #include <filesystem>
 #include <iostream>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <span>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -52,6 +55,22 @@ void prepare_terminal() {
         SetConsoleMode(output, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
 #endif
 }
+
+class ScopedBspPakfileMount {
+public:
+    explicit ScopedBspPakfileMount(libresource::filesystem::GameFileSystem& files) : files_(files) {}
+    ~ScopedBspPakfileMount() { if (mounted_) files_.unmount_last_bsp_pakfile(); }
+    void mount(std::span<const std::uint8_t> bytes) {
+        if (bytes.empty()) return;
+        files_.mount_bsp_pakfile(bytes);
+        mounted_ = true;
+    }
+    ScopedBspPakfileMount(const ScopedBspPakfileMount&) = delete;
+    ScopedBspPakfileMount& operator=(const ScopedBspPakfileMount&) = delete;
+private:
+    libresource::filesystem::GameFileSystem& files_;
+    bool mounted_{};
+};
 
 class TerminalMode {
 public:
@@ -251,7 +270,7 @@ void show_sound_test(const std::array<std::optional<std::vector<std::uint8_t>>, 
     }
 }
 
-void inspect_map(const libresource::filesystem::GameFileSystem& files, const std::string& game_path,
+void inspect_map(libresource::filesystem::GameFileSystem& files, const std::string& game_path,
                  libresource::audio::MenuAudio& audio) {
     clear_screen();
     std::cout << "ОБЗОР КАРТЫ\n\nФайл: " << game_path << '\n';
@@ -261,6 +280,10 @@ void inspect_map(const libresource::filesystem::GameFileSystem& files, const std
         const auto byte_size = bytes->size();
         const auto map = libresource::bsp::Map::from_bytes(std::move(*bytes), game_path);
         const auto mesh = libresource::bsp::build_triangle_mesh(map);
+        std::vector<libresource::bsp::StaticPropInstance> static_props;
+        std::string static_props_error;
+        try { static_props = map.static_props(); }
+        catch (const std::exception& error) { static_props_error = error.what(); }
         std::string message;
         for (const auto& entity : map.entities()) {
             if (entity.value("classname") == "worldspawn") {
@@ -275,11 +298,8 @@ void inspect_map(const libresource::filesystem::GameFileSystem& files, const std
                   << "  отрисовываемых faces: " << mesh.stats.rendered_faces
                   << "  triangles: " << mesh.stats.triangles << '\n';
         if (!message.empty()) std::cout << "World message: " << message << '\n';
-        try {
-            std::cout << "Static props: " << map.static_props().size() << '\n';
-        } catch (const std::exception& error) {
-            std::cout << "Static props: не удалось прочитать — " << error.what() << '\n';
-        }
+        if (static_props_error.empty()) std::cout << "Static props: " << static_props.size() << '\n';
+        else std::cout << "Static props: не удалось прочитать — " << static_props_error << '\n';
         std::cout << "\nE — экспортировать геометрию мира в OBJ   Q/Esc/Enter — назад\n" << std::flush;
         for (;;) {
             const auto key = read_key();
@@ -288,17 +308,30 @@ void inspect_map(const libresource::filesystem::GameFileSystem& files, const std
                 return;
             }
             if (key != Key::export_obj) continue;
-            const auto filename = std::filesystem::path(game_path).stem().string() + "_world.obj";
+            const auto filename = std::filesystem::path(game_path).stem().string() + "_scene.obj";
             const auto output_directory = std::filesystem::current_path() / "libresource-previews";
             std::filesystem::create_directories(output_directory);
             const auto output_path = output_directory / filename;
-            libresource::bsp::write_triangle_mesh_obj(mesh, output_path);
+            const auto map_pakfile = map.lump_bytes(40);
+            std::vector<libresource::model::PlacedModel> placed_models;
+            {
+                ScopedBspPakfileMount pakfile_mount(files);
+                try { pakfile_mount.mount(map_pakfile); }
+                catch (const std::exception& error) {
+                    std::cerr << "warning: cannot mount map pakfile while exporting props: " << error.what() << '\n';
+                }
+                if (static_props_error.empty())
+                    placed_models = libresource::model::load_static_prop_models(files, static_props);
+                else std::cerr << "warning: static props omitted: " << static_props_error << '\n';
+            }
+            libresource::model::write_scene_obj(mesh, placed_models, output_path);
             audio.play_cue(libresource::audio::MenuCue::confirm);
             auto material_path = output_path;
             material_path.replace_extension(".mtl");
-            std::cout << "\nЭкспортированы " << mesh.stats.triangles << " triangles:\n  "
+            std::cout << "\nЭкспортированы " << mesh.stats.triangles << " world triangles и "
+                      << placed_models.size() << '/' << static_props.size() << " prop instances:\n  "
                       << output_path.string() << "\n  " << material_path.string()
-                      << "\nМатериалы пока записаны как нейтральные заглушки.\n" << std::flush;
+                      << "\nТекстуры в этой версии меню не извлекаются; MTL содержит material slots.\n" << std::flush;
             pause_for_key();
             return;
         }
@@ -308,7 +341,7 @@ void inspect_map(const libresource::filesystem::GameFileSystem& files, const std
     }
 }
 
-void show_map_browser(const libresource::filesystem::GameFileSystem& files,
+void show_map_browser(libresource::filesystem::GameFileSystem& files,
                       libresource::audio::MenuAudio& audio,
                       const std::array<std::optional<std::vector<std::uint8_t>>, 3>& sounds) {
     const auto maps = files.find_files("maps", ".bsp", 512);

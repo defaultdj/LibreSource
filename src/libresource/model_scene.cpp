@@ -1,13 +1,20 @@
 #include "libresource/model/scene.hpp"
 
+#include "libresource/filesystem/game_filesystem.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <fstream>
+#include <iostream>
 #include <limits>
 #include <map>
+#include <memory>
 #include <stdexcept>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
 
 namespace libresource::model {
 namespace {
@@ -37,6 +44,47 @@ std::string bsp_material_id(std::size_t index, const bsp::MaterialSlot& material
 std::string model_material_id(const Mesh& mesh) {
     return "mdl_" + safe_name(mesh.material_name.empty() ? "unassigned" : mesh.material_name);
 }
+}
+
+std::vector<PlacedModel> load_static_prop_models(
+    filesystem::GameFileSystem& game_files, const std::vector<bsp::StaticPropInstance>& static_props) {
+    std::unordered_map<std::string, std::shared_ptr<const StaticModel>> model_cache;
+    std::unordered_set<std::string> failed_models;
+    std::vector<PlacedModel> placed_models;
+    placed_models.reserve(static_props.size());
+    for (const auto& prop : static_props) {
+        const auto model_key = prop.model_path + "#skin=" + std::to_string(prop.skin);
+        auto found = model_cache.find(model_key);
+        if (found == model_cache.end() && !failed_models.contains(model_key)) {
+            try {
+                const std::filesystem::path model_file(prop.model_path);
+                std::string extension = model_file.extension().string();
+                std::transform(extension.begin(), extension.end(), extension.begin(),
+                               [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+                if (extension != ".mdl") throw std::runtime_error("static-prop model path does not end in .mdl");
+                if (prop.skin < 0) throw std::runtime_error("static-prop has a negative skin family");
+                const auto stem = model_file.parent_path() / model_file.stem();
+                auto vvd_path = stem; vvd_path += ".vvd";
+                auto vtx_path = stem; vtx_path += ".dx90.vtx";
+                const auto mdl_bytes = game_files.read(prop.model_path);
+                const auto vvd_bytes = game_files.read(vvd_path.generic_string());
+                const auto vtx_bytes = game_files.read(vtx_path.generic_string());
+                if (!mdl_bytes || !vvd_bytes || !vtx_bytes)
+                    throw std::runtime_error("one or more MDL/VVD/VTX assets are missing from mounted game files");
+                auto loaded = std::make_shared<const StaticModel>(
+                    load_static_model(*mdl_bytes, *vvd_bytes, *vtx_bytes, static_cast<std::uint32_t>(prop.skin)));
+                found = model_cache.emplace(model_key, std::move(loaded)).first;
+            } catch (const std::exception& error) {
+                failed_models.insert(model_key);
+                std::cerr << "warning: skipping static prop " << prop.model_path << " (skin " << prop.skin << "): "
+                          << error.what() << '\n';
+            }
+        }
+        if (found == model_cache.end()) continue;
+        placed_models.push_back({std::filesystem::path(prop.model_path).stem().string(),
+                                 prop.origin, prop.angles, found->second});
+    }
+    return placed_models;
 }
 
 void append_placed_models(bsp::TriangleMesh& world, const std::vector<PlacedModel>& props) {

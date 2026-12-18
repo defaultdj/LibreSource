@@ -149,47 +149,7 @@ libresource::texture::RgbaTexture load_material_texture(
 }
 #endif
 
-std::vector<libresource::model::PlacedModel> load_static_prop_models(
-    libresource::filesystem::GameFileSystem& game_files,
-    const std::vector<libresource::bsp::StaticPropInstance>& static_props) {
-    std::unordered_map<std::string, std::shared_ptr<const libresource::model::StaticModel>> model_cache;
-    std::unordered_set<std::string> failed_models;
-    std::vector<libresource::model::PlacedModel> placed_models;
-    placed_models.reserve(static_props.size());
-    for (const auto& prop : static_props) {
-        const auto model_key = prop.model_path + "#skin=" + std::to_string(prop.skin);
-        auto found = model_cache.find(model_key);
-        if (found == model_cache.end() && !failed_models.contains(model_key)) {
-            try {
-                const std::filesystem::path model_file(prop.model_path);
-                std::string extension = model_file.extension().string();
-                std::transform(extension.begin(), extension.end(), extension.begin(),
-                               [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-                if (extension != ".mdl") throw std::runtime_error("static-prop model path does not end in .mdl");
-                if (prop.skin < 0) throw std::runtime_error("static-prop has a negative skin family");
-                const auto stem = model_file.parent_path() / model_file.stem();
-                auto vvd_path = stem; vvd_path += ".vvd";
-                auto vtx_path = stem; vtx_path += ".dx90.vtx";
-                const auto mdl_bytes = game_files.read(prop.model_path);
-                const auto vvd_bytes = game_files.read(vvd_path.generic_string());
-                const auto vtx_bytes = game_files.read(vtx_path.generic_string());
-                if (!mdl_bytes || !vvd_bytes || !vtx_bytes)
-                    throw std::runtime_error("one or more MDL/VVD/VTX assets are missing from mounted game files");
-                auto loaded = std::make_shared<const libresource::model::StaticModel>(
-                    libresource::model::load_static_model(*mdl_bytes, *vvd_bytes, *vtx_bytes,
-                                                           static_cast<std::uint32_t>(prop.skin)));
-                found = model_cache.emplace(model_key, std::move(loaded)).first;
-            } catch (const std::exception& error) {
-                failed_models.insert(model_key);
-                std::cerr << "warning: skipping static prop " << prop.model_path << " (skin " << prop.skin << "): " << error.what() << '\n';
-            }
-        }
-        if (found == model_cache.end()) continue;
-        placed_models.push_back({std::filesystem::path(prop.model_path).stem().string(),
-                                 prop.origin, prop.angles, found->second});
-    }
-    return placed_models;
-}
+
 }
 
 int main(int argc, char** argv) {
@@ -411,7 +371,7 @@ int main(int argc, char** argv) {
             const auto map_pakfile = map.lump_bytes(40);
             if (!map_pakfile.empty()) game_files.mount_bsp_pakfile(map_pakfile);
             auto mesh = libresource::bsp::build_triangle_mesh(map, pvs_cluster);
-            const auto placed_models = load_static_prop_models(game_files, map.static_props(pvs_cluster));
+            const auto placed_models = libresource::model::load_static_prop_models(game_files, map.static_props(pvs_cluster));
             libresource::model::append_placed_models(mesh, placed_models);
             std::vector<libresource::texture::RgbaTexture> texture_images;
             texture_images.reserve(mesh.materials.size());
@@ -466,7 +426,7 @@ int main(int argc, char** argv) {
             if (!map_pakfile.empty()) game_files.mount_bsp_pakfile(map_pakfile);
             const auto world = libresource::bsp::build_triangle_mesh(map, visibility_cluster);
             const auto static_props = map.static_props(visibility_cluster);
-            const auto placed_models = load_static_prop_models(game_files, static_props);
+            const auto placed_models = libresource::model::load_static_prop_models(game_files, static_props);
             std::set<std::string> material_paths;
             for (const auto& material : world.materials) if (!material.vmt_path.empty()) material_paths.insert(material.vmt_path);
             for (const auto& prop : placed_models)

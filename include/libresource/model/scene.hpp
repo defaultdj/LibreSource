@@ -10,6 +10,8 @@
 #include <unordered_map>
 #include <vector>
 
+namespace libresource::filesystem { class GameFileSystem; }
+
 namespace libresource::model {
 
 struct PlacedModel {
@@ -18,6 +20,10 @@ struct PlacedModel {
     std::array<float, 3> angles{};
     std::shared_ptr<const StaticModel> model;
 };
+
+// Loads available static-prop model companions through mounted loose files/VPKs/BSP pakfiles.
+[[nodiscard]] std::vector<PlacedModel> load_static_prop_models(
+    filesystem::GameFileSystem& game_files, const std::vector<bsp::StaticPropInstance>& static_props);
 
 // Appends transformed prop meshes and their material slots to BSP-compatible geometry.
 void append_placed_models(bsp::TriangleMesh& world, const std::vector<PlacedModel>& props);

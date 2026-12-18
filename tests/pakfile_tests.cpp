@@ -85,6 +85,9 @@ int main() {
     game_files.mount_bsp_pakfile(archive_bytes);
     const auto mounted = game_files.read("models/test.txt");
     assert(mounted && *mounted == payload);
+    game_files.unmount_last_bsp_pakfile();
+    const auto after_unmount = game_files.read("models/test.txt");
+    assert(after_unmount && std::string(after_unmount->begin(), after_unmount->end()) == "loose");
     std::filesystem::remove_all(root);
 #ifdef LIBRESOURCE_HAS_ZLIB
     const auto deflated = libresource::bsp::PakFile::parse(stored_zip("models/compressed.txt", payload, 8));

@@ -97,6 +97,10 @@ void GameFileSystem::mount_bsp_pakfile(std::span<const std::uint8_t> bytes) {
     bsp_pakfiles_.push_back(bsp::PakFile::parse(bytes));
 }
 
+void GameFileSystem::unmount_last_bsp_pakfile() noexcept {
+    if (!bsp_pakfiles_.empty()) bsp_pakfiles_.pop_back();
+}
+
 void GameFileSystem::mount_game_directory(const std::filesystem::path& root) {
     std::error_code error;
     const auto canonical_root = std::filesystem::canonical(root, error);

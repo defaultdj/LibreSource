@@ -23,6 +23,7 @@ class GameFileSystem {
 public:
     void mount_game_directory(const std::filesystem::path& root);
     void mount_bsp_pakfile(std::span<const std::uint8_t> bytes);
+    void unmount_last_bsp_pakfile() noexcept;
     [[nodiscard]] std::optional<std::vector<std::uint8_t>> read(std::string_view game_path) const;
     // Lists matching game-relative paths from loose files, VPK archives and BSP pakfiles.
     [[nodiscard]] std::vector<std::string> find_files(std::string_view directory, std::string_view extension,

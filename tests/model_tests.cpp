@@ -1,5 +1,6 @@
 #include "libresource/model/studio_model.hpp"
 #include "libresource/model/scene.hpp"
+#include "libresource/filesystem/game_filesystem.hpp"
 
 #include <algorithm>
 #include <array>
@@ -110,6 +111,11 @@ int main() {
     assert(model.meshes[0].material_vmt_path == "materials/models/test/red.vmt");
     const auto blue_skin = libresource::model::load_static_model(dir / "tiny.mdl", dir / "tiny.vvd", dir / "tiny.dx90.vtx", 1);
     assert(blue_skin.meshes[0].material_name == "blue");
+    libresource::filesystem::GameFileSystem game_files;
+    game_files.mount_game_directory(dir);
+    const libresource::bsp::StaticPropInstance source_prop{"tiny.mdl", {10, 20, 30}, {0, 90, 0}, 0};
+    const auto loaded_props = libresource::model::load_static_prop_models(game_files, {source_prop});
+    assert(loaded_props.size() == 1 && loaded_props[0].model->triangles == 1);
     const auto obj = dir / "tiny.obj";
     libresource::model::write_obj(model, obj);
     std::ifstream output(obj);
