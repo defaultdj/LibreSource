@@ -159,7 +159,7 @@ VkShaderModule shader_module(VkDevice device, const std::string& path) {
 }
 
 struct ScreenPoint { double x, y, depth; };
-struct GpuVertex { std::array<float, 3> position; std::array<float, 2> uv; };
+struct GpuVertex { std::array<float, 3> position; std::array<float, 2> uv; std::array<float, 3> light; };
 } // namespace
 
 RgbaImage OffscreenRenderer::render(const bsp::TriangleMesh& mesh, std::span<const texture::RgbaTexture> textures,
@@ -222,7 +222,7 @@ RgbaImage OffscreenRenderer::render(const bsp::TriangleMesh& mesh, std::span<con
         const float clip_x = static_cast<float>((point.x - center_x) * pixels_per_unit * 2.0 / width);
         const float clip_y = static_cast<float>(-(point.y - center_y) * pixels_per_unit * 2.0 / height);
         const float clip_z = static_cast<float>(0.05 + 0.9 * (max_depth - point.depth) / depth_span);
-        gpu_vertices.push_back({{clip_x, clip_y, clip_z}, mesh.vertices[i].uv});
+        gpu_vertices.push_back({{clip_x, clip_y, clip_z}, mesh.vertices[i].uv, mesh.vertices[i].light});
     }
 
     const auto device = context_.device();
@@ -342,9 +342,10 @@ RgbaImage OffscreenRenderer::render(const bsp::TriangleMesh& mesh, std::span<con
     binding.binding = 0;
     binding.stride = sizeof(GpuVertex);
     binding.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
-    const std::array<VkVertexInputAttributeDescription, 2> attributes{{
+    const std::array<VkVertexInputAttributeDescription, 3> attributes{{
         {0, 0, VK_FORMAT_R32G32B32_SFLOAT, static_cast<std::uint32_t>(offsetof(GpuVertex, position))},
-        {1, 0, VK_FORMAT_R32G32_SFLOAT, static_cast<std::uint32_t>(offsetof(GpuVertex, uv))}
+        {1, 0, VK_FORMAT_R32G32_SFLOAT, static_cast<std::uint32_t>(offsetof(GpuVertex, uv))},
+        {2, 0, VK_FORMAT_R32G32B32_SFLOAT, static_cast<std::uint32_t>(offsetof(GpuVertex, light))}
     }};
     VkPipelineVertexInputStateCreateInfo vertex_input{};
     vertex_input.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;

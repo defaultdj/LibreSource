@@ -83,7 +83,13 @@ int main() {
         put16(faces, 0); faces.push_back(0); faces.push_back(0); put32(faces, 0);
         put16(faces, 4); put16(faces, 2); // edge count and texinfo
         faces.resize(56, 0);
+        faces[16] = 0; faces[17] = 255; faces[18] = 255; faces[19] = 255;
+        patch32(faces, 20, 0); // light sample offset
+        patch32(faces, 36, 1); patch32(faces, 40, 1); // 2x2 luxel sample grid
         append_lump(bytes, 7, faces);
+        std::vector<std::uint8_t> lighting;
+        for (int i = 0; i < 4; ++i) lighting.insert(lighting.end(), {255, 128, 0, 248}); // RGBExp32, exponent -8
+        append_lump(bytes, 8, lighting);
         write_file(path, bytes);
 
         const auto map = libresource::bsp::Map::open(path);
@@ -103,6 +109,9 @@ int main() {
         require(mesh.faces[0].material_index == 1, "face material index was not assigned");
         require(mesh.vertices[2].uv[0] == 1.0F && mesh.vertices[2].uv[1] == 1.0F,
                 "BSP texinfo did not produce expected normalized UVs");
+        require(mesh.vertices[2].light[0] > 0.99F && mesh.vertices[2].light[1] > 0.49F &&
+                mesh.vertices[2].light[1] < 0.51F && mesh.vertices[2].light[2] == 0.0F,
+                "RGBExp32 face lighting was not decoded");
         const auto materials = map.materials();
         require(materials.size() == 1 && materials[0].name == "brick/wall", "BSP material name resolution failed");
         require(materials[0].game_path == "materials/brick/wall.vmt" && materials[0].face_count == 1,

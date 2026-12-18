@@ -42,6 +42,9 @@ TriangleMesh build_triangle_mesh(const Map& map) {
     const auto face_data = map.lump_bytes(7);
     const auto texinfo_data = map.lump_bytes(6);
     const auto texdata_data = map.lump_bytes(2);
+    std::span<const std::uint8_t> lighting_data;
+    try { lighting_data = map.lump_bytes(8); }
+    catch (const std::runtime_error&) { /* unsupported compressed light data: use unlit fallback */ }
     const auto vertex_count = checked_count(vertex_data, 12, "vertices");
     const auto edge_count = checked_count(edge_data, 4, "edges");
     const auto surfedge_count = checked_count(surfedge_data, 4, "surfedges");
@@ -123,11 +126,37 @@ TriangleMesh build_triangle_mesh(const Map& map) {
             const auto found = material_indices.find(lower(face_material_names[face_index]));
             if (found != material_indices.end()) material_index = found->second;
         }
+        std::array<float, 3> face_light{1.0F, 1.0F, 1.0F};
+        const auto light_offset = i32(face + 20);
+        if (light_offset >= 0 && face[16] != 255 && !lighting_data.empty()) {
+            const auto light_width = i32(face + 36);
+            const auto light_height = i32(face + 40);
+            if (light_width < 0 || light_height < 0) throw std::runtime_error("BSP face has negative lightmap dimensions");
+            const auto sample_width = static_cast<std::uint64_t>(light_width) + 1;
+            const auto sample_height = static_cast<std::uint64_t>(light_height) + 1;
+            const auto sample_count = sample_width * sample_height;
+            if (sample_count > 16U * 1024U * 1024U) throw std::runtime_error("BSP face lightmap is too large");
+            const auto sample_bytes = sample_count * 4;
+            if (static_cast<std::uint64_t>(light_offset) > lighting_data.size() ||
+                sample_bytes > lighting_data.size() - static_cast<std::size_t>(light_offset))
+                throw std::runtime_error("BSP face lightmap samples exceed lighting lump bounds");
+            std::array<double, 3> accumulated{};
+            for (std::uint64_t sample = 0; sample < sample_count; ++sample) {
+                const auto* color = lighting_data.data() + static_cast<std::size_t>(light_offset) + static_cast<std::size_t>(sample) * 4;
+                const auto exponent = std::bit_cast<std::int8_t>(color[3]);
+                const double scale = std::exp2(static_cast<double>(exponent));
+                for (std::size_t channel = 0; channel < 3; ++channel)
+                    accumulated[channel] += static_cast<double>(color[channel]) * scale;
+            }
+            for (std::size_t channel = 0; channel < 3; ++channel)
+                face_light[channel] = static_cast<float>(std::clamp(accumulated[channel] / static_cast<double>(sample_count), 0.0, 1.0));
+        }
 
         std::vector<std::uint32_t> polygon_indices;
         polygon_indices.reserve(polygon.size());
         for (const auto source_index : polygon) {
             auto vertex = source_vertices[source_index];
+            vertex.light = face_light;
             if (texinfo >= 0) {
                 const auto* mapping = texinfo_data.data() + texinfo_offset;
                 const auto* position = vertex.position.data();
