@@ -71,6 +71,26 @@ std::vector<std::uint8_t> load(const std::filesystem::path& path) {
     return data;
 }
 
+std::vector<std::uint8_t> read_range(const std::filesystem::path& path,
+                                     std::uint64_t offset, std::uint64_t length) {
+    std::ifstream stream(path, std::ios::binary | std::ios::ate);
+    if (!stream) throw std::runtime_error("cannot open VPK data archive: " + path.string());
+    const auto end = stream.tellg();
+    if (end < 0) throw std::runtime_error("cannot determine VPK data archive size: " + path.string());
+    const auto file_size = static_cast<std::uint64_t>(end);
+    if (offset > file_size || length > file_size - offset)
+        throw std::runtime_error("VPK entry exceeds archive bounds: " + path.string());
+    if (length > std::numeric_limits<std::size_t>::max() ||
+        offset > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()) ||
+        length > static_cast<std::uint64_t>(std::numeric_limits<std::streamsize>::max()))
+        throw std::runtime_error("VPK entry is too large for this platform: " + path.string());
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(length));
+    stream.seekg(static_cast<std::streamoff>(offset));
+    if (!bytes.empty() && !stream.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size())))
+        throw std::runtime_error("cannot read VPK entry bytes: " + path.string());
+    return bytes;
+}
+
 std::string combine_path(std::string_view directory, std::string_view name, std::string_view extension) {
     std::string result;
     if (directory != " ") { result.append(directory); result.push_back('/'); }
@@ -131,40 +151,35 @@ Archive Archive::open(const std::filesystem::path& directory_archive) {
     }
     if (reader.position() != tree_end) throw std::runtime_error("VPK tree parser crossed its declared boundary");
     archive.info_.inline_data_size = inline_size;
+    archive.entry_indices_.reserve(archive.info_.entries.size());
+    for (std::size_t i = 0; i < archive.info_.entries.size(); ++i)
+        archive.entry_indices_.try_emplace(normalized(archive.info_.entries[i].path), i);
     return archive;
 }
 
 std::optional<std::vector<std::uint8_t>> Archive::read(std::string_view game_path) const {
-    const auto wanted = normalized(game_path);
-    const auto found = std::find_if(info_.entries.begin(), info_.entries.end(), [&](const Entry& entry) {
-        return normalized(entry.path) == wanted;
-    });
-    if (found == info_.entries.end()) return std::nullopt;
-
-    std::vector<std::uint8_t> output = found->preload_data;
-    if (found->archive_index == kInlineArchive) {
-        const auto data = load(directory_path_);
-        const auto start = static_cast<std::uint64_t>(12U + (info_.version == 2 ? 16U : 0U)) + info_.tree_size + found->offset;
-        if (start > data.size() || found->length > data.size() - static_cast<std::size_t>(start))
-            throw std::runtime_error("inline VPK entry exceeds archive bounds: " + found->path);
-        output.insert(output.end(), data.begin() + static_cast<std::ptrdiff_t>(start),
-                      data.begin() + static_cast<std::ptrdiff_t>(start + found->length));
+    const auto found = entry_indices_.find(normalized(game_path));
+    if (found == entry_indices_.end()) return std::nullopt;
+    const auto& entry = info_.entries[found->second];
+    std::vector<std::uint8_t> output = entry.preload_data;
+    std::filesystem::path data_path = directory_path_;
+    std::uint64_t data_offset = entry.offset;
+    if (entry.archive_index == kInlineArchive) {
+        data_offset += static_cast<std::uint64_t>(12U + (info_.version == 2 ? 16U : 0U)) + info_.tree_size;
     } else {
         auto base = directory_path_.string();
         const auto marker = base.rfind("_dir.vpk");
         if (marker == std::string::npos) throw std::runtime_error("multi-archive VPK must use the _dir.vpk filename");
         std::string archive_filename = "_";
-        if (found->archive_index < 10) archive_filename += "00";
-        else if (found->archive_index < 100) archive_filename += '0';
-        archive_filename += std::to_string(found->archive_index);
+        if (entry.archive_index < 10) archive_filename += "00";
+        else if (entry.archive_index < 100) archive_filename += '0';
+        archive_filename += std::to_string(entry.archive_index);
         archive_filename += ".vpk";
         base.replace(marker, 8, archive_filename);
-        const auto data = load(base);
-        if (found->offset > data.size() || found->length > data.size() - found->offset)
-            throw std::runtime_error("VPK entry exceeds archive bounds: " + found->path);
-        output.insert(output.end(), data.begin() + static_cast<std::ptrdiff_t>(found->offset),
-                      data.begin() + static_cast<std::ptrdiff_t>(found->offset + found->length));
+        data_path = std::move(base);
     }
+    auto data = read_range(data_path, data_offset, entry.length);
+    output.insert(output.end(), data.begin(), data.end());
     return output;
 }
 } // namespace libresource::vpk

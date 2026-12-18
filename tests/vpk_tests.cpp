@@ -27,6 +27,8 @@ void require(bool condition, const char* message) {
 
 int main() {
     const auto path = std::filesystem::temp_directory_path() / "libresource-test_dir.vpk";
+    const auto external_directory = std::filesystem::temp_directory_path() / "libresource-external_dir.vpk";
+    const auto external_chunk = std::filesystem::temp_directory_path() / "libresource-external_000.vpk";
     try {
         std::vector<std::uint8_t> tree;
         string0(tree, "txt"); string0(tree, " "); string0(tree, "hello");
@@ -48,10 +50,32 @@ int main() {
         require(std::string(content->begin(), content->end()) == "preworld", "bad entry bytes");
         require(!archive.read("missing.txt"), "missing entry unexpectedly found");
         std::filesystem::remove(path);
+
+        std::vector<std::uint8_t> external_tree;
+        string0(external_tree, "dat"); string0(external_tree, " "); string0(external_tree, "blob");
+        put32(external_tree, 0); put16(external_tree, 3); put16(external_tree, 0); put32(external_tree, 2);
+        put32(external_tree, 4); put16(external_tree, 0xffff);
+        external_tree.insert(external_tree.end(), {'p', 'r', 'e'});
+        string0(external_tree, ""); string0(external_tree, ""); string0(external_tree, "");
+        std::vector<std::uint8_t> external_index;
+        put32(external_index, 0x55AA1234); put32(external_index, 1);
+        put32(external_index, static_cast<std::uint32_t>(external_tree.size()));
+        external_index.insert(external_index.end(), external_tree.begin(), external_tree.end());
+        { std::ofstream output(external_directory, std::ios::binary);
+          output.write(reinterpret_cast<const char*>(external_index.data()), static_cast<std::streamsize>(external_index.size())); }
+        { std::ofstream output(external_chunk, std::ios::binary); output.write("XXDATAYY", 8); }
+        const auto external_archive = libresource::vpk::Archive::open(external_directory);
+        const auto external_content = external_archive.read("BLOB.DAT");
+        require(external_content && std::string(external_content->begin(), external_content->end()) == "preDATA",
+                "VPK external data-entry seek or preload handling failed");
+        std::filesystem::remove(external_directory);
+        std::filesystem::remove(external_chunk);
         std::cout << "VPK tests passed\n";
         return 0;
     } catch (const std::exception& error) {
         std::filesystem::remove(path);
+        std::filesystem::remove(external_directory);
+        std::filesystem::remove(external_chunk);
         std::cerr << "VPK test failed: " << error.what() << '\n';
         return 1;
     }

@@ -1,10 +1,12 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace libresource::vpk {
@@ -38,6 +40,7 @@ public:
 private:
     std::filesystem::path directory_path_;
     ArchiveInfo info_;
+    std::unordered_map<std::string, std::size_t> entry_indices_;
 };
 
 } // namespace libresource::vpk
