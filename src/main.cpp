@@ -347,19 +347,26 @@ int main(int argc, char** argv) {
             std::cerr << "Interactive BSP viewing requires SDL3 development files at configure time.\\n";
             return 2;
 #else
+            std::cout << "[1/6] Mounting game files...\n" << std::flush;
             libresource::filesystem::GameFileSystem game_files;
             game_files.mount_game_directory(argv[2]);
+            std::cout << "[2/6] Reading BSP map...\n" << std::flush;
             const auto map = libresource::bsp::Map::open(argv[3]);
             const auto map_pakfile = map.lump_bytes(40);
             if (!map_pakfile.empty()) game_files.mount_bsp_pakfile(map_pakfile);
+            std::cout << "[3/6] Building world geometry...\n" << std::flush;
             auto mesh = libresource::bsp::build_triangle_mesh(map);
             const auto static_props = map.static_props();
+            std::cout << "[4/6] Loading static props (" << static_props.size() << " instances)...\n" << std::flush;
             const auto placed_models = libresource::model::load_static_prop_models(game_files, static_props);
             libresource::model::append_placed_models(mesh, placed_models);
+            std::cout << "[5/6] Loading material textures...\n" << std::flush;
             const auto texture_images = libresource::model::load_scene_material_texture_sets(mesh, game_files);
             std::cout << "Loaded " << mesh.stats.triangles << " triangles (including "
                       << placed_models.size() << '/' << static_props.size() << " static props).\n"
-                      << "Controls: drag with left mouse button to orbit, wheel to zoom, R resets, Esc closes.\n";
+                      << "[6/6] Initializing Vulkan and opening the viewer...\n"
+                      << "Controls: drag with left mouse button to orbit, wheel to zoom, R resets, Esc closes.\n"
+                      << std::flush;
             const libresource::render::VulkanContext context;
             const libresource::render::OffscreenRenderer renderer(context);
             const auto title = std::filesystem::path(argv[3]).filename().string() + " — LibreSource viewer";
