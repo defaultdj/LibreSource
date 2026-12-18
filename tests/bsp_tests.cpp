@@ -1,6 +1,7 @@
 #include "libresource/bsp/geometry.hpp"
 #include "libresource/bsp/map.hpp"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <filesystem>
@@ -265,6 +266,9 @@ int main() {
                 displacement_mesh.stats.triangles == 32 && displacement_mesh.stats.rendered_faces == 1 &&
                 displacement_mesh.stats.displacement_faces == 1,
                 "BSP displacement grid was not tessellated");
+        require(std::equal(displacement_mesh.indices.begin(), displacement_mesh.indices.begin() + 12,
+                           std::array<std::uint32_t, 12>{0, 5, 6, 0, 6, 1, 1, 6, 2, 2, 6, 7}.begin()),
+                "BSP displacement cell diagonals do not match Source's alternating pattern");
         require(displacement_mesh.vertices[12].position == std::array<float, 3>{64, 64, 8} &&
                 displacement_mesh.vertices[12].uv == std::array<float, 2>{0.5F, 0.5F},
                 "displacement vertex offset or texture coordinates are incorrect");

@@ -283,11 +283,15 @@ TriangleMesh build_triangle_mesh(const Map& map, std::optional<std::uint32_t> vi
             }
             for (std::uint32_t row = 0; row + 1 < side; ++row) {
                 for (std::uint32_t column = 0; column + 1 < side; ++column) {
-                    const auto a = first_vertex + row * side + column;
+                    const auto cell = row * side + column;
+                    const auto a = first_vertex + cell;
                     const auto b = a + side;
                     const auto c = a + 1;
                     const auto d = b + 1;
-                    mesh.indices.insert(mesh.indices.end(), {a, b, c, c, b, d});
+                    if ((cell & 1U) != 0)
+                        mesh.indices.insert(mesh.indices.end(), {a, b, c, c, b, d});
+                    else
+                        mesh.indices.insert(mesh.indices.end(), {a, b, d, a, d, c});
                 }
             }
             mesh.faces.push_back({first_index, static_cast<std::uint32_t>(index_count), texinfo, material_index});
