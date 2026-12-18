@@ -32,6 +32,7 @@ struct GeometryStats {
     std::uint32_t source_faces{};
     std::uint32_t rendered_faces{};
     std::uint32_t skipped_faces{};
+    std::uint32_t displacement_faces{};
     std::uint32_t triangles{};
 };
 

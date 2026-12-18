@@ -412,7 +412,8 @@ void inspect_map(libresource::filesystem::GameFileSystem& files, const std::stri
                   << "Сущностей: " << map.entities().size() << "  материалов: " << map.materials().size() << '\n'
                   << "BSP faces: " << map.lumps()[7].record_count()
                   << "  отрисовываемых faces: " << mesh.stats.rendered_faces
-                  << "  triangles: " << mesh.stats.triangles << '\n';
+                  << "  triangles: " << mesh.stats.triangles
+                  << "  displacement faces: " << mesh.stats.displacement_faces << '\n';
         if (!message.empty()) std::cout << "World message: " << message << '\n';
         if (static_props_error.empty()) std::cout << "Static props: " << static_props.size() << '\n';
         else std::cout << "Static props: не удалось прочитать — " << static_props_error << '\n';

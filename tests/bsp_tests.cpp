@@ -262,7 +262,8 @@ int main() {
                 displacement_map.lumps()[33].record_count() == 25,
                 "displacement-vertex lump metadata is wrong");
         require(displacement_mesh.vertices.size() == 25 && displacement_mesh.indices.size() == 96 &&
-                displacement_mesh.stats.triangles == 32 && displacement_mesh.stats.rendered_faces == 1,
+                displacement_mesh.stats.triangles == 32 && displacement_mesh.stats.rendered_faces == 1 &&
+                displacement_mesh.stats.displacement_faces == 1,
                 "BSP displacement grid was not tessellated");
         require(displacement_mesh.vertices[12].position == std::array<float, 3>{64, 64, 8} &&
                 displacement_mesh.vertices[12].uv == std::array<float, 2>{0.5F, 0.5F},

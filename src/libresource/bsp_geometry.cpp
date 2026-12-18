@@ -291,6 +291,7 @@ TriangleMesh build_triangle_mesh(const Map& map, std::optional<std::uint32_t> vi
                 }
             }
             mesh.faces.push_back({first_index, static_cast<std::uint32_t>(index_count), texinfo, material_index});
+            ++mesh.stats.displacement_faces;
             ++mesh.stats.rendered_faces;
             mesh.stats.triangles += static_cast<std::uint32_t>(triangle_count);
             continue;
