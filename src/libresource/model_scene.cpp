@@ -93,6 +93,25 @@ std::optional<std::string> find_vmt_diffuse_path(
     return find_vmt_diffuse_path(game_files, include->value, visited, depth + 1, no_texture_reason);
 }
 
+std::string find_vmt_shader_name(
+    filesystem::GameFileSystem& game_files, const std::string& vmt_path,
+    std::unordered_set<std::string>& visited, unsigned depth) {
+    if (depth > 16) throw std::runtime_error("VMT include nesting exceeds 16 levels");
+    const auto normalized_path = normalize_material_script_path(vmt_path);
+    if (!visited.insert(lower_ascii(normalized_path)).second)
+        throw std::runtime_error("cyclic VMT include: " + normalized_path);
+    const auto vmt_bytes = game_files.read(normalized_path);
+    if (!vmt_bytes) throw std::runtime_error("VMT is missing: " + normalized_path);
+    std::string source(vmt_bytes->begin(), vmt_bytes->end());
+    if (const auto nul = source.find('\0'); nul != std::string::npos) source.resize(nul);
+    const auto parsed = material::KeyValues::parse(source);
+    const auto shader = lower_ascii(parsed.shader_name());
+    if (shader != "patch") return shader;
+    const auto* include = parsed.find("include");
+    if (!include || include->is_object() || include->value.empty()) return shader;
+    return find_vmt_shader_name(game_files, include->value, visited, depth + 1);
+}
+
 std::optional<std::string> find_vmt_scalar_property(
     filesystem::GameFileSystem& game_files, const std::string& vmt_path, const std::string& property_name,
     std::unordered_set<std::string>& visited, unsigned depth) {
@@ -184,13 +203,16 @@ std::optional<texture::RgbaTexture> load_vmt_base_texture2(
 
 struct MaterialAlphaSettings {
     std::uint8_t test{};
-    float reference{0.5F};
+    float reference{};
 };
 
 MaterialAlphaSettings load_vmt_alpha_settings(
     filesystem::GameFileSystem& game_files, const std::string& vmt_path) {
     MaterialAlphaSettings settings;
     std::unordered_set<std::string> visited;
+    const auto shader = find_vmt_shader_name(game_files, vmt_path, visited, 0);
+    if (shader == "unlitgeneric") settings.reference = 0.7F;
+    visited.clear();
     if (const auto value = find_vmt_scalar_property(game_files, vmt_path, "$alphatest", visited, 0)) {
         const auto normalized = lower_ascii(*value);
         settings.test = normalized == "1" || normalized == "true" || normalized == "yes";
