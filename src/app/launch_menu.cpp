@@ -305,6 +305,12 @@ bool is_source_sample(const std::optional<std::vector<std::uint8_t>>& bytes) {
            (*bytes)[9] == 'A' && (*bytes)[10] == 'V' && (*bytes)[11] == 'E';
 }
 
+void play_back_sound(const std::array<std::optional<std::vector<std::uint8_t>>, 3>& sounds,
+                     libresource::audio::MenuAudio& audio) {
+    if (!sounds[2] || !audio.play_wave(*sounds[2]))
+        audio.play_cue(libresource::audio::MenuCue::back);
+}
+
 void clear_screen() {
     if (input_is_terminal()) std::cout << "\033[2J\033[H";
 }
@@ -350,7 +356,7 @@ void show_sound_test(const std::array<std::optional<std::vector<std::uint8_t>>, 
     for (;;) {
         const auto key = read_key();
         if (key == Key::quit || key == Key::back) {
-            audio.play_cue(libresource::audio::MenuCue::back);
+            play_back_sound(sounds, audio);
             return;
         }
         int sample_index = -1;
@@ -371,6 +377,7 @@ void show_sound_test(const std::array<std::optional<std::vector<std::uint8_t>>, 
 }
 
 void inspect_map(libresource::filesystem::GameFileSystem& files, const std::string& game_path,
+                 const std::array<std::optional<std::vector<std::uint8_t>>, 3>& sounds,
                  libresource::audio::MenuAudio& audio) {
     clear_screen();
     std::cout << "ОБЗОР КАРТЫ\n\nФайл: " << game_path << '\n';
@@ -404,7 +411,7 @@ void inspect_map(libresource::filesystem::GameFileSystem& files, const std::stri
         for (;;) {
             const auto key = read_key();
             if (key == Key::quit || key == Key::back || key == Key::enter) {
-                audio.play_cue(libresource::audio::MenuCue::back);
+                play_back_sound(sounds, audio);
                 return;
             }
             if (key != Key::export_obj) continue;
@@ -467,7 +474,7 @@ void show_map_browser(libresource::filesystem::GameFileSystem& files,
         std::cout << "\n↑/↓ — выбор   Enter — сведения о карте   Q/Esc — назад\n" << std::flush;
         const auto key = read_key();
         if (key == Key::quit || key == Key::back) {
-            audio.play_cue(libresource::audio::MenuCue::back);
+            play_back_sound(sounds, audio);
             return;
         }
         if (key == Key::up && selected > 0) {
@@ -481,7 +488,7 @@ void show_map_browser(libresource::filesystem::GameFileSystem& files,
         } else if (key == Key::enter) {
             if (sounds[1] && audio.play_wave(*sounds[1])) {}
             else audio.play_cue(libresource::audio::MenuCue::confirm);
-            inspect_map(files, maps[selected], audio);
+            inspect_map(files, maps[selected], sounds, audio);
         }
     }
 }
@@ -562,7 +569,7 @@ int launch_menu(const std::filesystem::path& requested_path) {
             continue;
         }
         if (key == Key::quit || key == Key::back) {
-            audio.play_cue(libresource::audio::MenuCue::back);
+            play_back_sound(sounds, audio);
             return 0;
         }
         if (key == Key::option1 || key == Key::option2 || key == Key::option3 || key == Key::option4 || key == Key::option5) {
