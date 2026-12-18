@@ -277,7 +277,9 @@ RgbaImage OffscreenRenderer::render(
     for (std::size_t i = 0; i < projected.size(); ++i) {
         const auto& point = projected[i];
         const float clip_x = static_cast<float>((point.x - center_x) * pixels_per_unit * 2.0 / width);
-        const float clip_y = static_cast<float>(-(point.y - center_y) * pixels_per_unit * 2.0 / height);
+        // Vulkan's positive-height viewport maps positive NDC Y toward the bottom.
+        // point.y is already camera-space screen-down (world Z projects negative).
+        const float clip_y = static_cast<float>((point.y - center_y) * pixels_per_unit * 2.0 / height);
         const float clip_z = static_cast<float>(0.05 + 0.9 * (max_depth - point.depth) / depth_span);
         const std::array<float, 3> vertex_light = apply_vertex_lighting
             ? mesh.vertices[i].light : std::array<float, 3>{1.0F, 1.0F, 1.0F};

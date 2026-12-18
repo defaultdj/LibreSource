@@ -3,6 +3,7 @@
 #include <SDL3/SDL.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <exception>
 #include <stdexcept>
@@ -43,21 +44,30 @@ int run_sdl_viewer(const std::string& title, InteractiveRender render_scene) {
     bool dragging = false;
     float last_mouse_x = 0.0F;
     float last_mouse_y = 0.0F;
+    auto last_camera_change = std::chrono::steady_clock::now() - std::chrono::milliseconds(250);
+    bool first_frame = true;
     int result = 0;
     while (result == 0) {
         SDL_Event event{};
         while (SDL_PollEvent(&event)) {
             if (event.type == SDL_EVENT_QUIT) result = 1;
-            else if (event.type == SDL_EVENT_WINDOW_RESIZED) dirty = true;
-            else if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat) {
+            else if (event.type == SDL_EVENT_WINDOW_RESIZED) {
+                dirty = true;
+                last_camera_change = std::chrono::steady_clock::now();
+            } else if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat) {
                 if (event.key.key == SDLK_ESCAPE || event.key.key == SDLK_Q) result = 1;
-                else if (event.key.key == SDLK_R) { camera = {}; dirty = true; }
+                else if (event.key.key == SDLK_R) {
+                    camera = {};
+                    dirty = true;
+                    last_camera_change = std::chrono::steady_clock::now();
+                }
             } else if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && event.button.button == SDL_BUTTON_LEFT) {
                 dragging = true;
                 last_mouse_x = event.button.x;
                 last_mouse_y = event.button.y;
             } else if (event.type == SDL_EVENT_MOUSE_BUTTON_UP && event.button.button == SDL_BUTTON_LEFT) {
                 dragging = false;
+                last_camera_change = std::chrono::steady_clock::now();
             } else if (event.type == SDL_EVENT_MOUSE_MOTION && dragging) {
                 const float dx = event.motion.x - last_mouse_x;
                 const float dy = event.motion.y - last_mouse_y;
@@ -66,13 +76,17 @@ int run_sdl_viewer(const std::string& title, InteractiveRender render_scene) {
                 camera.yaw_degrees += dx * 0.45F;
                 camera.elevation_degrees = std::clamp(camera.elevation_degrees + dy * 0.35F, 5.0F, 85.0F);
                 dirty = true;
+                last_camera_change = std::chrono::steady_clock::now();
             } else if (event.type == SDL_EVENT_MOUSE_WHEEL) {
                 camera.zoom = std::clamp(camera.zoom * std::exp(event.wheel.y * 0.12F), 0.1F, 12.0F);
                 dirty = true;
+                last_camera_change = std::chrono::steady_clock::now();
             }
         }
         if (result != 0) break;
-        if (dirty) {
+        const auto now = std::chrono::steady_clock::now();
+        const bool camera_settled = now - last_camera_change >= std::chrono::milliseconds(180);
+        if (dirty && !dragging && (first_frame || camera_settled)) {
             int width = 0, height = 0;
             if (!SDL_GetCurrentRenderOutputSize(session.renderer, &width, &height))
                 throw_sdl_error("SDL_GetCurrentRenderOutputSize");
@@ -98,8 +112,10 @@ int run_sdl_viewer(const std::string& title, InteractiveRender render_scene) {
             if (!SDL_RenderTexture(session.renderer, session.texture, nullptr, nullptr))
                 throw_sdl_error("SDL_RenderTexture");
             if (!SDL_RenderPresent(session.renderer)) throw_sdl_error("SDL_RenderPresent");
-            SDL_SetWindowTitle(session.window, (title + " — drag: orbit | wheel: zoom | R: reset | Esc: close").c_str());
+            SDL_SetWindowTitle(session.window,
+                (title + " — drag and release: orbit | wheel: zoom | R: reset | Esc: close").c_str());
             dirty = false;
+            first_frame = false;
         } else {
             SDL_Delay(8);
         }
