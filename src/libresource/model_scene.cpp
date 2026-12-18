@@ -13,6 +13,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <new>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -78,6 +79,30 @@ public:
     }
 private:
     std::unordered_map<std::string, material::KeyValues> documents_;
+};
+
+class VtfTextureCache {
+public:
+    const texture::RgbaTexture* find(const std::string& path, std::uint32_t max_dimension) const {
+        const auto found = textures_.find(cache_key(path, max_dimension));
+        return found == textures_.end() ? nullptr : &found->second;
+    }
+    void insert(const std::string& path, std::uint32_t max_dimension, const texture::RgbaTexture& image) {
+        constexpr std::size_t cache_budget = 32U * 1024U * 1024U;
+        if (image.pixels.size() > cache_budget - cached_bytes_) return;
+        try {
+            auto [found, inserted] = textures_.try_emplace(cache_key(path, max_dimension), image);
+            if (inserted) cached_bytes_ += found->second.pixels.size();
+        } catch (const std::bad_alloc&) {
+            // The cache is opportunistic; inability to retain a duplicate must not fail rendering.
+        }
+    }
+private:
+    static std::string cache_key(const std::string& path, std::uint32_t max_dimension) {
+        return lower_ascii(path) + "#mip-limit=" + std::to_string(max_dimension);
+    }
+    std::unordered_map<std::string, texture::RgbaTexture> textures_;
+    std::size_t cached_bytes_{};
 };
 
 std::optional<std::string> find_vmt_diffuse_path(
@@ -160,7 +185,7 @@ std::optional<std::string> find_vmt_secondary_texture_path(
 }
 
 std::optional<texture::RgbaTexture> load_vtf_texture_path(
-    filesystem::GameFileSystem& game_files, std::string base_texture,
+    filesystem::GameFileSystem& game_files, VtfTextureCache& cache, std::string base_texture,
     std::string* no_texture_reason, std::string* resolved_vtf_path,
     std::uint32_t max_decoded_dimension = 0) {
     std::replace(base_texture.begin(), base_texture.end(), '\\', '/');
@@ -176,13 +201,17 @@ std::optional<texture::RgbaTexture> load_vtf_texture_path(
     if (lowercase.ends_with(".vtf")) base_texture.resize(base_texture.size() - 4);
     const auto vtf_path = "materials/" + base_texture + ".vtf";
     if (resolved_vtf_path) *resolved_vtf_path = vtf_path;
+    if (const auto* cached = cache.find(vtf_path, max_decoded_dimension)) return *cached;
     const auto vtf_bytes = game_files.read(vtf_path);
     if (!vtf_bytes) throw std::runtime_error("VTF is missing: " + vtf_path);
-    return texture::decode_vtf(*vtf_bytes, max_decoded_dimension);
+    auto decoded = texture::decode_vtf(*vtf_bytes, max_decoded_dimension);
+    cache.insert(vtf_path, max_decoded_dimension, decoded);
+    return decoded;
 }
 
 std::optional<texture::RgbaTexture> load_vmt_base_texture(
-    filesystem::GameFileSystem& game_files, VmtDocumentCache& cache, const std::string& vmt_path,
+    filesystem::GameFileSystem& game_files, VmtDocumentCache& cache, VtfTextureCache& texture_cache,
+    const std::string& vmt_path,
     std::string* no_texture_reason = nullptr, std::string* resolved_vtf_path = nullptr,
     std::uint32_t max_decoded_dimension = 0) {
     std::unordered_set<std::string> visited;
@@ -192,17 +221,18 @@ std::optional<texture::RgbaTexture> load_vmt_base_texture(
             *no_texture_reason = "VMT/Patch chain has no base texture";
         return std::nullopt;
     }
-    return load_vtf_texture_path(game_files, *base_texture_path, no_texture_reason,
+    return load_vtf_texture_path(game_files, texture_cache, *base_texture_path, no_texture_reason,
                                  resolved_vtf_path, max_decoded_dimension);
 }
 
 std::optional<texture::RgbaTexture> load_vmt_base_texture2(
-    filesystem::GameFileSystem& game_files, VmtDocumentCache& cache, const std::string& vmt_path,
+    filesystem::GameFileSystem& game_files, VmtDocumentCache& cache, VtfTextureCache& texture_cache,
+    const std::string& vmt_path,
     std::string* resolved_vtf_path = nullptr, std::uint32_t max_decoded_dimension = 0) {
     std::unordered_set<std::string> visited;
     const auto base_texture_path = find_vmt_secondary_texture_path(game_files, cache, vmt_path, visited, 0);
     if (!base_texture_path) return std::nullopt;
-    return load_vtf_texture_path(game_files, *base_texture_path, nullptr,
+    return load_vtf_texture_path(game_files, texture_cache, *base_texture_path, nullptr,
                                  resolved_vtf_path, max_decoded_dimension);
 }
 
@@ -461,6 +491,7 @@ SceneMaterialTextures load_scene_material_texture_sets(
     std::vector<std::string> untextured_details;
     std::vector<std::pair<std::size_t, std::string>> textured_details;
     VmtDocumentCache vmt_cache;
+    VtfTextureCache texture_cache;
     for (std::size_t material_index = 0; material_index < scene.materials.size(); ++material_index) {
         if (progress) progress(material_index + 1, scene.materials.size());
         const auto& material_slot = scene.materials[material_index];
@@ -490,7 +521,7 @@ SceneMaterialTextures load_scene_material_texture_sets(
             std::string no_texture_reason;
             std::string resolved_vtf_path;
             constexpr std::uint32_t preview_texture_max_dimension = 1024;
-            auto image = load_vmt_base_texture(game_files, vmt_cache, material_slot.vmt_path,
+            auto image = load_vmt_base_texture(game_files, vmt_cache, texture_cache, material_slot.vmt_path,
                                                &no_texture_reason, &resolved_vtf_path,
                                                preview_texture_max_dimension);
             if (image) {
@@ -499,7 +530,7 @@ SceneMaterialTextures load_scene_material_texture_sets(
                 std::string resolved_secondary_path;
                 std::optional<texture::RgbaTexture> secondary;
                 try {
-                    secondary = load_vmt_base_texture2(game_files, vmt_cache, material_slot.vmt_path,
+                    secondary = load_vmt_base_texture2(game_files, vmt_cache, texture_cache, material_slot.vmt_path,
                                                        &resolved_secondary_path, preview_texture_max_dimension);
                 } catch (const std::exception& error) {
                     std::cerr << "warning: " << material_slot.name << " secondary texture: "
@@ -574,9 +605,10 @@ std::size_t export_textured_scene_obj(const bsp::TriangleMesh& world, const std:
     std::unordered_map<std::string, std::string> diffuse_texture_files;
     std::size_t texture_index = 0;
     VmtDocumentCache vmt_cache;
+    VtfTextureCache texture_cache;
     for (const auto& vmt_path : material_paths) {
         try {
-            const auto image = load_vmt_base_texture(game_files, vmt_cache, vmt_path);
+            const auto image = load_vmt_base_texture(game_files, vmt_cache, texture_cache, vmt_path);
             if (!image) continue;
             std::filesystem::create_directories(texture_directory);
             const auto filename = "texture_" + std::to_string(texture_index++) + ".ppm";
