@@ -33,6 +33,7 @@ public:
                                    std::span<const std::optional<texture::RgbaTexture>> secondary_textures,
                                    std::span<const std::uint8_t> alpha_test,
                                    std::span<const float> alpha_test_reference,
+                                   std::span<const std::uint8_t> translucent,
                                    std::uint32_t width, std::uint32_t height,
                                    bool apply_vertex_lighting = true,
                                    float view_yaw_degrees = 45.0F) const;

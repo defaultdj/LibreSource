@@ -167,6 +167,8 @@ int main() {
       vmt << R"(Patch { "include" "materials/models/test/red.vmt" "replace" { "$alphatest" "1" "$alphatestreference" "0.3" } })"; }
     { std::ofstream vmt(dir / "materials/models/test/alpha_test_unlit.vmt");
       vmt << R"(UnlitGeneric { "$basetexture" "models/test/red" "$alphatest" "1" })"; }
+    { std::ofstream vmt(dir / "materials/models/test/translucent.vmt");
+      vmt << R"(LightmappedGeneric { "$basetexture" "models/test/red" "$translucent" "1" })"; }
     auto render_mesh = empty_world;
     libresource::model::append_placed_models(render_mesh, {placed});
     const auto render_textures = libresource::model::load_scene_material_textures(render_mesh, game_files);
@@ -191,6 +193,10 @@ int main() {
         libresource::model::load_scene_material_texture_sets(alpha_test_unlit_mesh, game_files);
     assert(alpha_test_unlit_textures.alpha_test == std::vector<std::uint8_t>{1} &&
            alpha_test_unlit_textures.alpha_test_reference == std::vector<float>{0.7F});
+    libresource::bsp::TriangleMesh translucent_mesh;
+    translucent_mesh.materials.push_back({"translucent", "materials/models/test/translucent.vmt"});
+    const auto translucent_textures = libresource::model::load_scene_material_texture_sets(translucent_mesh, game_files);
+    assert(translucent_textures.translucent == std::vector<std::uint8_t>{1});
     { std::ofstream vmt(dir / "materials/models/test/no_diffuse.vmt");
       vmt << R"(LightmappedGeneric { "$surfaceprop" "concrete" })"; }
     { std::ofstream vmt(dir / "materials/models/test/render_target.vmt");

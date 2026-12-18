@@ -8,6 +8,7 @@ layout(location = 0) out vec4 outColor;
 layout(push_constant) uniform MaterialSettings {
     float alphaTestEnabled;
     float alphaTestReference;
+    float translucentEnabled;
 } materialSettings;
 void main() {
     vec4 base = texture(baseTexture, textureUv);
@@ -22,5 +23,6 @@ void main() {
     float outputAlpha = mix(base2.a, base.a, alpha);
     if (materialSettings.alphaTestEnabled > 0.5 && outputAlpha < materialSettings.alphaTestReference)
         discard;
-    outColor = vec4(pow(lit, vec3(1.0 / 2.2)), outputAlpha);
+    float fragmentAlpha = materialSettings.translucentEnabled > 0.5 ? outputAlpha : 1.0;
+    outColor = vec4(pow(lit, vec3(1.0 / 2.2)), fragmentAlpha);
 }

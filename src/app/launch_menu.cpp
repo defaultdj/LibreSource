@@ -313,9 +313,9 @@ void render_map_preview(const libresource::bsp::Map& map,
     std::array<libresource::render::RgbaImage, 4> views;
     for (std::size_t i = 0; i < views.size(); ++i)
         views[i] = renderer.render(mesh, textures.base, textures.secondary, textures.alpha_test,
-                                 textures.alpha_test_reference, width, height, true, yaws[i]);
+                                 textures.alpha_test_reference, textures.translucent, width, height, true, yaws[i]);
     const auto albedo_image = renderer.render(mesh, textures.base, textures.secondary, textures.alpha_test,
-                                                 textures.alpha_test_reference, width, height, false, yaws[0]);
+                                                 textures.alpha_test_reference, textures.translucent, width, height, false, yaws[0]);
     const auto view_sheet = compose_four_views(views);
     auto albedo_path = output_path;
     albedo_path.replace_filename(output_path.stem().string() + "_albedo" + output_path.extension().string());

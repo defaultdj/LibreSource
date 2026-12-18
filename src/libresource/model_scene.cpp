@@ -201,21 +201,27 @@ std::optional<texture::RgbaTexture> load_vmt_base_texture2(
     return load_vtf_texture_path(game_files, *base_texture_path, nullptr, resolved_vtf_path);
 }
 
-struct MaterialAlphaSettings {
-    std::uint8_t test{};
-    float reference{};
+struct MaterialRenderSettings {
+    std::uint8_t alpha_test{};
+    float alpha_test_reference{};
+    std::uint8_t translucent{};
 };
 
-MaterialAlphaSettings load_vmt_alpha_settings(
+MaterialRenderSettings load_vmt_render_settings(
     filesystem::GameFileSystem& game_files, const std::string& vmt_path) {
-    MaterialAlphaSettings settings;
+    MaterialRenderSettings settings;
     std::unordered_set<std::string> visited;
     const auto shader = find_vmt_shader_name(game_files, vmt_path, visited, 0);
-    if (shader == "unlitgeneric") settings.reference = 0.7F;
+    if (shader == "unlitgeneric") settings.alpha_test_reference = 0.7F;
     visited.clear();
     if (const auto value = find_vmt_scalar_property(game_files, vmt_path, "$alphatest", visited, 0)) {
         const auto normalized = lower_ascii(*value);
-        settings.test = normalized == "1" || normalized == "true" || normalized == "yes";
+        settings.alpha_test = normalized == "1" || normalized == "true" || normalized == "yes";
+    }
+    visited.clear();
+    if (const auto value = find_vmt_scalar_property(game_files, vmt_path, "$translucent", visited, 0)) {
+        const auto normalized = lower_ascii(*value);
+        settings.translucent = normalized == "1" || normalized == "true" || normalized == "yes";
     }
     visited.clear();
     if (const auto value = find_vmt_scalar_property(game_files, vmt_path, "$alphatestreference", visited, 0)) {
@@ -223,7 +229,7 @@ MaterialAlphaSettings load_vmt_alpha_settings(
         const float reference = std::stof(*value, &parsed_chars);
         if (parsed_chars != value->size() || !std::isfinite(reference) || reference < 0.0F || reference > 1.0F)
             throw std::runtime_error("VMT $alphatestreference must be between 0 and 1");
-        settings.reference = reference;
+        settings.alpha_test_reference = reference;
     }
     return settings;
 }
@@ -432,11 +438,13 @@ SceneMaterialTextures load_scene_material_texture_sets(
     result.secondary.reserve(scene.materials.size());
     result.alpha_test.reserve(scene.materials.size());
     result.alpha_test_reference.reserve(scene.materials.size());
+    result.translucent.reserve(scene.materials.size());
     std::size_t textured_count = 0;
     std::size_t untextured_count = 0;
     std::size_t decode_fallback_count = 0;
     std::size_t secondary_texture_count = 0;
     std::size_t alpha_test_count = 0;
+    std::size_t translucent_count = 0;
     std::vector<std::size_t> face_counts(scene.materials.size(), 0);
     std::vector<std::size_t> triangle_counts(scene.materials.size(), 0);
     for (const auto& face : scene.faces) {
@@ -450,17 +458,19 @@ SceneMaterialTextures load_scene_material_texture_sets(
         const auto& material_slot = scene.materials[material_index];
         const auto usage = " [" + std::to_string(face_counts[material_index]) + " faces, " +
             std::to_string(triangle_counts[material_index]) + " triangles]";
-        MaterialAlphaSettings alpha_settings;
+        MaterialRenderSettings render_settings;
         if (!material_slot.vmt_path.empty()) {
-            try { alpha_settings = load_vmt_alpha_settings(game_files, material_slot.vmt_path); }
+            try { render_settings = load_vmt_render_settings(game_files, material_slot.vmt_path); }
             catch (const std::exception& error) {
                 std::cerr << "warning: " << material_slot.name << " alpha-test settings: " << error.what()
                           << " (using opaque fallback)\n";
             }
         }
-        result.alpha_test.push_back(alpha_settings.test);
-        result.alpha_test_reference.push_back(alpha_settings.reference);
-        if (alpha_settings.test) ++alpha_test_count;
+        result.alpha_test.push_back(render_settings.alpha_test);
+        result.alpha_test_reference.push_back(render_settings.alpha_test_reference);
+        result.translucent.push_back(render_settings.translucent);
+        if (render_settings.alpha_test) ++alpha_test_count;
+        if (render_settings.translucent) ++translucent_count;
         if (material_slot.vmt_path.empty()) {
             images.push_back(texture::RgbaTexture{1, 1, 0, {255, 255, 255, 255}});
             result.secondary.push_back(std::nullopt);
@@ -489,12 +499,13 @@ SceneMaterialTextures load_scene_material_texture_sets(
                 if (has_vertex_blend) ++secondary_texture_count;
                 result.secondary.push_back(std::move(secondary));
                 if (triangle_counts[material_index] != 0) {
-                    const auto alpha_test_description = alpha_settings.test
-                        ? " [alpha test, reference " + std::to_string(alpha_settings.reference) + "]" : std::string{};
+                    const auto alpha_test_description = render_settings.alpha_test
+                        ? " [alpha test, reference " + std::to_string(render_settings.alpha_test_reference) + "]" : std::string{};
+                    const auto translucent_description = render_settings.translucent ? " [translucent]" : std::string{};
                     textured_details.emplace_back(triangle_counts[material_index], material_slot.name +
                         " -> " + resolved_vtf_path +
                         (has_vertex_blend ? " + " + resolved_secondary_path : std::string{}) +
-                        alpha_test_description + usage);
+                        alpha_test_description + translucent_description + usage);
                 }
             } else {
                 images.push_back(texture::RgbaTexture{1, 1, 0, {255, 255, 255, 255}});
@@ -514,7 +525,8 @@ SceneMaterialTextures load_scene_material_texture_sets(
               << " (white/vertex-light fallback), " << decode_fallback_count
               << " used magenta fallback; " << secondary_texture_count
               << " materials have $basetexture2 for vertex blending; " << alpha_test_count
-              << " materials enable alpha-test cutouts\n";
+              << " materials enable alpha-test cutouts; " << translucent_count
+              << " materials are translucent\n";
     std::stable_sort(textured_details.begin(), textured_details.end(),
                      [](const auto& lhs, const auto& rhs) { return lhs.first > rhs.first; });
     constexpr std::size_t max_texture_details = 12;

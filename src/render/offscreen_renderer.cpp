@@ -33,6 +33,7 @@ struct Resources {
     ~Resources() {
         if (framebuffer) vkDestroyFramebuffer(device, framebuffer, nullptr);
         if (pipeline) vkDestroyPipeline(device, pipeline, nullptr);
+        if (translucent_pipeline) vkDestroyPipeline(device, translucent_pipeline, nullptr);
         if (pipeline_layout) vkDestroyPipelineLayout(device, pipeline_layout, nullptr);
         if (descriptor_pool) vkDestroyDescriptorPool(device, descriptor_pool, nullptr);
         if (descriptor_layout) vkDestroyDescriptorSetLayout(device, descriptor_layout, nullptr);
@@ -65,6 +66,7 @@ struct Resources {
     VkRenderPass render_pass{VK_NULL_HANDLE};
     VkPipelineLayout pipeline_layout{VK_NULL_HANDLE};
     VkPipeline pipeline{VK_NULL_HANDLE};
+    VkPipeline translucent_pipeline{VK_NULL_HANDLE};
     VkFramebuffer framebuffer{VK_NULL_HANDLE};
     VkCommandPool command_pool{VK_NULL_HANDLE};
     VkDescriptorSetLayout descriptor_layout{VK_NULL_HANDLE};
@@ -166,20 +168,21 @@ VkShaderModule shader_module(VkDevice device, const std::string& path) {
 
 struct ScreenPoint { double x, y, depth; };
 struct GpuVertex { std::array<float, 3> position; std::array<float, 2> uv; std::array<float, 3> light; float blend_alpha; };
-struct MaterialPushConstants { float alpha_test_enabled; float alpha_test_reference; };
+struct MaterialPushConstants { float alpha_test_enabled; float alpha_test_reference; float translucent_enabled; };
 } // namespace
 
 RgbaImage OffscreenRenderer::render(const bsp::TriangleMesh& mesh, std::span<const texture::RgbaTexture> textures,
                                     std::uint32_t width, std::uint32_t height,
                                     bool apply_vertex_lighting, float view_yaw_degrees) const {
-    return render(mesh, textures, {}, {}, {}, width, height, apply_vertex_lighting, view_yaw_degrees);
+    return render(mesh, textures, {}, {}, {}, {}, width, height, apply_vertex_lighting, view_yaw_degrees);
 }
 
 RgbaImage OffscreenRenderer::render(
     const bsp::TriangleMesh& mesh, std::span<const texture::RgbaTexture> textures,
     std::span<const std::optional<texture::RgbaTexture>> secondary_textures,
     std::span<const std::uint8_t> alpha_test, std::span<const float> alpha_test_reference,
-    std::uint32_t width, std::uint32_t height, bool apply_vertex_lighting,
+    std::span<const std::uint8_t> translucent, std::uint32_t width, std::uint32_t height,
+    bool apply_vertex_lighting,
     float view_yaw_degrees) const {
     if (width == 0 || height == 0 || width > 4096 || height > 4096)
         throw std::runtime_error("render dimensions must be between 1 and 4096 pixels");
@@ -207,6 +210,8 @@ RgbaImage OffscreenRenderer::render(
         throw std::runtime_error("alpha-test settings must match the base-texture slot count");
     if (!alpha_test_reference.empty() && alpha_test_reference.size() != active_textures.size())
         throw std::runtime_error("alpha-test references must match the base-texture slot count");
+    if (!translucent.empty() && translucent.size() != active_textures.size())
+        throw std::runtime_error("translucency settings must match the base-texture slot count");
     for (const float reference : alpha_test_reference)
         if (!std::isfinite(reference) || reference < 0.0F || reference > 1.0F)
             throw std::runtime_error("alpha-test reference must be a finite value between 0 and 1");
@@ -525,9 +530,20 @@ RgbaImage OffscreenRenderer::render(
     pipeline_info.renderPass = resources.render_pass;
     pipeline_info.subpass = 0;
     const auto pipeline_result = vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipeline_info, nullptr, &resources.pipeline);
+    depth_state.depthWriteEnable = VK_FALSE;
+    blend_attachment.blendEnable = VK_TRUE;
+    blend_attachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+    blend_attachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    blend_attachment.colorBlendOp = VK_BLEND_OP_ADD;
+    blend_attachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    blend_attachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    blend_attachment.alphaBlendOp = VK_BLEND_OP_ADD;
+    const auto translucent_pipeline_result = vkCreateGraphicsPipelines(
+        device, VK_NULL_HANDLE, 1, &pipeline_info, nullptr, &resources.translucent_pipeline);
     vkDestroyShaderModule(device, vertex_shader, nullptr);
     vkDestroyShaderModule(device, fragment_shader, nullptr);
-    check(pipeline_result, "vkCreateGraphicsPipelines");
+    check(pipeline_result, "vkCreateGraphicsPipelines(opaque)");
+    check(translucent_pipeline_result, "vkCreateGraphicsPipelines(translucent)");
 
     const std::array<VkImageView, 2> views{resources.color.view, resources.depth.view};
     VkFramebufferCreateInfo framebuffer_info{};
@@ -630,21 +646,58 @@ RgbaImage OffscreenRenderer::render(
     render_begin.clearValueCount = static_cast<std::uint32_t>(clear.size());
     render_begin.pClearValues = clear.data();
     vkCmdBeginRenderPass(command, &render_begin, VK_SUBPASS_CONTENTS_INLINE);
-    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, resources.pipeline);
     const VkDeviceSize vertex_offset = 0;
     vkCmdBindVertexBuffers(command, 0, 1, &resources.vertex_buffer.handle, &vertex_offset);
     vkCmdBindIndexBuffer(command, resources.index_buffer.handle, 0, VK_INDEX_TYPE_UINT32);
-    for (const auto& face : mesh.faces) {
-        if (face.index_count == 0) continue;
-        const auto material_index = face.material_index < resources.descriptor_sets.size() ? face.material_index : 0U;
+    const auto material_for_face = [&](const bsp::FaceRange& face) {
+        return face.material_index < resources.descriptor_sets.size() ? face.material_index : 0U;
+    };
+    const auto face_is_translucent = [&](const bsp::FaceRange& face) {
+        const auto material_index = material_for_face(face);
+        return !translucent.empty() && translucent[material_index] != 0 &&
+               (alpha_test.empty() || alpha_test[material_index] == 0);
+    };
+    const auto draw_face = [&](const bsp::FaceRange& face, bool is_translucent) {
+        const auto material_index = material_for_face(face);
         vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, resources.pipeline_layout,
                                 0, 1, &resources.descriptor_sets[material_index], 0, nullptr);
         const float alpha_test_enabled = !alpha_test.empty() && alpha_test[material_index] != 0 ? 1.0F : 0.0F;
-        const float alpha_reference = alpha_test_reference.empty() ? 0.5F : alpha_test_reference[material_index];
-        const MaterialPushConstants material_settings{alpha_test_enabled, alpha_reference};
+        const float alpha_reference = alpha_test_reference.empty() ? 0.0F : alpha_test_reference[material_index];
+        const MaterialPushConstants material_settings{alpha_test_enabled, alpha_reference,
+                                                       is_translucent ? 1.0F : 0.0F};
         vkCmdPushConstants(command, resources.pipeline_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                            sizeof(material_settings), &material_settings);
         vkCmdDrawIndexed(command, face.index_count, 1, face.first_index, 0, 0);
+    };
+    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, resources.pipeline);
+    for (const auto& face : mesh.faces) {
+        if (face.index_count == 0 || face_is_translucent(face)) continue;
+        if (static_cast<std::uint64_t>(face.first_index) + face.index_count > mesh.indices.size())
+            throw std::runtime_error("face draw range exceeds mesh index buffer");
+        draw_face(face, false);
+    }
+    std::vector<std::pair<double, std::size_t>> translucent_faces;
+    for (std::size_t face_index = 0; face_index < mesh.faces.size(); ++face_index) {
+        const auto& face = mesh.faces[face_index];
+        if (face.index_count == 0 || !face_is_translucent(face)) continue;
+        if (static_cast<std::uint64_t>(face.first_index) + face.index_count > mesh.indices.size())
+            throw std::runtime_error("translucent face draw range exceeds mesh index buffer");
+        double center_depth = 0.0;
+        for (std::uint32_t index = 0; index < face.index_count; ++index) {
+            const auto vertex_index = mesh.indices[face.first_index + index];
+            center_depth += projected[vertex_index].depth;
+        }
+        center_depth /= static_cast<double>(face.index_count);
+        translucent_faces.emplace_back(center_depth, face_index);
+    }
+    std::stable_sort(translucent_faces.begin(), translucent_faces.end(),
+                     [](const auto& lhs, const auto& rhs) { return lhs.first < rhs.first; });
+    if (!translucent_faces.empty()) {
+        vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, resources.translucent_pipeline);
+        for (const auto& [depth, face_index] : translucent_faces) {
+            (void)depth;
+            draw_face(mesh.faces[face_index], true);
+        }
     }
     vkCmdEndRenderPass(command);
     VkBufferImageCopy copy{};

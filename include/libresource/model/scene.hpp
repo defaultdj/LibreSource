@@ -42,6 +42,7 @@ struct SceneMaterialTextures {
     std::vector<std::optional<texture::RgbaTexture>> secondary;
     std::vector<std::uint8_t> alpha_test;
     std::vector<float> alpha_test_reference;
+    std::vector<std::uint8_t> translucent;
 };
 
 // Loads diffuse maps, optional $basetexture2 maps, and basic VMT alpha-test settings.
