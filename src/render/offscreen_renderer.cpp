@@ -34,6 +34,21 @@ struct DrawRange {
     std::uint32_t source_first_index{};
 };
 
+struct SharedGeometry {
+    explicit SharedGeometry(VkDevice d) : device(d) {}
+    ~SharedGeometry() {
+        if (index_buffer.handle) vkDestroyBuffer(device, index_buffer.handle, nullptr);
+        if (index_buffer.memory) vkFreeMemory(device, index_buffer.memory, nullptr);
+        if (vertex_buffer.handle) vkDestroyBuffer(device, vertex_buffer.handle, nullptr);
+        if (vertex_buffer.memory) vkFreeMemory(device, vertex_buffer.memory, nullptr);
+    }
+    VkDevice device;
+    Buffer vertex_buffer, index_buffer;
+    bool initialized{};
+    std::vector<DrawRange> opaque_batches;
+    std::vector<DrawRange> translucent_faces;
+};
+
 struct Resources {
     explicit Resources(VkDevice d) : device(d) {}
     ~Resources() {
@@ -59,8 +74,6 @@ struct Resources {
         for (auto& texture : secondary_textures) if (texture.memory) vkFreeMemory(device, texture.memory, nullptr);
         for (auto& staging : texture_staging) destroy_buffer(staging);
         for (auto& staging : secondary_texture_staging) destroy_buffer(staging);
-        destroy_buffer(index_buffer);
-        destroy_buffer(vertex_buffer);
         destroy_buffer(readback_buffer);
         if (command_pool) vkDestroyCommandPool(device, command_pool, nullptr);
     }
@@ -81,14 +94,13 @@ struct Resources {
     VkDescriptorSetLayout descriptor_layout{VK_NULL_HANDLE};
     VkDescriptorPool descriptor_pool{VK_NULL_HANDLE};
     VkSampler sampler{VK_NULL_HANDLE};
-    Buffer vertex_buffer, index_buffer, readback_buffer;
+    Buffer readback_buffer;
+    std::shared_ptr<SharedGeometry> geometry;
     std::vector<Buffer> texture_staging;
     std::vector<Buffer> secondary_texture_staging;
     std::vector<Image> textures;
     std::vector<Image> secondary_textures;
     std::vector<VkDescriptorSet> descriptor_sets;
-    std::vector<DrawRange> opaque_batches;
-    std::vector<DrawRange> translucent_faces;
     Image color, depth;
 };
 
@@ -229,6 +241,8 @@ struct OffscreenRenderer::InteractiveCache {
         std::unique_ptr<Resources> resources;
     };
     std::array<Slot, 2> slots;
+    Key shared_geometry_key;
+    std::shared_ptr<SharedGeometry> shared_geometry;
     const bsp::TriangleMesh* bounds_mesh{};
     std::size_t bounds_vertex_count{};
     const bsp::TriangleMesh* validated_mesh{};
@@ -464,9 +478,29 @@ RgbaImage OffscreenRenderer::render_impl(
         resources_ptr = active_slot->resources.get();
     }
     auto& resources = *resources_ptr;
-    const VkDeviceSize vertex_bytes = mesh.vertices.size() * sizeof(GpuVertex);
-    std::vector<std::uint32_t> render_indices;
+    bool create_geometry = create_resources;
     if (create_resources) {
+        if (reuse_resources) {
+            auto geometry_key = active_slot->key;
+            geometry_key.width = 0;
+            geometry_key.height = 0;
+            if (interactive_cache_->shared_geometry && interactive_cache_->shared_geometry->initialized &&
+                interactive_cache_->shared_geometry_key == geometry_key) {
+                resources.geometry = interactive_cache_->shared_geometry;
+                create_geometry = false;
+            } else {
+                resources.geometry = std::make_shared<SharedGeometry>(device);
+                interactive_cache_->shared_geometry_key = geometry_key;
+                interactive_cache_->shared_geometry = resources.geometry;
+            }
+        } else {
+            resources.geometry = std::make_shared<SharedGeometry>(device);
+        }
+    }
+    if (!resources.geometry) throw std::runtime_error("renderer scene geometry cache is unavailable");
+    auto& geometry = *resources.geometry;
+    std::vector<std::uint32_t> render_indices;
+    if (create_geometry) {
         std::vector<std::vector<std::uint32_t>> opaque_indices(active_textures.size());
         std::vector<DrawRange> pending_translucent;
         for (const auto& face : mesh.faces) {
@@ -485,8 +519,8 @@ RgbaImage OffscreenRenderer::render_impl(
             }
         }
 
-        resources.opaque_batches.clear();
-        resources.translucent_faces.clear();
+        geometry.opaque_batches.clear();
+        geometry.translucent_faces.clear();
         std::uint64_t output_index_count = 0;
         for (std::size_t material_index = 0; material_index < opaque_indices.size(); ++material_index) {
             auto& indices = opaque_indices[material_index];
@@ -496,7 +530,7 @@ RgbaImage OffscreenRenderer::render_impl(
             const auto first_index = static_cast<std::uint32_t>(output_index_count);
             const auto index_count = static_cast<std::uint32_t>(indices.size());
             render_indices.insert(render_indices.end(), indices.begin(), indices.end());
-            resources.opaque_batches.push_back({first_index, index_count, static_cast<std::uint32_t>(material_index), 0});
+            geometry.opaque_batches.push_back({first_index, index_count, static_cast<std::uint32_t>(material_index), 0});
             output_index_count += indices.size();
         }
         for (auto face : pending_translucent) {
@@ -506,35 +540,38 @@ RgbaImage OffscreenRenderer::render_impl(
             render_indices.insert(render_indices.end(),
                 mesh.indices.begin() + face.source_first_index,
                 mesh.indices.begin() + static_cast<std::ptrdiff_t>(face.source_first_index + face.index_count));
-            resources.translucent_faces.push_back(face);
+            geometry.translucent_faces.push_back(face);
             output_index_count += face.index_count;
         }
         if (render_indices.empty()) render_indices = mesh.indices;
     }
-    const VkDeviceSize index_bytes = render_indices.empty()
-        ? sizeof(std::uint32_t) : render_indices.size() * sizeof(std::uint32_t);
     const VkDeviceSize image_bytes = pixel_count * 4;
     constexpr auto host_memory = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     void* mapped = nullptr;
-    if (create_resources) {
-        create_buffer(device, physical, vertex_bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host_memory, resources.vertex_buffer);
-        create_buffer(device, physical, index_bytes, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, host_memory, resources.index_buffer);
+    if (create_resources)
         create_buffer(device, physical, image_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host_memory, resources.readback_buffer);
-        check(vkMapMemory(device, resources.vertex_buffer.memory, 0, vertex_bytes, 0, &mapped), "vkMapMemory(vertices)");
+    if (create_geometry) {
+        const VkDeviceSize vertex_bytes = mesh.vertices.size() * sizeof(GpuVertex);
+        const VkDeviceSize index_bytes = render_indices.empty()
+            ? sizeof(std::uint32_t) : render_indices.size() * sizeof(std::uint32_t);
+        create_buffer(device, physical, vertex_bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host_memory, geometry.vertex_buffer);
+        create_buffer(device, physical, index_bytes, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, host_memory, geometry.index_buffer);
+        check(vkMapMemory(device, geometry.vertex_buffer.memory, 0, vertex_bytes, 0, &mapped), "vkMapMemory(vertices)");
         auto* gpu_vertices = static_cast<GpuVertex*>(mapped);
         for (std::size_t i = 0; i < mesh.vertices.size(); ++i) {
             const auto& vertex = mesh.vertices[i];
             const auto light = apply_vertex_lighting ? vertex.light : std::array<float, 3>{1.0F, 1.0F, 1.0F};
             gpu_vertices[i] = {vertex.position, vertex.uv, light, std::clamp(vertex.blend_alpha, 0.0F, 1.0F)};
         }
-        vkUnmapMemory(device, resources.vertex_buffer.memory);
-        check(vkMapMemory(device, resources.index_buffer.memory, 0, index_bytes, 0, &mapped), "vkMapMemory(indices)");
+        vkUnmapMemory(device, geometry.vertex_buffer.memory);
+        check(vkMapMemory(device, geometry.index_buffer.memory, 0, index_bytes, 0, &mapped), "vkMapMemory(indices)");
         if (!render_indices.empty()) {
             std::memcpy(mapped, render_indices.data(), render_indices.size() * sizeof(std::uint32_t));
         } else {
             *static_cast<std::uint32_t*>(mapped) = 0;
         }
-        vkUnmapMemory(device, resources.index_buffer.memory);
+        vkUnmapMemory(device, geometry.index_buffer.memory);
+        geometry.initialized = true;
     }
 
     if (create_resources) {
@@ -906,8 +943,8 @@ RgbaImage OffscreenRenderer::render_impl(
     vkCmdPushConstants(command, resources.pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT, 0,
                        sizeof(camera_push), &camera_push);
     const VkDeviceSize vertex_offset = 0;
-    vkCmdBindVertexBuffers(command, 0, 1, &resources.vertex_buffer.handle, &vertex_offset);
-    vkCmdBindIndexBuffer(command, resources.index_buffer.handle, 0, VK_INDEX_TYPE_UINT32);
+    vkCmdBindVertexBuffers(command, 0, 1, &geometry.vertex_buffer.handle, &vertex_offset);
+    vkCmdBindIndexBuffer(command, geometry.index_buffer.handle, 0, VK_INDEX_TYPE_UINT32);
     const auto depth_for_vertex = [&](std::uint32_t vertex_index) {
         const auto& position = mesh.vertices[vertex_index].position;
         const double horizontal_depth = cos_yaw * position[0] + sin_yaw * position[1];
@@ -926,13 +963,13 @@ RgbaImage OffscreenRenderer::render_impl(
         vkCmdDrawIndexed(command, range.index_count, 1, range.first_index, 0, 0);
     };
     vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, resources.pipeline);
-    for (const auto& batch : resources.opaque_batches) draw_range(batch, false);
+    for (const auto& batch : geometry.opaque_batches) draw_range(batch, false);
 
     thread_local std::vector<std::pair<double, std::size_t>> sorted_translucent_faces;
     sorted_translucent_faces.clear();
-    sorted_translucent_faces.reserve(resources.translucent_faces.size());
-    for (std::size_t face_index = 0; face_index < resources.translucent_faces.size(); ++face_index) {
-        const auto& face = resources.translucent_faces[face_index];
+    sorted_translucent_faces.reserve(geometry.translucent_faces.size());
+    for (std::size_t face_index = 0; face_index < geometry.translucent_faces.size(); ++face_index) {
+        const auto& face = geometry.translucent_faces[face_index];
         double center_depth = 0.0;
         for (std::uint32_t index = 0; index < face.index_count; ++index) {
             const auto vertex_index = mesh.indices[face.source_first_index + index];
@@ -947,7 +984,7 @@ RgbaImage OffscreenRenderer::render_impl(
         vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, resources.translucent_pipeline);
         for (const auto& [depth, face_index] : sorted_translucent_faces) {
             (void)depth;
-            draw_range(resources.translucent_faces[face_index], true);
+            draw_range(geometry.translucent_faces[face_index], true);
         }
     }
     vkCmdEndRenderPass(command);
