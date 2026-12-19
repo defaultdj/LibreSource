@@ -104,7 +104,7 @@ else()
     set_source_files_properties(src/audio/miniaudio_impl.cpp PROPERTIES COMPILE_OPTIONS "-w")
 endif()
 
-add_executable(libresource src/main.cpp src/app/launch_menu.cpp)
+add_executable(libresource src/main.cpp src/app/launch_menu.cpp src/app/map_preview.cpp)
 target_link_libraries(libresource PRIVATE libresource_core libresource_audio Threads::Threads)
 
 if(LIBRESOURCE_ENABLE_SDL_VIEWER AND LIBRESOURCE_VULKAN_RENDERER_AVAILABLE)

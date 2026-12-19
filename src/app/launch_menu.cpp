@@ -1,4 +1,5 @@
 #include "libresource/app/launch_menu.hpp"
+#include "libresource/app/map_preview.hpp"
 
 #include "libresource/audio/menu_audio.hpp"
 #include "libresource/bsp/geometry.hpp"
@@ -41,7 +42,7 @@
 
 namespace libresource::app {
 namespace {
-enum class Key { up, down, enter, back, quit, export_obj, preview, other, option1, option2, option3, option4, option5 };
+enum class Key { up, down, enter, back, quit, export_obj, preview, interactive_preview, other, option1, option2, option3, option4, option5 };
 
 bool input_is_terminal() {
 #ifdef _WIN32
@@ -118,6 +119,7 @@ Key read_key() {
         if (first == 'q' || first == 'Q') return Key::quit;
         if (first == 'e' || first == 'E') return Key::export_obj;
         if (first == 'r' || first == 'R') return Key::preview;
+        if (first == 'v' || first == 'V') return Key::interactive_preview;
         if (first == 'w' || first == 'W') return Key::up;
         if (first == 's' || first == 'S') return Key::down;
         if (first == '1') return Key::option1;
@@ -150,6 +152,7 @@ Key read_key() {
         if (first == 'q' || first == 'Q') return Key::quit;
         if (first == 'e' || first == 'E') return Key::export_obj;
         if (first == 'r' || first == 'R') return Key::preview;
+        if (first == 'v' || first == 'V') return Key::interactive_preview;
         if (first == 'w' || first == 'W') return Key::up;
         if (first == 's' || first == 'S') return Key::down;
         if (first == '1') return Key::option1;
@@ -166,6 +169,7 @@ Key read_key() {
     if (line == "q" || line == "Q") return Key::quit;
     if (line == "e" || line == "E") return Key::export_obj;
     if (line == "r" || line == "R") return Key::preview;
+    if (line == "v" || line == "V") return Key::interactive_preview;
     if (line == "w" || line == "W") return Key::up;
     if (line == "s" || line == "S") return Key::down;
     if (line == "1") return Key::option1;
@@ -486,7 +490,7 @@ void inspect_map(libresource::filesystem::GameFileSystem& files, const std::stri
 void show_map_browser(libresource::filesystem::GameFileSystem& files,
                       libresource::audio::MenuAudio& audio,
                       const std::array<std::optional<std::vector<std::uint8_t>>, 3>& sounds) {
-    const auto maps = files.find_files("maps", ".bsp", 512);
+    const auto maps = files.find_files("maps", ".bsp", std::numeric_limits<std::size_t>::max());
     if (maps.empty()) {
         clear_screen();
         std::cout << "КАРТЫ\n\nВ смонтированной игре не найдено файлов maps/*.bsp.\n"
@@ -504,7 +508,7 @@ void show_map_browser(libresource::filesystem::GameFileSystem& files,
             const auto name = std::filesystem::path(maps[i]).filename().string();
             std::cout << (i == selected ? "  > " : "    ") << name << '\n';
         }
-        std::cout << "\n↑/↓ — выбор   Enter — сведения о карте   Q/Esc — назад\n" << std::flush;
+        std::cout << "\n↑/↓ — выбор   V — открыть предпросмотр   Enter — сведения   Q/Esc — назад\n" << std::flush;
         const auto key = read_key();
         if (key == Key::quit || key == Key::back) {
             play_back_sound(sounds, audio);
@@ -518,6 +522,18 @@ void show_map_browser(libresource::filesystem::GameFileSystem& files,
             selected++;
             if (sounds[0] && audio.play_wave(*sounds[0])) {}
             else audio.play_cue(libresource::audio::MenuCue::navigate);
+        } else if (key == Key::interactive_preview) {
+            if (sounds[1] && audio.play_wave(*sounds[1])) {}
+            else audio.play_cue(libresource::audio::MenuCue::confirm);
+            try {
+                (void)open_map_preview(files, maps[selected]);
+                play_back_sound(sounds, audio);
+            } catch (const std::exception& error) {
+                clear_screen();
+                std::cout << "Не удалось открыть предпросмотр карты " << maps[selected] << ":\n"
+                          << error.what() << '\n';
+                pause_for_key();
+            }
         } else if (key == Key::enter) {
             if (sounds[1] && audio.play_wave(*sounds[1])) {}
             else audio.play_cue(libresource::audio::MenuCue::confirm);
