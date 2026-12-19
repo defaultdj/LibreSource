@@ -239,6 +239,19 @@ void find_game_name(const std::vector<libresource::material::KeyValue>& entries,
     }
 }
 
+std::string load_game_name(libresource::filesystem::GameFileSystem& files) {
+    std::string name = "Source game";
+    if (const auto gameinfo = files.read("gameinfo.txt")) {
+        const std::string text(gameinfo->begin(), gameinfo->end());
+        try {
+            const auto parsed = libresource::material::KeyValues::parse(text);
+            find_game_name(parsed.entries(), name);
+        } catch (...) {
+        }
+    }
+    return name;
+}
+
 bool is_source_sample(const std::optional<std::vector<std::uint8_t>>& bytes) {
     return bytes && bytes->size() >= 12 && (*bytes)[0] == 'R' && (*bytes)[1] == 'I' &&
            (*bytes)[2] == 'F' && (*bytes)[3] == 'F' && (*bytes)[8] == 'W' &&
@@ -620,15 +633,7 @@ int launch_menu(const std::filesystem::path& requested_path) {
     }
     libresource::filesystem::GameFileSystem files;
     files.mount_game_directory(*game_root);
-    std::string game_name = "Source game";
-    if (const auto gameinfo = files.read("gameinfo.txt")) {
-        const std::string text(gameinfo->begin(), gameinfo->end());
-        try {
-            const auto parsed = libresource::material::KeyValues::parse(text);
-            find_game_name(parsed.entries(), game_name);
-        } catch (...) {
-        }
-    }
+    const std::string game_name = load_game_name(files);
     constexpr std::array<std::string_view, 3> sound_paths{
         "sound/ui/buttonrollover.wav", "sound/ui/buttonclick.wav", "sound/ui/buttonclickrelease.wav"};
     std::array<std::optional<std::vector<std::uint8_t>>, sound_paths.size()> sounds;
@@ -668,6 +673,17 @@ int launch_menu(const std::filesystem::path& requested_path) {
         else if (selected == 3) show_tools();
         else return 0;
     }
+}
+
+int launch_menu_smoke(const std::filesystem::path& requested_path) {
+    const auto game_root = find_game_directory(requested_path);
+    if (!game_root)
+        throw std::runtime_error("gameinfo.txt was not found in the requested game directory");
+    libresource::filesystem::GameFileSystem files;
+    files.mount_game_directory(*game_root);
+    const auto game_name = load_game_name(files);
+    std::cout << "Launch menu initialized for " << game_name << '\n';
+    return 0;
 }
 
 } // namespace libresource::app
