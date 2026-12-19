@@ -38,6 +38,10 @@ struct PreparedMapPreview {
     filesystem::GameFileSystem& files, std::string_view game_path,
     const MapPreviewProgressCallback& progress = {});
 
+// Opens an already prepared scene in the interactive SDL preview. This overload
+// lets a GUI prepare scenes on a worker, show progress, then hand the result over.
+int open_map_preview(PreparedMapPreview scene);
+
 // Loads a map, opens its interactive SDL preview, and returns when the window
 // closes. Requires SDL3 and the Vulkan renderer at build time; otherwise throws.
 // The mounted filesystem must outlive this call.

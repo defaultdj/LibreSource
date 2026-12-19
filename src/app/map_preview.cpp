@@ -74,15 +74,11 @@ PreparedMapPreview prepare_map_preview(filesystem::GameFileSystem& files, std::s
     return {std::filesystem::path(game_path).filename().string(), std::move(mesh), std::move(textures)};
 }
 
-int open_map_preview(filesystem::GameFileSystem& files, std::string_view game_path,
-                     const MapPreviewProgressCallback& progress) {
+int open_map_preview(PreparedMapPreview scene) {
 #ifndef LIBRESOURCE_HAS_SDL3_VIEWER
-    (void)files;
-    (void)game_path;
-    (void)progress;
+    (void)scene;
     throw std::runtime_error("interactive map preview requires a build with Vulkan, glslc, and SDL3");
 #else
-    auto scene = prepare_map_preview(files, game_path, progress);
     const render::VulkanContext context;
     const render::OffscreenRenderer renderer(context);
     const auto title = scene.title + " — LibreSource map preview";
@@ -93,6 +89,18 @@ int open_map_preview(filesystem::GameFileSystem& files, std::string_view game_pa
                                    scene.textures.alpha_test, scene.textures.alpha_test_reference,
                                    scene.textures.translucent, width, height, true, camera);
         });
+#endif
+}
+
+int open_map_preview(filesystem::GameFileSystem& files, std::string_view game_path,
+                     const MapPreviewProgressCallback& progress) {
+#ifndef LIBRESOURCE_HAS_SDL3_VIEWER
+    (void)files;
+    (void)game_path;
+    (void)progress;
+    throw std::runtime_error("interactive map preview requires a build with Vulkan, glslc, and SDL3");
+#else
+    return open_map_preview(prepare_map_preview(files, game_path, progress));
 #endif
 }
 

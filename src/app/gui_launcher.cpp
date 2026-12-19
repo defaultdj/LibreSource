@@ -1,0 +1,436 @@
+#include "libresource/app/gui_launcher.hpp"
+
+#include "libresource/app/map_preview.hpp"
+#include "libresource/filesystem/game_filesystem.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <exception>
+#include <filesystem>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#ifdef LIBRESOURCE_HAS_SDL3_VIEWER
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_dialog.h>
+#endif
+
+namespace libresource::app {
+#ifndef LIBRESOURCE_HAS_SDL3_VIEWER
+int launch_gui(const std::filesystem::path& game_path) {
+    (void)game_path;
+    throw std::runtime_error("graphical launcher requires a build with Vulkan, glslc, and SDL3");
+}
+#else
+namespace {
+constexpr int kWindowWidth = 1120;
+constexpr int kWindowHeight = 760;
+constexpr int kListLeft = 28;
+constexpr int kListTop = 132;
+constexpr int kRowHeight = 34;
+constexpr int kListWidth = 600;
+constexpr int kVisibleRows = 15;
+
+struct SdlSession {
+    SDL_Window* window{};
+    SDL_Renderer* renderer{};
+    bool initialized{};
+    ~SdlSession() {
+        if (renderer) SDL_DestroyRenderer(renderer);
+        if (window) SDL_DestroyWindow(window);
+        if (initialized) SDL_Quit();
+    }
+    SdlSession() {
+        if (!SDL_Init(SDL_INIT_VIDEO)) throw std::runtime_error(SDL_GetError());
+        initialized = true;
+        window = SDL_CreateWindow("LibreSource | Map Browser", kWindowWidth, kWindowHeight,
+                                  SDL_WINDOW_RESIZABLE);
+        if (!window) throw std::runtime_error(SDL_GetError());
+        if (!SDL_SetWindowMinimumSize(window, 900, 720)) throw std::runtime_error(SDL_GetError());
+        renderer = SDL_CreateRenderer(window, nullptr);
+        if (!renderer) throw std::runtime_error(SDL_GetError());
+    }
+    SdlSession(const SdlSession&) = delete;
+    SdlSession& operator=(const SdlSession&) = delete;
+};
+
+struct DialogResult {
+    std::mutex mutex;
+    bool done{};
+    bool failed{};
+    std::string folder;
+};
+
+void SDLCALL folder_dialog_callback(void* userdata, const char* const* filelist, int) {
+    auto& result = *static_cast<DialogResult*>(userdata);
+    std::lock_guard lock(result.mutex);
+    if (!filelist) result.failed = true;
+    else if (filelist[0]) result.folder = filelist[0];
+    result.done = true;
+}
+
+bool poll_quit(SDL_Window* window) {
+    SDL_Event event{};
+    while (SDL_PollEvent(&event)) {
+        if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) return true;
+        if (event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_ESCAPE) return true;
+    }
+    (void)window;
+    return false;
+}
+
+void color(SDL_Renderer* renderer, Uint8 r, Uint8 g, Uint8 b, Uint8 a = 255) {
+    (void)SDL_SetRenderDrawColor(renderer, r, g, b, a);
+}
+
+void draw_text(SDL_Renderer* renderer, float x, float y, const std::string& text) {
+    (void)SDL_RenderDebugText(renderer, x, y, text.c_str());
+}
+
+void draw_center_message(SdlSession& ui, const std::string& title, const std::string& detail,
+                         const std::string& action) {
+    color(ui.renderer, 13, 19, 29);
+    (void)SDL_RenderClear(ui.renderer);
+    color(ui.renderer, 93, 196, 255);
+    draw_text(ui.renderer, 40.0F, 42.0F, "LIBRESOURCE  /  SOURCE MAP PREVIEW");
+    color(ui.renderer, 238, 243, 250);
+    draw_text(ui.renderer, 40.0F, 125.0F, title);
+    color(ui.renderer, 167, 182, 202);
+    draw_text(ui.renderer, 40.0F, 165.0F, detail);
+    color(ui.renderer, 93, 196, 255);
+    draw_text(ui.renderer, 40.0F, 235.0F, action);
+    (void)SDL_RenderPresent(ui.renderer);
+}
+
+std::optional<std::filesystem::path> choose_game_folder(SdlSession& ui) {
+    DialogResult result;
+    SDL_ShowOpenFolderDialog(folder_dialog_callback, &result, ui.window, nullptr, false);
+    bool quit_requested = false;
+    for (;;) {
+        {
+            std::lock_guard lock(result.mutex);
+            if (result.done) {
+                if (quit_requested || result.folder.empty()) return std::nullopt;
+                if (result.failed) throw std::runtime_error("native folder picker failed");
+                return std::filesystem::path(result.folder);
+            }
+        }
+        quit_requested = poll_quit(ui.window) || quit_requested;
+        draw_center_message(ui, "Choose a Source game folder",
+                            "Select the game folder that contains gameinfo.txt (for example, hl2).",
+                            "The native folder picker will open automatically.");
+        SDL_Delay(16);
+    }
+}
+
+std::optional<std::filesystem::path> find_game_directory(const std::filesystem::path& requested) {
+    std::error_code error;
+    const auto root = std::filesystem::canonical(requested, error);
+    if (error || !std::filesystem::is_directory(root)) return std::nullopt;
+    if (std::filesystem::is_regular_file(root / "gameinfo.txt", error) && !error) return root;
+    error.clear();
+    std::vector<std::filesystem::path> children;
+    for (std::filesystem::directory_iterator item(root, error), end; !error && item != end; item.increment(error)) {
+        if (item->is_directory(error) && !error) children.push_back(item->path());
+        error.clear();
+    }
+    std::sort(children.begin(), children.end());
+    for (const auto& child : children) {
+        auto name = child.filename().string();
+        std::transform(name.begin(), name.end(), name.begin(),
+                       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        if (name != "hl2") continue;
+        error.clear();
+        if (std::filesystem::is_regular_file(child / "gameinfo.txt", error) && !error) return child;
+    }
+    for (const auto& child : children) {
+        error.clear();
+        if (std::filesystem::is_regular_file(child / "gameinfo.txt", error) && !error) return child;
+    }
+    return std::nullopt;
+}
+
+std::string lowercase(std::string text) {
+    std::transform(text.begin(), text.end(), text.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    return text;
+}
+
+struct BrowserResult {
+    bool quit{};
+    std::optional<std::string> preview_map;
+};
+
+void draw_browser(SdlSession& ui, const std::vector<std::string>& maps,
+                  const std::vector<std::size_t>& visible, std::size_t selected,
+                  const std::string& filter, const std::string& game_directory,
+                  const std::string& message) {
+    int width = kWindowWidth, height = kWindowHeight;
+    (void)SDL_GetCurrentRenderOutputSize(ui.renderer, &width, &height);
+    color(ui.renderer, 13, 19, 29);
+    (void)SDL_RenderClear(ui.renderer);
+    color(ui.renderer, 93, 196, 255);
+    draw_text(ui.renderer, 28.0F, 24.0F, "LIBRESOURCE  /  SOURCE MAP PREVIEW");
+    color(ui.renderer, 160, 177, 199);
+    draw_text(ui.renderer, 28.0F, 48.0F, game_directory);
+
+    color(ui.renderer, 23, 34, 49);
+    const SDL_FRect search_box{24.0F, 72.0F, static_cast<float>(width - 48), 38.0F};
+    (void)SDL_RenderFillRect(ui.renderer, &search_box);
+    color(ui.renderer, 238, 243, 250);
+    draw_text(ui.renderer, 38.0F, 86.0F, "Filter maps: " + (filter.empty() ? std::string("type to search...") : filter));
+
+    color(ui.renderer, 23, 34, 49);
+    const SDL_FRect list_box{24.0F, 120.0F, static_cast<float>(kListWidth), static_cast<float>(height - 205)};
+    (void)SDL_RenderFillRect(ui.renderer, &list_box);
+    const auto first = selected > static_cast<std::size_t>(kVisibleRows / 2)
+        ? selected - static_cast<std::size_t>(kVisibleRows / 2) : 0;
+    const auto last = std::min(visible.size(), first + static_cast<std::size_t>(kVisibleRows));
+    for (std::size_t row = first; row < last; ++row) {
+        const float y = static_cast<float>(kListTop + (row - first) * kRowHeight);
+        if (row == selected) {
+            color(ui.renderer, 39, 75, 106);
+            const SDL_FRect highlight{30.0F, y - 7.0F, static_cast<float>(kListWidth - 12), 30.0F};
+            (void)SDL_RenderFillRect(ui.renderer, &highlight);
+        }
+        color(ui.renderer, row == selected ? 247 : 187, row == selected ? 250 : 201,
+              row == selected ? 255 : 220);
+        draw_text(ui.renderer, 42.0F, y, std::filesystem::path(maps[visible[row]]).filename().string());
+    }
+
+    const auto selected_map = visible.empty() ? std::string{} : maps[visible[selected]];
+    color(ui.renderer, 23, 34, 49);
+    const SDL_FRect details{644.0F, 120.0F, static_cast<float>(width - 668), static_cast<float>(height - 205)};
+    (void)SDL_RenderFillRect(ui.renderer, &details);
+    color(ui.renderer, 238, 243, 250);
+    draw_text(ui.renderer, 666.0F, 148.0F, "SELECTED MAP");
+    color(ui.renderer, 93, 196, 255);
+    draw_text(ui.renderer, 666.0F, 180.0F,
+              selected_map.empty() ? "No maps matched this filter" : std::filesystem::path(selected_map).filename().string());
+    color(ui.renderer, 167, 182, 202);
+    draw_text(ui.renderer, 666.0F, 230.0F, std::to_string(visible.size()) + " / " +
+              std::to_string(maps.size()) + " maps");
+    draw_text(ui.renderer, 666.0F, 276.0F, "Enter or V opens the orbit preview.");
+    draw_text(ui.renderer, 666.0F, 300.0F, "Drag to orbit; wheel to zoom; Esc closes preview.");
+    if (!message.empty()) {
+        color(ui.renderer, 255, 189, 99);
+        draw_text(ui.renderer, 666.0F, 348.0F, message);
+    }
+
+    color(ui.renderer, 93, 196, 255);
+    const SDL_FRect open_button{644.0F, static_cast<float>(height - 72), 218.0F, 40.0F};
+    (void)SDL_RenderFillRect(ui.renderer, &open_button);
+    color(ui.renderer, 13, 19, 29);
+    draw_text(ui.renderer, 675.0F, static_cast<float>(height - 58), "OPEN PREVIEW");
+    color(ui.renderer, 167, 182, 202);
+    draw_text(ui.renderer, 28.0F, static_cast<float>(height - 58),
+              "Up/Down: select   PgUp/PgDn: page   Home/End: jump   Esc: quit");
+    (void)SDL_RenderPresent(ui.renderer);
+}
+
+std::vector<std::size_t> filtered_indices(const std::vector<std::string>& maps, const std::string& filter) {
+    std::vector<std::size_t> indices;
+    const auto needle = lowercase(filter);
+    for (std::size_t i = 0; i < maps.size(); ++i)
+        if (needle.empty() || lowercase(maps[i]).find(needle) != std::string::npos) indices.push_back(i);
+    return indices;
+}
+
+BrowserResult browse_maps(SdlSession& ui, const std::vector<std::string>& maps,
+                          const std::string& game_directory) {
+    std::string filter;
+    std::string message;
+    std::size_t selected = 0;
+    (void)SDL_StartTextInput(ui.window);
+    for (;;) {
+        auto visible = filtered_indices(maps, filter);
+        if (visible.empty()) selected = 0;
+        else selected = std::min(selected, visible.size() - 1);
+        draw_browser(ui, maps, visible, selected, filter, game_directory, message);
+        message.clear();
+        SDL_Event event{};
+        while (SDL_PollEvent(&event)) {
+            if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
+                (void)SDL_StopTextInput(ui.window);
+                return {true, std::nullopt};
+            }
+            if (event.type == SDL_EVENT_TEXT_INPUT && filter.size() < 80) {
+                filter.append(event.text.text);
+                selected = 0;
+                continue;
+            }
+            if (event.type == SDL_EVENT_MOUSE_WHEEL && !visible.empty()) {
+                selected = event.wheel.y > 0.0F
+                    ? (selected > 0 ? selected - 1 : 0)
+                    : std::min(selected + 1, visible.size() - 1);
+                continue;
+            }
+            if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && event.button.button == SDL_BUTTON_LEFT) {
+                const auto y = static_cast<int>(event.button.y);
+                if (y >= kListTop && y < kListTop + kVisibleRows * kRowHeight) {
+                    const auto first = selected > static_cast<std::size_t>(kVisibleRows / 2)
+                        ? selected - static_cast<std::size_t>(kVisibleRows / 2) : 0;
+                    const auto row = first + static_cast<std::size_t>((y - kListTop) / kRowHeight);
+                    if (row < visible.size()) {
+                        selected = row;
+                        if (event.button.clicks > 1) {
+                            (void)SDL_StopTextInput(ui.window);
+                            return {false, maps[visible[selected]]};
+                        }
+                    }
+                }
+                int output_width = kWindowWidth, output_height = kWindowHeight;
+                (void)SDL_GetCurrentRenderOutputSize(ui.renderer, &output_width, &output_height);
+                const SDL_FRect open_button{644.0F, static_cast<float>(output_height - 72), 218.0F, 40.0F};
+                if (event.button.x >= open_button.x && event.button.x <= open_button.x + open_button.w &&
+                    event.button.y >= open_button.y && event.button.y <= open_button.y + open_button.h &&
+                    !visible.empty()) {
+                    (void)SDL_StopTextInput(ui.window);
+                    return {false, maps[visible[selected]]};
+                }
+            }
+            if (event.type != SDL_EVENT_KEY_DOWN || event.key.repeat) continue;
+            const auto key = event.key.key;
+            if (key == SDLK_ESCAPE) {
+                if (!filter.empty()) { filter.clear(); selected = 0; }
+                else {
+                    (void)SDL_StopTextInput(ui.window);
+                    return {true, std::nullopt};
+                }
+            } else if (key == SDLK_BACKSPACE && !filter.empty()) {
+                filter.pop_back();
+                selected = 0;
+            } else if (key == SDLK_UP && selected > 0) {
+                --selected;
+            } else if (key == SDLK_DOWN && !visible.empty()) {
+                selected = std::min(selected + 1, visible.size() - 1);
+            } else if (key == SDLK_PAGEUP && !visible.empty()) {
+                selected = selected > kVisibleRows ? selected - kVisibleRows : 0;
+            } else if (key == SDLK_PAGEDOWN && !visible.empty()) {
+                selected = std::min(selected + kVisibleRows, visible.size() - 1);
+            } else if (key == SDLK_HOME) {
+                selected = 0;
+            } else if (key == SDLK_END && !visible.empty()) {
+                selected = visible.size() - 1;
+            } else if ((key == SDLK_RETURN || key == SDLK_KP_ENTER || key == SDLK_V) && !visible.empty()) {
+                (void)SDL_StopTextInput(ui.window);
+                return {false, maps[visible[selected]]};
+            }
+        }
+        SDL_Delay(16);
+    }
+}
+
+std::optional<PreparedMapPreview> prepare_with_progress(
+    SdlSession& ui, filesystem::GameFileSystem& files, const std::string& map_path) {
+    struct LoadState {
+        std::mutex mutex;
+        bool done{};
+        std::optional<PreparedMapPreview> scene;
+        std::exception_ptr error;
+        MapPreviewProgress progress{MapPreviewLoadStage::reading_map, 0, 1};
+    } state;
+    std::thread loader([&] {
+        try {
+            auto scene = prepare_map_preview(files, map_path, [&](const MapPreviewProgress& progress) {
+                std::lock_guard lock(state.mutex);
+                state.progress = progress;
+            });
+            std::lock_guard lock(state.mutex);
+            state.scene = std::move(scene);
+        } catch (...) {
+            std::lock_guard lock(state.mutex);
+            state.error = std::current_exception();
+        }
+        std::lock_guard lock(state.mutex);
+        state.done = true;
+    });
+
+    bool quit = false;
+    for (;;) {
+        MapPreviewProgress progress;
+        bool done = false;
+        {
+            std::lock_guard lock(state.mutex);
+            progress = state.progress;
+            done = state.done;
+        }
+        if (done) break;
+        SDL_Event event{};
+        while (SDL_PollEvent(&event))
+            if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) quit = true;
+        if (!quit) {
+            const char* stage = "Preparing map";
+            switch (progress.stage) {
+            case MapPreviewLoadStage::reading_map: stage = "Reading BSP"; break;
+            case MapPreviewLoadStage::building_geometry: stage = "Building geometry"; break;
+            case MapPreviewLoadStage::loading_static_props: stage = "Loading static props"; break;
+            case MapPreviewLoadStage::loading_materials: stage = "Loading materials"; break;
+            case MapPreviewLoadStage::ready: stage = "Scene ready"; break;
+            }
+            draw_center_message(ui, "Preparing selected map", stage, "Please wait...");
+            if (progress.total != 0) {
+                color(ui.renderer, 93, 196, 255);
+                draw_text(ui.renderer, 40.0F, 270.0F,
+                          std::to_string(progress.completed) + " / " + std::to_string(progress.total));
+                (void)SDL_RenderPresent(ui.renderer);
+            }
+        }
+        SDL_Delay(16);
+    }
+    loader.join();
+    if (quit) return std::nullopt;
+    if (state.error) std::rethrow_exception(state.error);
+    return std::move(state.scene);
+}
+} // namespace
+
+int launch_gui(const std::filesystem::path& requested_path) {
+    std::filesystem::path game_path = requested_path;
+    if (game_path.empty()) {
+        SdlSession chooser;
+        const auto selected = choose_game_folder(chooser);
+        if (!selected) return 0;
+        game_path = *selected;
+    }
+    const auto game_directory = find_game_directory(game_path);
+    if (!game_directory)
+        throw std::runtime_error("selected folder does not contain a Source gameinfo.txt");
+    auto files = std::make_unique<filesystem::GameFileSystem>();
+    files->mount_game_directory(*game_directory);
+    const auto maps = files->find_files("maps", ".bsp", std::numeric_limits<std::size_t>::max());
+    if (maps.empty()) throw std::runtime_error("no BSP maps were found below the selected game content");
+
+    for (;;) {
+        std::optional<PreparedMapPreview> selected_scene;
+        {
+            SdlSession ui;
+            const auto selection = browse_maps(ui, maps, game_directory->string());
+            if (selection.quit || !selection.preview_map) return 0;
+            try {
+                selected_scene = prepare_with_progress(ui, *files, *selection.preview_map);
+            } catch (const std::exception& error) {
+                draw_center_message(ui, "Could not prepare map", error.what(), "Press Esc to return.");
+                bool done = false;
+                while (!done) {
+                    SDL_Event event{};
+                    while (SDL_PollEvent(&event))
+                        if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED ||
+                            (event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_ESCAPE)) done = true;
+                    SDL_Delay(16);
+                }
+            }
+        }
+        if (selected_scene) (void)open_map_preview(std::move(*selected_scene));
+    }
+}
+#endif
+
+} // namespace libresource::app
