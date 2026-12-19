@@ -116,6 +116,19 @@ int main() {
     const libresource::bsp::StaticPropInstance source_prop{"tiny.mdl", {10, 20, 30}, {0, 90, 0}, 0};
     const auto loaded_props = libresource::model::load_static_prop_models(game_files, {source_prop});
     assert(loaded_props.size() == 1 && loaded_props[0].model->triangles == 1);
+    auto second_skin_prop = source_prop;
+    second_skin_prop.skin = 1;
+    second_skin_prop.origin[0] = 42.0F;
+    const std::vector<libresource::bsp::StaticPropInstance> repeated_props{
+        source_prop, second_skin_prop, source_prop, source_prop};
+    const auto parallel_props = libresource::model::load_static_prop_models(game_files, repeated_props);
+    assert(parallel_props.size() == repeated_props.size());
+    assert(parallel_props[0].model == parallel_props[2].model &&
+           parallel_props[0].model == parallel_props[3].model);
+    assert(parallel_props[0].model != parallel_props[1].model);
+    assert(parallel_props[0].model->meshes[0].material_name == "red" &&
+           parallel_props[1].model->meshes[0].material_name == "blue");
+    assert(parallel_props[1].origin[0] == 42.0F);
     const auto obj = dir / "tiny.obj";
     libresource::model::write_obj(model, obj);
     std::ifstream output(obj);

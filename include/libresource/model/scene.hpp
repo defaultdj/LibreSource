@@ -26,7 +26,8 @@ struct PlacedModel {
     std::shared_ptr<const StaticModel> model;
 };
 
-// Loads available static-prop model companions through mounted loose files/VPKs/BSP pakfiles.
+// Loads unique static-prop model/skin pairs concurrently (up to four workers) through
+// mounted loose files/VPKs/BSP pakfiles, then returns placements in source order.
 [[nodiscard]] std::vector<PlacedModel> load_static_prop_models(
     filesystem::GameFileSystem& game_files, const std::vector<bsp::StaticPropInstance>& static_props);
 
