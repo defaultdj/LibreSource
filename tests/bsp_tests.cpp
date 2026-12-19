@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -227,6 +228,45 @@ int main() {
         require(spawn_points[1].origin == std::array<float, 3>{1.0F, 2.0F, 3.0F} &&
                 spawn_points[1].yaw_degrees == -45.0F && spawn_points[1].classname == "info_player_deathmatch",
                 "case-insensitive deathmatch spawn with singular angle was parsed incorrectly");
+
+        auto collision_bytes = make_header();
+        std::vector<std::uint8_t> collision_planes;
+        const std::array<std::pair<std::array<float, 3>, float>, 6> cube_planes{{
+            {{{1, 0, 0}}, 64}, {{{-1, 0, 0}}, 64}, {{{0, 1, 0}}, 64},
+            {{{0, -1, 0}}, 64}, {{{0, 0, 1}}, 128}, {{{0, 0, -1}}, 0}
+        }};
+        for (const auto& [normal, distance] : cube_planes) {
+            for (const auto component : normal) add_float(collision_planes, component);
+            add_float(collision_planes, distance);
+            put32(collision_planes, 0);
+        }
+        append_lump(collision_bytes, 1, collision_planes);
+        std::vector<std::uint8_t> collision_brushes;
+        put32(collision_brushes, 0); put32(collision_brushes, 6);
+        put32(collision_brushes, libresource::bsp::kContentsSolid);
+        append_lump(collision_bytes, 18, collision_brushes);
+        std::vector<std::uint8_t> collision_sides;
+        for (std::uint16_t plane = 0; plane < 6; ++plane) {
+            put16(collision_sides, plane); put16(collision_sides, 0xFFFFU);
+            put16(collision_sides, 0xFFFFU); collision_sides.push_back(0); collision_sides.push_back(0);
+        }
+        append_lump(collision_bytes, 19, collision_sides);
+        const auto collision_map = libresource::bsp::Map::from_bytes(std::move(collision_bytes), "collision_fixture.bsp");
+        const auto point_trace = collision_map.trace_hull({100, 0, 10}, {0, 0, 10}, {0, 0, 0}, {0, 0, 0});
+        require(point_trace.hit && !point_trace.start_solid && point_trace.plane_normal == std::array<float, 3>{1, 0, 0} &&
+                std::abs(point_trace.end_position[0] - 64.0F) < 0.1F,
+                "point trace did not stop at the first solid brush plane");
+        const auto player_trace = collision_map.trace_hull({100, 0, 0}, {0, 0, 0},
+            {-16, -16, 0}, {16, 16, 72});
+        require(player_trace.hit && std::abs(player_trace.end_position[0] - 80.0F) < 0.1F,
+                "player hull trace did not account for its width");
+        const auto embedded_trace = collision_map.trace_hull({0, 0, 10}, {100, 0, 10}, {0, 0, 0}, {0, 0, 0});
+        require(embedded_trace.hit && embedded_trace.start_solid && embedded_trace.fraction == 0.0F,
+                "trace starting inside a solid brush was not reported");
+        const auto clear_trace = collision_map.trace_hull({100, 100, 10}, {200, 100, 10}, {0, 0, 0}, {0, 0, 0});
+        require(!clear_trace.hit && clear_trace.fraction == 1.0F && clear_trace.end_position == std::array<float, 3>{200, 100, 10},
+                "clear collision trace was incorrectly blocked");
+
         require(map.lumps()[3].name == "Vertices", "lump table name mismatch");
         const auto props = map.static_props();
         require(props.size() == 2 && props[0].model_path == "models/test_prop.mdl", "static-prop dictionary was not parsed");

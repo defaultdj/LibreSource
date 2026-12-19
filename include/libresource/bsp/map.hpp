@@ -55,6 +55,19 @@ struct PlayerSpawnPoint {
     std::string classname;
 };
 
+inline constexpr std::uint32_t kContentsSolid = 0x00000001U;
+inline constexpr std::uint32_t kContentsPlayerClip = 0x00010000U;
+inline constexpr std::uint32_t kPlayerCollisionMask = kContentsSolid | kContentsPlayerClip;
+
+struct TraceResult {
+    float fraction{1.0F};
+    std::array<float, 3> end_position{};
+    std::array<float, 3> plane_normal{};
+    std::uint32_t contents{};
+    bool hit{};
+    bool start_solid{};
+};
+
 // Read-only parser for Valve Source BSP files (VBSP). Source LZMA-compressed
 // lumps are decoded when built with liblzma; other lump data remains read-only.
 class Map {
@@ -74,6 +87,10 @@ public:
     [[nodiscard]] std::vector<StaticPropInstance> static_props(std::optional<std::uint32_t> visibility_cluster = std::nullopt) const;
     // Returns recognized Source player start entities with parsed origin and yaw.
     [[nodiscard]] std::vector<PlayerSpawnPoint> player_spawn_points() const;
+    // Sweeps an axis-aligned hull through solid/player-clip BSP brushes.
+    [[nodiscard]] TraceResult trace_hull(const std::array<float, 3>& start,
+        const std::array<float, 3>& end, const std::array<float, 3>& mins,
+        const std::array<float, 3>& maxs, std::uint32_t contents_mask = kPlayerCollisionMask) const;
     [[nodiscard]] std::vector<std::uint32_t> visible_faces(std::uint32_t cluster) const;
     [[nodiscard]] const std::filesystem::path& file_path() const noexcept { return file_path_; }
 

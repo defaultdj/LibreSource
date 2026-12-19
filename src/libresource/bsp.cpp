@@ -245,6 +245,127 @@ std::vector<PlayerSpawnPoint> Map::player_spawn_points() const {
     return result;
 }
 
+TraceResult Map::trace_hull(const std::array<float, 3>& start, const std::array<float, 3>& end,
+                            const std::array<float, 3>& mins, const std::array<float, 3>& maxs,
+                            std::uint32_t contents_mask) const {
+    const auto finite_vector = [](const auto& value) {
+        return std::all_of(value.begin(), value.end(), [](float component) { return std::isfinite(component); });
+    };
+    if (!finite_vector(start) || !finite_vector(end) || !finite_vector(mins) || !finite_vector(maxs))
+        throw std::invalid_argument("BSP hull trace requires finite coordinates");
+    for (std::size_t axis = 0; axis < 3; ++axis)
+        if (mins[axis] > maxs[axis]) throw std::invalid_argument("BSP hull trace mins must not exceed maxs");
+
+    TraceResult result;
+    result.end_position = end;
+    const auto planes = lump_bytes(1);
+    const auto brushes = lump_bytes(18);
+    const auto brush_sides = lump_bytes(19);
+    if (planes.empty() || brushes.empty() || brush_sides.empty()) return result;
+    if (planes.size() % 20 != 0 || brushes.size() % 12 != 0 || brush_sides.size() % 8 != 0)
+        throw std::runtime_error("malformed BSP collision lump size");
+
+    const auto read_u16 = [](std::span<const std::uint8_t> data, std::size_t offset) {
+        if (offset > data.size() || data.size() - offset < 2)
+            throw std::runtime_error("truncated BSP collision record");
+        return static_cast<std::uint16_t>(data[offset] |
+            (static_cast<std::uint16_t>(data[offset + 1]) << 8U));
+    };
+    const auto read_u32 = [](std::span<const std::uint8_t> data, std::size_t offset) {
+        if (offset > data.size() || data.size() - offset < 4)
+            throw std::runtime_error("truncated BSP collision record");
+        return static_cast<std::uint32_t>(data[offset]) |
+            (static_cast<std::uint32_t>(data[offset + 1]) << 8U) |
+            (static_cast<std::uint32_t>(data[offset + 2]) << 16U) |
+            (static_cast<std::uint32_t>(data[offset + 3]) << 24U);
+    };
+    const auto read_i32 = [&](std::span<const std::uint8_t> data, std::size_t offset) {
+        return std::bit_cast<std::int32_t>(read_u32(data, offset));
+    };
+    const auto read_f32 = [&](std::span<const std::uint8_t> data, std::size_t offset) {
+        return std::bit_cast<float>(read_u32(data, offset));
+    };
+    constexpr float epsilon = 1.0F / 32.0F;
+    const auto brush_count = brushes.size() / 12;
+    const auto plane_count = planes.size() / 20;
+    const auto side_count = brush_sides.size() / 8;
+    for (std::size_t brush_index = 0; brush_index < brush_count; ++brush_index) {
+        const auto brush_offset = brush_index * 12;
+        const auto contents = read_u32(brushes, brush_offset + 8);
+        if ((contents & contents_mask) == 0) continue;
+        const auto first_side = read_i32(brushes, brush_offset);
+        const auto side_total = read_i32(brushes, brush_offset + 4);
+        if (first_side < 0 || side_total < 4 ||
+            static_cast<std::uint64_t>(first_side) + static_cast<std::uint64_t>(side_total) > side_count)
+            throw std::runtime_error("BSP brush references sides outside the brush-side lump");
+
+        float enter_fraction = 0.0F;
+        float leave_fraction = 1.0F;
+        std::array<float, 3> enter_normal{};
+        bool start_inside = true;
+        bool entered = false;
+        bool rejected = false;
+        for (std::int32_t side_index = 0; side_index < side_total; ++side_index) {
+            const auto side_offset = (static_cast<std::size_t>(first_side) + static_cast<std::size_t>(side_index)) * 8;
+            const auto plane_index = read_u16(brush_sides, side_offset);
+            if (plane_index >= plane_count) throw std::runtime_error("BSP brush side references an invalid plane");
+            const auto plane_offset = static_cast<std::size_t>(plane_index) * 20;
+            const std::array<float, 3> normal{
+                read_f32(planes, plane_offset), read_f32(planes, plane_offset + 4),
+                read_f32(planes, plane_offset + 8)};
+            const float distance = read_f32(planes, plane_offset + 12);
+            if (!finite_vector(normal) || !std::isfinite(distance) ||
+                (normal[0] == 0.0F && normal[1] == 0.0F && normal[2] == 0.0F))
+                throw std::runtime_error("BSP collision plane is invalid");
+
+            float hull_min_projection = 0.0F;
+            for (std::size_t axis = 0; axis < 3; ++axis)
+                hull_min_projection += normal[axis] * (normal[axis] >= 0.0F ? mins[axis] : maxs[axis]);
+            const float expanded_distance = distance - hull_min_projection;
+            const float start_distance = normal[0] * start[0] + normal[1] * start[1] +
+                                         normal[2] * start[2] - expanded_distance;
+            const float end_distance = normal[0] * end[0] + normal[1] * end[1] +
+                                       normal[2] * end[2] - expanded_distance;
+            if (start_distance >= -epsilon) start_inside = false;
+            if (start_distance > epsilon && end_distance > epsilon) {
+                rejected = true;
+                break;
+            }
+            if (start_distance >= -epsilon && end_distance < start_distance) {
+                const float fraction = std::max(0.0F, start_distance / (start_distance - end_distance));
+                if (!entered || fraction > enter_fraction) {
+                    enter_fraction = fraction;
+                    enter_normal = normal;
+                }
+                entered = true;
+            } else if (end_distance >= -epsilon && start_distance < end_distance) {
+                const float fraction = start_distance / (start_distance - end_distance);
+                leave_fraction = std::min(leave_fraction, fraction);
+            }
+        }
+        if (rejected) continue;
+        if (start_inside) {
+            result.hit = true;
+            result.start_solid = true;
+            result.fraction = 0.0F;
+            result.end_position = start;
+            result.contents = contents;
+            return result;
+        }
+        if (entered && enter_fraction <= leave_fraction && enter_fraction < result.fraction) {
+            result.hit = true;
+            result.fraction = std::clamp(enter_fraction, 0.0F, 1.0F);
+            result.plane_normal = enter_normal;
+            result.contents = contents;
+        }
+    }
+
+    if (result.hit && !result.start_solid)
+        for (std::size_t axis = 0; axis < 3; ++axis)
+            result.end_position[axis] = start[axis] + (end[axis] - start[axis]) * result.fraction;
+    return result;
+}
+
 std::span<const std::uint8_t> Map::lump_bytes(std::size_t index) const {
     if (index >= lumps_.size()) throw std::out_of_range("BSP lump index is out of range");
     const auto& lump = lumps_[index];

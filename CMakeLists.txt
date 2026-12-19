@@ -18,6 +18,7 @@ add_library(libresource_core
     src/libresource/bsp_pakfile.cpp
     src/libresource/studio_model.cpp
     src/libresource/model_scene.cpp
+    src/libresource/player_controller.cpp
 )
 target_include_directories(libresource_core PUBLIC include)
 target_compile_features(libresource_core PUBLIC cxx_std_20)
@@ -126,7 +127,7 @@ endif()
 
 if(LIBRESOURCE_BUILD_TESTS)
     enable_testing()
-    foreach(test_name IN ITEMS vpk filesystem bsp pakfile material vtf visibility model)
+    foreach(test_name IN ITEMS vpk filesystem bsp player pakfile material vtf visibility model)
         add_executable(libresource_${test_name}_tests tests/${test_name}_tests.cpp)
         target_link_libraries(libresource_${test_name}_tests PRIVATE libresource_core)
         add_test(NAME libresource_${test_name}_tests COMMAND libresource_${test_name}_tests)
