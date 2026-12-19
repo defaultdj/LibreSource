@@ -27,6 +27,12 @@ struct Image {
     VkDeviceMemory memory{VK_NULL_HANDLE};
     VkImageView view{VK_NULL_HANDLE};
 };
+struct DrawRange {
+    std::uint32_t first_index{};
+    std::uint32_t index_count{};
+    std::uint32_t material_index{};
+    std::uint32_t source_first_index{};
+};
 
 struct Resources {
     explicit Resources(VkDevice d) : device(d) {}
@@ -81,6 +87,8 @@ struct Resources {
     std::vector<Image> textures;
     std::vector<Image> secondary_textures;
     std::vector<VkDescriptorSet> descriptor_sets;
+    std::vector<DrawRange> opaque_batches;
+    std::vector<DrawRange> translucent_faces;
     Image color, depth;
 };
 
@@ -169,7 +177,10 @@ VkShaderModule shader_module(VkDevice device, const std::string& path) {
     return module;
 }
 
-struct ScreenPoint { double x, y, depth; };
+struct WorldBounds {
+    std::array<double, 3> min;
+    std::array<double, 3> max;
+};
 struct GpuVertex { std::array<float, 3> position; std::array<float, 2> uv; std::array<float, 3> light; float blend_alpha; };
 struct CameraPushConstants {
     float sin_yaw;
@@ -218,6 +229,13 @@ struct OffscreenRenderer::InteractiveCache {
         std::unique_ptr<Resources> resources;
     };
     std::array<Slot, 2> slots;
+    const bsp::TriangleMesh* bounds_mesh{};
+    std::size_t bounds_vertex_count{};
+    const bsp::TriangleMesh* validated_mesh{};
+    std::size_t validated_vertex_count{};
+    std::size_t validated_index_count{};
+    WorldBounds world_bounds{};
+    bool bounds_valid{};
     std::uint64_t clock{};
 };
 
@@ -290,8 +308,19 @@ RgbaImage OffscreenRenderer::render_impl(
     for (std::size_t i = 0; i < image.pixels.size(); i += 4)
         std::copy(background.begin(), background.end(), image.pixels.begin() + static_cast<std::ptrdiff_t>(i));
     if (mesh.indices.empty() || mesh.vertices.empty()) return image;
-    for (const auto index : mesh.indices)
-        if (index >= mesh.vertices.size()) throw std::runtime_error("mesh contains an out-of-range vertex index");
+    if (reuse_resources && !interactive_cache_) interactive_cache_ = std::make_unique<InteractiveCache>();
+    const bool indices_validated = reuse_resources && interactive_cache_->validated_mesh == &mesh &&
+        interactive_cache_->validated_vertex_count == mesh.vertices.size() &&
+        interactive_cache_->validated_index_count == mesh.indices.size();
+    if (!indices_validated) {
+        for (const auto index : mesh.indices)
+            if (index >= mesh.vertices.size()) throw std::runtime_error("mesh contains an out-of-range vertex index");
+        if (reuse_resources) {
+            interactive_cache_->validated_mesh = &mesh;
+            interactive_cache_->validated_vertex_count = mesh.vertices.size();
+            interactive_cache_->validated_index_count = mesh.indices.size();
+        }
+    }
     std::vector<texture::RgbaTexture> fallback_textures;
     if (textures.empty()) fallback_textures.push_back({1, 1, 0, {255, 255, 255, 255}});
     const auto active_textures = textures.empty() ? std::span<const texture::RgbaTexture>(fallback_textures) : textures;
@@ -321,11 +350,34 @@ RgbaImage OffscreenRenderer::render_impl(
             throw std::runtime_error("invalid secondary decoded texture image");
     }
 
-    // Orbit the fixed-elevation isometric camera around the BSP world and fit each view.
-    // Reuse CPU transform scratch on the render worker between camera frames.
-    thread_local std::vector<ScreenPoint> projected;
-    projected.clear();
-    projected.reserve(mesh.vertices.size());
+    // Cache world bounds once for interactive scenes; project only the eight box
+    // corners on camera changes instead of walking every vertex to refit the view.
+    WorldBounds world_bounds;
+    const bool have_cached_bounds = reuse_resources && interactive_cache_ && interactive_cache_->bounds_valid &&
+        interactive_cache_->bounds_mesh == &mesh &&
+        interactive_cache_->bounds_vertex_count == mesh.vertices.size();
+    if (have_cached_bounds) {
+        world_bounds = interactive_cache_->world_bounds;
+    } else {
+        world_bounds.min.fill(std::numeric_limits<double>::infinity());
+        world_bounds.max.fill(-std::numeric_limits<double>::infinity());
+        for (const auto& vertex : mesh.vertices) {
+            for (std::size_t axis = 0; axis < 3; ++axis) {
+                const double coordinate = vertex.position[axis];
+                if (!std::isfinite(coordinate)) throw std::runtime_error("mesh has non-finite coordinates");
+                world_bounds.min[axis] = std::min(world_bounds.min[axis], coordinate);
+                world_bounds.max[axis] = std::max(world_bounds.max[axis], coordinate);
+            }
+        }
+        if (reuse_resources) {
+            if (!interactive_cache_) interactive_cache_ = std::make_unique<InteractiveCache>();
+            interactive_cache_->bounds_mesh = &mesh;
+            interactive_cache_->bounds_vertex_count = mesh.vertices.size();
+            interactive_cache_->world_bounds = world_bounds;
+            interactive_cache_->bounds_valid = true;
+        }
+    }
+
     double min_x = std::numeric_limits<double>::infinity(), max_x = -min_x;
     double min_y = min_x, max_y = -min_x, min_depth = min_x, max_depth = -min_x;
     constexpr double pi = 3.14159265358979323846;
@@ -335,14 +387,14 @@ RgbaImage OffscreenRenderer::render_impl(
     const double yaw = static_cast<double>(camera.yaw_degrees) * pi / 180.0;
     const double sin_yaw = std::sin(yaw);
     const double cos_yaw = std::cos(yaw);
-    for (const auto& vertex : mesh.vertices) {
-        const double x = vertex.position[0], y = vertex.position[1], z = vertex.position[2];
-        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) throw std::runtime_error("mesh has non-finite coordinates");
+    for (unsigned corner = 0; corner < 8; ++corner) {
+        const double x = (corner & 0b001U) ? world_bounds.max[0] : world_bounds.min[0];
+        const double y = (corner & 0b010U) ? world_bounds.max[1] : world_bounds.min[1];
+        const double z = (corner & 0b100U) ? world_bounds.max[2] : world_bounds.min[2];
         const double horizontal_depth = cos_yaw * x + sin_yaw * y;
         const double px = sin_yaw * x - cos_yaw * y;
         const double py = sin_elevation * horizontal_depth - cos_elevation * z;
         const double depth = cos_elevation * horizontal_depth + sin_elevation * z;
-        projected.push_back({px, py, depth});
         min_x = std::min(min_x, px); max_x = std::max(max_x, px);
         min_y = std::min(min_y, py); max_y = std::max(max_y, py);
         min_depth = std::min(min_depth, depth); max_depth = std::max(max_depth, depth);
@@ -413,7 +465,54 @@ RgbaImage OffscreenRenderer::render_impl(
     }
     auto& resources = *resources_ptr;
     const VkDeviceSize vertex_bytes = mesh.vertices.size() * sizeof(GpuVertex);
-    const VkDeviceSize index_bytes = mesh.indices.size() * sizeof(std::uint32_t);
+    std::vector<std::uint32_t> render_indices;
+    if (create_resources) {
+        std::vector<std::vector<std::uint32_t>> opaque_indices(active_textures.size());
+        std::vector<DrawRange> pending_translucent;
+        for (const auto& face : mesh.faces) {
+            if (face.index_count == 0) continue;
+            const auto end = static_cast<std::uint64_t>(face.first_index) + face.index_count;
+            if (end > mesh.indices.size()) throw std::runtime_error("face draw range exceeds mesh index buffer");
+            const auto material_index = face.material_index < active_textures.size() ? face.material_index : 0U;
+            const bool is_translucent = !translucent.empty() && translucent[material_index] != 0 &&
+                (alpha_test.empty() || alpha_test[material_index] == 0);
+            if (is_translucent) {
+                pending_translucent.push_back({0, face.index_count, material_index, face.first_index});
+            } else {
+                auto& material_indices = opaque_indices[material_index];
+                material_indices.insert(material_indices.end(),
+                    mesh.indices.begin() + face.first_index, mesh.indices.begin() + static_cast<std::ptrdiff_t>(end));
+            }
+        }
+
+        resources.opaque_batches.clear();
+        resources.translucent_faces.clear();
+        std::uint64_t output_index_count = 0;
+        for (std::size_t material_index = 0; material_index < opaque_indices.size(); ++material_index) {
+            auto& indices = opaque_indices[material_index];
+            if (indices.empty()) continue;
+            if (output_index_count + indices.size() > std::numeric_limits<std::uint32_t>::max())
+                throw std::runtime_error("batched BSP mesh exceeds 32-bit index range");
+            const auto first_index = static_cast<std::uint32_t>(output_index_count);
+            const auto index_count = static_cast<std::uint32_t>(indices.size());
+            render_indices.insert(render_indices.end(), indices.begin(), indices.end());
+            resources.opaque_batches.push_back({first_index, index_count, static_cast<std::uint32_t>(material_index), 0});
+            output_index_count += indices.size();
+        }
+        for (auto face : pending_translucent) {
+            if (output_index_count + face.index_count > std::numeric_limits<std::uint32_t>::max())
+                throw std::runtime_error("batched BSP mesh exceeds 32-bit index range");
+            face.first_index = static_cast<std::uint32_t>(output_index_count);
+            render_indices.insert(render_indices.end(),
+                mesh.indices.begin() + face.source_first_index,
+                mesh.indices.begin() + static_cast<std::ptrdiff_t>(face.source_first_index + face.index_count));
+            resources.translucent_faces.push_back(face);
+            output_index_count += face.index_count;
+        }
+        if (render_indices.empty()) render_indices = mesh.indices;
+    }
+    const VkDeviceSize index_bytes = render_indices.empty()
+        ? sizeof(std::uint32_t) : render_indices.size() * sizeof(std::uint32_t);
     const VkDeviceSize image_bytes = pixel_count * 4;
     constexpr auto host_memory = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     void* mapped = nullptr;
@@ -430,7 +529,11 @@ RgbaImage OffscreenRenderer::render_impl(
         }
         vkUnmapMemory(device, resources.vertex_buffer.memory);
         check(vkMapMemory(device, resources.index_buffer.memory, 0, index_bytes, 0, &mapped), "vkMapMemory(indices)");
-        std::memcpy(mapped, mesh.indices.data(), static_cast<std::size_t>(index_bytes));
+        if (!render_indices.empty()) {
+            std::memcpy(mapped, render_indices.data(), render_indices.size() * sizeof(std::uint32_t));
+        } else {
+            *static_cast<std::uint32_t*>(mapped) = 0;
+        }
         vkUnmapMemory(device, resources.index_buffer.memory);
     }
 
@@ -805,16 +908,13 @@ RgbaImage OffscreenRenderer::render_impl(
     const VkDeviceSize vertex_offset = 0;
     vkCmdBindVertexBuffers(command, 0, 1, &resources.vertex_buffer.handle, &vertex_offset);
     vkCmdBindIndexBuffer(command, resources.index_buffer.handle, 0, VK_INDEX_TYPE_UINT32);
-    const auto material_for_face = [&](const bsp::FaceRange& face) {
-        return face.material_index < resources.descriptor_sets.size() ? face.material_index : 0U;
+    const auto depth_for_vertex = [&](std::uint32_t vertex_index) {
+        const auto& position = mesh.vertices[vertex_index].position;
+        const double horizontal_depth = cos_yaw * position[0] + sin_yaw * position[1];
+        return cos_elevation * horizontal_depth + sin_elevation * position[2];
     };
-    const auto face_is_translucent = [&](const bsp::FaceRange& face) {
-        const auto material_index = material_for_face(face);
-        return !translucent.empty() && translucent[material_index] != 0 &&
-               (alpha_test.empty() || alpha_test[material_index] == 0);
-    };
-    const auto draw_face = [&](const bsp::FaceRange& face, bool is_translucent) {
-        const auto material_index = material_for_face(face);
+    const auto draw_range = [&](const DrawRange& range, bool is_translucent) {
+        const auto material_index = range.material_index;
         vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, resources.pipeline_layout,
                                 0, 1, &resources.descriptor_sets[material_index], 0, nullptr);
         const float alpha_test_enabled = !alpha_test.empty() && alpha_test[material_index] != 0 ? 1.0F : 0.0F;
@@ -823,36 +923,31 @@ RgbaImage OffscreenRenderer::render_impl(
                                                        is_translucent ? 1.0F : 0.0F};
         vkCmdPushConstants(command, resources.pipeline_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                            sizeof(material_settings), &material_settings);
-        vkCmdDrawIndexed(command, face.index_count, 1, face.first_index, 0, 0);
+        vkCmdDrawIndexed(command, range.index_count, 1, range.first_index, 0, 0);
     };
     vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, resources.pipeline);
-    for (const auto& face : mesh.faces) {
-        if (face.index_count == 0 || face_is_translucent(face)) continue;
-        if (static_cast<std::uint64_t>(face.first_index) + face.index_count > mesh.indices.size())
-            throw std::runtime_error("face draw range exceeds mesh index buffer");
-        draw_face(face, false);
-    }
-    std::vector<std::pair<double, std::size_t>> translucent_faces;
-    for (std::size_t face_index = 0; face_index < mesh.faces.size(); ++face_index) {
-        const auto& face = mesh.faces[face_index];
-        if (face.index_count == 0 || !face_is_translucent(face)) continue;
-        if (static_cast<std::uint64_t>(face.first_index) + face.index_count > mesh.indices.size())
-            throw std::runtime_error("translucent face draw range exceeds mesh index buffer");
+    for (const auto& batch : resources.opaque_batches) draw_range(batch, false);
+
+    thread_local std::vector<std::pair<double, std::size_t>> sorted_translucent_faces;
+    sorted_translucent_faces.clear();
+    sorted_translucent_faces.reserve(resources.translucent_faces.size());
+    for (std::size_t face_index = 0; face_index < resources.translucent_faces.size(); ++face_index) {
+        const auto& face = resources.translucent_faces[face_index];
         double center_depth = 0.0;
         for (std::uint32_t index = 0; index < face.index_count; ++index) {
-            const auto vertex_index = mesh.indices[face.first_index + index];
-            center_depth += projected[vertex_index].depth;
+            const auto vertex_index = mesh.indices[face.source_first_index + index];
+            center_depth += depth_for_vertex(vertex_index);
         }
         center_depth /= static_cast<double>(face.index_count);
-        translucent_faces.emplace_back(center_depth, face_index);
+        sorted_translucent_faces.emplace_back(center_depth, face_index);
     }
-    std::stable_sort(translucent_faces.begin(), translucent_faces.end(),
+    std::stable_sort(sorted_translucent_faces.begin(), sorted_translucent_faces.end(),
                      [](const auto& lhs, const auto& rhs) { return lhs.first < rhs.first; });
-    if (!translucent_faces.empty()) {
+    if (!sorted_translucent_faces.empty()) {
         vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, resources.translucent_pipeline);
-        for (const auto& [depth, face_index] : translucent_faces) {
+        for (const auto& [depth, face_index] : sorted_translucent_faces) {
             (void)depth;
-            draw_face(mesh.faces[face_index], true);
+            draw_range(resources.translucent_faces[face_index], true);
         }
     }
     vkCmdEndRenderPass(command);
