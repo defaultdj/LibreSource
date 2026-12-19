@@ -13,8 +13,6 @@
 
 #ifdef LIBRESOURCE_HAS_SDL3_VIEWER
 #include "libresource/app/sdl_viewer.hpp"
-#include "libresource/render/offscreen_renderer.hpp"
-#include "libresource/render/vulkan_context.hpp"
 #endif
 
 namespace libresource::app {
@@ -89,8 +87,10 @@ PreparedMapPreview prepare_map_preview(filesystem::GameFileSystem& files, std::s
     throw_if_cancelled(cancellation);
     report_progress(progress, MapPreviewLoadStage::loading_static_props, 0, 1);
     std::vector<model::PlacedModel> placed_models;
+    model::StaticPropLoadStats model_stats;
+    const auto triangles_before_props = mesh.stats.triangles;
     try {
-        placed_models = model::load_static_prop_models(files, static_props, cancellation);
+        placed_models = model::load_static_prop_models(files, static_props, cancellation, &model_stats);
     } catch (...) {
         if (cancellation.stop_requested()) throw MapPreviewCancelled{};
         throw;
@@ -98,6 +98,10 @@ PreparedMapPreview prepare_map_preview(filesystem::GameFileSystem& files, std::s
     throw_if_cancelled(cancellation);
     model::append_placed_models(mesh, placed_models);
     throw_if_cancelled(cancellation);
+    const auto added_prop_triangles = mesh.stats.triangles - triangles_before_props;
+    std::cerr << "[Models] World triangles before props: " << triangles_before_props << '\n'
+              << "[Models] World triangles after props: " << mesh.stats.triangles << '\n'
+              << "[Models] Added prop triangles: " << added_prop_triangles << '\n';
     report_progress(progress, MapPreviewLoadStage::loading_static_props, 1, 1);
 
     auto textures = model::load_scene_material_texture_sets(mesh, files,
@@ -115,16 +119,8 @@ int open_map_preview(PreparedMapPreview scene) {
     (void)scene;
     throw std::runtime_error("interactive map preview requires a build with Vulkan, glslc, and SDL3");
 #else
-    const render::VulkanContext context;
-    const render::OffscreenRenderer renderer(context);
     const auto title = scene.title + " — LibreSource map preview";
-    return run_sdl_viewer(title,
-        [&renderer, &scene](std::uint32_t width, std::uint32_t height,
-                            const render::OrbitCamera& camera) {
-            return renderer.render(scene.mesh, scene.textures.base, scene.textures.secondary,
-                                   scene.textures.alpha_test, scene.textures.alpha_test_reference,
-                                   scene.textures.translucent, width, height, true, camera);
-        }, scene.collision_map);
+    return run_sdl_viewer(title, scene.mesh, scene.textures, std::move(scene.collision_map));
 #endif
 }
 

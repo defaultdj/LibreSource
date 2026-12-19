@@ -19,6 +19,7 @@ add_library(libresource_core
     src/libresource/studio_model.cpp
     src/libresource/model_scene.cpp
     src/libresource/player_controller.cpp
+    src/render/realtime_scene.cpp
 )
 target_include_directories(libresource_core PUBLIC include)
 target_compile_features(libresource_core PUBLIC cxx_std_20)
@@ -60,7 +61,7 @@ if(LIBRESOURCE_ENABLE_VULKAN)
         if(LIBRESOURCE_GLSLC)
             set(LIBRESOURCE_SHADER_OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders")
             file(MAKE_DIRECTORY "${LIBRESOURCE_SHADER_OUTPUT_DIR}")
-            foreach(shader IN ITEMS map.vert map.frag)
+            foreach(shader IN ITEMS map.vert map.frag realtime.vert realtime.frag)
                 add_custom_command(
                     OUTPUT "${LIBRESOURCE_SHADER_OUTPUT_DIR}/${shader}.spv"
                     COMMAND "${LIBRESOURCE_GLSLC}" --target-env=vulkan1.0
@@ -114,8 +115,11 @@ if(LIBRESOURCE_ENABLE_SDL_VIEWER)
         target_link_libraries(libresource PRIVATE SDL3::SDL3)
         target_compile_definitions(libresource PRIVATE LIBRESOURCE_HAS_SDL3=1)
         if(LIBRESOURCE_VULKAN_RENDERER_AVAILABLE)
-            target_sources(libresource PRIVATE src/app/sdl_viewer.cpp)
-            target_compile_definitions(libresource PRIVATE LIBRESOURCE_HAS_SDL3_VIEWER=1)
+            target_sources(libresource PRIVATE src/app/sdl_viewer.cpp src/render/realtime_renderer.cpp)
+            target_compile_definitions(libresource PRIVATE
+                LIBRESOURCE_HAS_SDL3_VIEWER=1
+                LIBRESOURCE_SHADER_DIR="${LIBRESOURCE_SHADER_OUTPUT_DIR}"
+            )
             message(STATUS "SDL3 and Vulkan renderer found; interactive BSP preview enabled")
         else()
             message(STATUS "SDL3 found; graphical map browser enabled, interactive preview needs Vulkan and glslc")
@@ -132,6 +136,9 @@ if(LIBRESOURCE_BUILD_TESTS)
         target_link_libraries(libresource_${test_name}_tests PRIVATE libresource_core)
         add_test(NAME libresource_${test_name}_tests COMMAND libresource_${test_name}_tests)
     endforeach()
+    add_executable(libresource_realtime_scene_tests tests/realtime_scene_tests.cpp)
+    target_link_libraries(libresource_realtime_scene_tests PRIVATE libresource_core)
+    add_test(NAME libresource_realtime_scene_tests COMMAND libresource_realtime_scene_tests)
     add_executable(libresource_map_preview_tests tests/map_preview_tests.cpp src/app/map_preview.cpp)
     target_link_libraries(libresource_map_preview_tests PRIVATE libresource_core)
     add_test(NAME libresource_map_preview_tests COMMAND libresource_map_preview_tests)

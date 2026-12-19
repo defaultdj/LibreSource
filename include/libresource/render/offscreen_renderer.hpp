@@ -1,6 +1,7 @@
 #pragma once
 
 #include "libresource/bsp/geometry.hpp"
+#include "libresource/render/camera.hpp"
 #include "libresource/render/vulkan_context.hpp"
 #include "libresource/texture/vtf.hpp"
 
@@ -16,14 +17,6 @@ struct RgbaImage {
     std::uint32_t width{};
     std::uint32_t height{};
     std::vector<std::uint8_t> pixels;
-};
-
-struct OrbitCamera {
-    float yaw_degrees{45.0F};
-    float elevation_degrees{35.26439F};
-    float zoom{1.0F};
-    bool first_person{};
-    std::array<float, 3> position{};
 };
 
 // Small offscreen Vulkan renderer used for BSP bring-up and regression images.

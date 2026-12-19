@@ -327,7 +327,8 @@ void write_texture_ppm(const std::filesystem::path& path, const texture::RgbaTex
 
 std::vector<PlacedModel> load_static_prop_models(
     filesystem::GameFileSystem& game_files, const std::vector<bsp::StaticPropInstance>& static_props,
-    std::stop_token cancellation) {
+    std::stop_token cancellation, StaticPropLoadStats* stats) {
+    if (stats) *stats = {};
     struct ModelRequest {
         std::string path;
         std::int32_t skin{};
@@ -342,6 +343,12 @@ std::vector<PlacedModel> load_static_prop_models(
         if (request_indices.emplace(key, requests.size()).second)
             requests.push_back({prop.model_path, prop.skin});
     }
+    if (stats) {
+        stats->instances_found = static_props.size();
+        stats->unique_requests = requests.size();
+    }
+    std::cerr << "[Models] Static prop instances found: " << static_props.size() << '\n'
+              << "[Models] Unique model/skin requests: " << requests.size() << '\n';
 
     std::vector<std::shared_ptr<const StaticModel>> loaded_models(requests.size());
     std::vector<std::string> load_errors(requests.size());
@@ -399,11 +406,27 @@ std::vector<PlacedModel> load_static_prop_models(
     }
     if (worker_exception) std::rethrow_exception(worker_exception);
     if (cancellation.stop_requested()) throw std::runtime_error("static-prop model loading cancelled");
+    std::size_t loaded_unique = 0;
+    std::size_t failed_unique = 0;
+    std::size_t reported_errors = 0;
     for (std::size_t i = 0; i < requests.size(); ++i) {
-        if (!load_errors[i].empty())
-            std::cerr << "warning: skipping static prop " << requests[i].path << " (skin " << requests[i].skin << "): "
+        if (loaded_models[i]) ++loaded_unique;
+        if (load_errors[i].empty()) continue;
+        ++failed_unique;
+        if (reported_errors < 5) {
+            std::cerr << "[Models] Failed " << requests[i].path << " (skin " << requests[i].skin << "): "
                       << load_errors[i] << '\n';
+            ++reported_errors;
+        }
     }
+    if (failed_unique > reported_errors)
+        std::cerr << "[Models] Additional unique failures suppressed: " << (failed_unique - reported_errors) << '\n';
+    if (stats) {
+        stats->unique_models_loaded = loaded_unique;
+        stats->unique_models_failed = failed_unique;
+    }
+    std::cerr << "[Models] Successfully decoded unique models: " << loaded_unique << '\n'
+              << "[Models] Failed unique models: " << failed_unique << '\n';
 
     std::vector<PlacedModel> placed_models;
     placed_models.reserve(static_props.size());
@@ -416,6 +439,8 @@ std::vector<PlacedModel> load_static_prop_models(
         placed_models.push_back({std::filesystem::path(prop.model_path).stem().string(),
                                  prop.origin, prop.angles, loaded_models[found->second]});
     }
+    if (stats) stats->placed_instances = placed_models.size();
+    std::cerr << "[Models] Placed instances: " << placed_models.size() << '\n';
     return placed_models;
 }
 

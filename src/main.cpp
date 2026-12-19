@@ -399,20 +399,25 @@ int main(int argc, char** argv) {
             std::cerr << "Interactive BSP viewing requires SDL3 development files at configure time.\\n";
             return 2;
 #else
-            std::cout << "[1/6] Mounting game files...\n" << std::flush;
+            std::cout << "[1/5] Mounting game files...\n" << std::flush;
             libresource::filesystem::GameFileSystem game_files;
             game_files.mount_game_directory(argv[2]);
-            std::cout << "[2/6] Reading BSP map...\n" << std::flush;
-            const auto map = libresource::bsp::Map::open(argv[3]);
-            const auto map_pakfile = map.lump_bytes(40);
+            std::cout << "[2/5] Reading BSP map...\n" << std::flush;
+            auto map = std::make_shared<libresource::bsp::Map>(libresource::bsp::Map::open(argv[3]));
+            const auto map_pakfile = map->lump_bytes(40);
             if (!map_pakfile.empty()) game_files.mount_bsp_pakfile(map_pakfile);
-            std::cout << "[3/6] Building world geometry...\n" << std::flush;
-            auto mesh = libresource::bsp::build_triangle_mesh(map);
-            const auto static_props = map.static_props();
-            std::cout << "[4/6] Loading static props (" << static_props.size() << " instances)...\n" << std::flush;
-            const auto placed_models = libresource::model::load_static_prop_models(game_files, static_props);
+            std::cout << "[3/5] Building world geometry and loading models...\n" << std::flush;
+            auto mesh = libresource::bsp::build_triangle_mesh(*map);
+            const auto triangles_before_props = mesh.stats.triangles;
+            const auto static_props = map->static_props();
+            libresource::model::StaticPropLoadStats model_stats;
+            const auto placed_models = libresource::model::load_static_prop_models(
+                game_files, static_props, {}, &model_stats);
             libresource::model::append_placed_models(mesh, placed_models);
-            std::cout << "[5/6] Loading material textures...\n" << std::flush;
+            std::cerr << "[Models] World triangles before props: " << triangles_before_props << '\n'
+                      << "[Models] World triangles after props: " << mesh.stats.triangles << '\n'
+                      << "[Models] Added prop triangles: " << (mesh.stats.triangles - triangles_before_props) << '\n';
+            std::cout << "[4/5] Loading material textures...\n" << std::flush;
             libresource::model::SceneMaterialTextures texture_images;
             {
                 ProgressIndicator progress("Decoding material textures");
@@ -422,21 +427,11 @@ int main(int argc, char** argv) {
                     });
                 progress.mark_complete();
             }
-            std::cout << "Loaded " << mesh.stats.triangles << " triangles (including "
-                      << placed_models.size() << '/' << static_props.size() << " static props).\n"
-                      << "[6/6] Initializing Vulkan and opening the viewer...\n"
-                      << "Controls: drag with left mouse button to orbit, wheel to zoom, R resets, Esc closes.\n"
+            std::cout << "[5/5] Initializing Vulkan realtime renderer...\n"
+                      << "Controls: drag to orbit, wheel to zoom, P player mode, WASD move, Space jump, R reset, Esc closes.\n"
                       << std::flush;
-            const libresource::render::VulkanContext context;
-            const libresource::render::OffscreenRenderer renderer(context);
             const auto title = std::filesystem::path(argv[3]).filename().string() + " — LibreSource viewer";
-            return libresource::app::run_sdl_viewer(title,
-                [&renderer, &mesh, &texture_images](std::uint32_t width, std::uint32_t height,
-                                                    const libresource::render::OrbitCamera& camera) {
-                    return renderer.render(mesh, texture_images.base, texture_images.secondary,
-                                           texture_images.alpha_test, texture_images.alpha_test_reference,
-                                           texture_images.translucent, width, height, true, camera);
-                });
+            return libresource::app::run_sdl_viewer(title, mesh, texture_images, std::move(map));
 #endif
         }
         if (command == "bsp-obj") {
