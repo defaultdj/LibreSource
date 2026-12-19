@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <memory>
@@ -66,13 +67,18 @@ struct DialogResult {
     bool done{};
     bool failed{};
     std::string folder;
+    std::string error;
 };
 
 void SDLCALL folder_dialog_callback(void* userdata, const char* const* filelist, int) {
     auto& result = *static_cast<DialogResult*>(userdata);
     std::lock_guard lock(result.mutex);
-    if (!filelist) result.failed = true;
-    else if (filelist[0]) result.folder = filelist[0];
+    if (!filelist) {
+        result.failed = true;
+        if (const char* error = SDL_GetError()) result.error = error;
+    } else if (filelist[0]) {
+        result.folder = filelist[0];
+    }
     result.done = true;
 }
 
@@ -109,18 +115,79 @@ void draw_center_message(SdlSession& ui, const std::string& title, const std::st
     (void)SDL_RenderPresent(ui.renderer);
 }
 
+std::optional<std::filesystem::path> enter_game_folder(SdlSession& ui, const std::string& message) {
+    std::string path;
+    (void)SDL_StartTextInput(ui.window);
+    for (;;) {
+        color(ui.renderer, 13, 19, 29);
+        (void)SDL_RenderClear(ui.renderer);
+        color(ui.renderer, 93, 196, 255);
+        draw_text(ui.renderer, 40.0F, 42.0F, "LIBRESOURCE  /  SOURCE MAP PREVIEW");
+        color(ui.renderer, 238, 243, 250);
+        draw_text(ui.renderer, 40.0F, 125.0F, "Enter a Source game folder");
+        color(ui.renderer, 167, 182, 202);
+        draw_text(ui.renderer, 40.0F, 165.0F, message.substr(0, 110));
+        color(ui.renderer, 23, 34, 49);
+        const SDL_FRect path_box{32.0F, 220.0F, 840.0F, 44.0F};
+        (void)SDL_RenderFillRect(ui.renderer, &path_box);
+        color(ui.renderer, 238, 243, 250);
+        const auto visible_path = path.size() > 100 ? path.substr(path.size() - 100) : path;
+        draw_text(ui.renderer, 44.0F, 236.0F, visible_path.empty() ? "Type or paste a folder path..." : visible_path);
+        color(ui.renderer, 93, 196, 255);
+        draw_text(ui.renderer, 40.0F, 310.0F, "Enter: continue    Esc: cancel    Ctrl+V: paste path");
+        (void)SDL_RenderPresent(ui.renderer);
+
+        SDL_Event event{};
+        while (SDL_PollEvent(&event)) {
+            if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED ||
+                (event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_ESCAPE)) {
+                (void)SDL_StopTextInput(ui.window);
+                return std::nullopt;
+            }
+            if (event.type == SDL_EVENT_TEXT_INPUT && path.size() < 4096) {
+                path.append(event.text.text, std::min(std::strlen(event.text.text), 4096 - path.size()));
+                continue;
+            }
+            if (event.type != SDL_EVENT_KEY_DOWN || event.key.repeat) continue;
+            if (event.key.key == SDLK_BACKSPACE && !path.empty()) {
+                path.pop_back();
+                while (!path.empty() && (static_cast<unsigned char>(path.back()) & 0xC0U) == 0x80U)
+                    path.pop_back();
+            } else if (event.key.key == SDLK_V && (event.key.mod & SDL_KMOD_CTRL) && path.size() < 4096) {
+                if (char* clipboard = SDL_GetClipboardText()) {
+                    path.append(clipboard, std::min(std::strlen(clipboard), 4096 - path.size()));
+                    SDL_free(clipboard);
+                }
+            } else if ((event.key.key == SDLK_RETURN || event.key.key == SDLK_KP_ENTER) && !path.empty()) {
+                (void)SDL_StopTextInput(ui.window);
+                return std::filesystem::path(path);
+            }
+        }
+        SDL_Delay(16);
+    }
+}
+
 std::optional<std::filesystem::path> choose_game_folder(SdlSession& ui) {
     DialogResult result;
     SDL_ShowOpenFolderDialog(folder_dialog_callback, &result, ui.window, nullptr, false);
     bool quit_requested = false;
     for (;;) {
+        bool done = false;
+        bool failed = false;
+        std::string folder;
+        std::string error;
         {
             std::lock_guard lock(result.mutex);
-            if (result.done) {
-                if (quit_requested || result.folder.empty()) return std::nullopt;
-                if (result.failed) throw std::runtime_error("native folder picker failed");
-                return std::filesystem::path(result.folder);
-            }
+            done = result.done;
+            failed = result.failed;
+            folder = result.folder;
+            error = result.error;
+        }
+        if (done) {
+            if (quit_requested) return std::nullopt;
+            if (failed) return enter_game_folder(ui, "System folder picker failed: " + error);
+            if (folder.empty()) return std::nullopt;
+            return std::filesystem::path(folder);
         }
         quit_requested = poll_quit(ui.window) || quit_requested;
         draw_center_message(ui, "Choose a Source game folder",
@@ -394,41 +461,59 @@ std::optional<PreparedMapPreview> prepare_with_progress(
 
 int launch_gui(const std::filesystem::path& requested_path) {
     std::filesystem::path game_path = requested_path;
-    if (game_path.empty()) {
-        SdlSession chooser;
-        const auto selected = choose_game_folder(chooser);
-        if (!selected) return 0;
-        game_path = *selected;
-    }
-    const auto game_directory = find_game_directory(game_path);
-    if (!game_directory)
-        throw std::runtime_error("selected folder does not contain a Source gameinfo.txt");
-    auto files = std::make_unique<filesystem::GameFileSystem>();
-    files->mount_game_directory(*game_directory);
-    const auto maps = files->find_files("maps", ".bsp", std::numeric_limits<std::size_t>::max());
-    if (maps.empty()) throw std::runtime_error("no BSP maps were found below the selected game content");
-
     for (;;) {
-        std::optional<PreparedMapPreview> selected_scene;
-        {
-            SdlSession ui;
-            const auto selection = browse_maps(ui, maps, game_directory->string());
-            if (selection.quit || !selection.preview_map) return 0;
-            try {
-                selected_scene = prepare_with_progress(ui, *files, *selection.preview_map);
-            } catch (const std::exception& error) {
-                draw_center_message(ui, "Could not prepare map", error.what(), "Press Esc to return.");
-                bool done = false;
-                while (!done) {
-                    SDL_Event event{};
-                    while (SDL_PollEvent(&event))
-                        if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED ||
-                            (event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_ESCAPE)) done = true;
-                    SDL_Delay(16);
+        if (game_path.empty()) {
+            SdlSession chooser;
+            const auto selected = choose_game_folder(chooser);
+            if (!selected) return 0;
+            game_path = *selected;
+        }
+
+        std::optional<std::filesystem::path> game_directory;
+        std::unique_ptr<filesystem::GameFileSystem> files;
+        std::vector<std::string> maps;
+        std::string setup_error;
+        try {
+            game_directory = find_game_directory(game_path);
+            if (!game_directory)
+                throw std::runtime_error("selected folder does not contain a Source gameinfo.txt");
+            files = std::make_unique<filesystem::GameFileSystem>();
+            files->mount_game_directory(*game_directory);
+            maps = files->find_files("maps", ".bsp", std::numeric_limits<std::size_t>::max());
+            if (maps.empty()) throw std::runtime_error("no BSP maps were found below the selected game content");
+        } catch (const std::exception& error) {
+            setup_error = error.what();
+        }
+        if (!setup_error.empty()) {
+            SdlSession prompt;
+            const auto selected = enter_game_folder(prompt, setup_error + " Enter another folder path, or press Esc to quit.");
+            if (!selected) return 0;
+            game_path = *selected;
+            continue;
+        }
+
+        for (;;) {
+            std::optional<PreparedMapPreview> selected_scene;
+            {
+                SdlSession ui;
+                const auto selection = browse_maps(ui, maps, game_directory->string());
+                if (selection.quit || !selection.preview_map) return 0;
+                try {
+                    selected_scene = prepare_with_progress(ui, *files, *selection.preview_map);
+                } catch (const std::exception& error) {
+                    draw_center_message(ui, "Could not prepare map", error.what(), "Press Esc to return.");
+                    bool done = false;
+                    while (!done) {
+                        SDL_Event event{};
+                        while (SDL_PollEvent(&event))
+                            if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED ||
+                                (event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_ESCAPE)) done = true;
+                        SDL_Delay(16);
+                    }
                 }
             }
+            if (selected_scene) (void)open_map_preview(std::move(*selected_scene));
         }
-        if (selected_scene) (void)open_map_preview(std::move(*selected_scene));
     }
 }
 #endif
