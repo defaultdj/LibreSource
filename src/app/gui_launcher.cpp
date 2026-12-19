@@ -107,6 +107,13 @@ void draw_center_message(SdlSession& ui, const std::string& title, const std::st
     (void)SDL_RenderPresent(ui.renderer);
 }
 
+void erase_last_utf8_codepoint(std::string& text) {
+    if (text.empty()) return;
+    text.pop_back();
+    while (!text.empty() && (static_cast<unsigned char>(text.back()) & 0xC0U) == 0x80U)
+        text.pop_back();
+}
+
 std::optional<std::filesystem::path> enter_game_folder(SdlSession& ui, const std::string& message) {
     std::string path;
     (void)SDL_StartTextInput(ui.window);
@@ -142,9 +149,7 @@ std::optional<std::filesystem::path> enter_game_folder(SdlSession& ui, const std
             }
             if (event.type != SDL_EVENT_KEY_DOWN || event.key.repeat) continue;
             if (event.key.key == SDLK_BACKSPACE && !path.empty()) {
-                path.pop_back();
-                while (!path.empty() && (static_cast<unsigned char>(path.back()) & 0xC0U) == 0x80U)
-                    path.pop_back();
+                erase_last_utf8_codepoint(path);
             } else if (event.key.key == SDLK_V && (event.key.mod & SDL_KMOD_CTRL) && path.size() < 4096) {
                 if (char* clipboard = SDL_GetClipboardText()) {
                     path.append(clipboard, std::min(std::strlen(clipboard), 4096 - path.size()));
@@ -403,7 +408,7 @@ void draw_browser(SdlSession& ui, const std::vector<std::string>& maps,
     draw_text(ui.renderer, 675.0F, static_cast<float>(height - 58), "OPEN PREVIEW");
     color(ui.renderer, 167, 182, 202);
     draw_text(ui.renderer, 28.0F, static_cast<float>(height - 58),
-              "Up/Down: select   PgUp/PgDn: page   Home/End: jump   Esc: quit");
+              "Type to filter   Ctrl+V: paste   Up/Down: select   PgUp/PgDn: page   Home/End: jump   Esc: quit");
     (void)SDL_RenderPresent(ui.renderer);
 }
 
@@ -434,7 +439,7 @@ BrowserResult browse_maps(SdlSession& ui, const std::vector<std::string>& maps,
                 return {true, std::nullopt};
             }
             if (event.type == SDL_EVENT_TEXT_INPUT && filter.size() < 80) {
-                filter.append(event.text.text);
+                filter.append(event.text.text, std::min(std::strlen(event.text.text), 80 - filter.size()));
                 selected = 0;
                 continue;
             }
@@ -476,14 +481,23 @@ BrowserResult browse_maps(SdlSession& ui, const std::vector<std::string>& maps,
             }
             if (event.type != SDL_EVENT_KEY_DOWN || event.key.repeat) continue;
             const auto key = event.key.key;
-            if (key == SDLK_ESCAPE) {
+            if ((event.key.mod & SDL_KMOD_CTRL) && key == SDLK_A) {
+                filter.clear();
+                selected = 0;
+            } else if ((event.key.mod & SDL_KMOD_CTRL) && key == SDLK_V && filter.size() < 80) {
+                if (char* clipboard = SDL_GetClipboardText()) {
+                    filter.append(clipboard, std::min(std::strlen(clipboard), 80 - filter.size()));
+                    SDL_free(clipboard);
+                    selected = 0;
+                }
+            } else if (key == SDLK_ESCAPE) {
                 if (!filter.empty()) { filter.clear(); selected = 0; }
                 else {
                     (void)SDL_StopTextInput(ui.window);
                     return {true, std::nullopt};
                 }
             } else if (key == SDLK_BACKSPACE && !filter.empty()) {
-                filter.pop_back();
+                erase_last_utf8_codepoint(filter);
                 selected = 0;
             } else if (key == SDLK_UP && selected > 0) {
                 --selected;
