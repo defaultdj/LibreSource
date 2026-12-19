@@ -327,6 +327,7 @@ std::optional<std::filesystem::path> discover_steam_game_path() {
 struct BrowserResult {
     bool quit{};
     std::optional<std::string> preview_map;
+    bool change_game_folder{};
 };
 
 void draw_browser(SdlSession& ui, const std::vector<std::string>& maps,
@@ -378,12 +379,17 @@ void draw_browser(SdlSession& ui, const std::vector<std::string>& maps,
     color(ui.renderer, 167, 182, 202);
     draw_text(ui.renderer, 666.0F, 230.0F, std::to_string(visible.size()) + " / " +
               std::to_string(maps.size()) + " maps");
-    draw_text(ui.renderer, 666.0F, 276.0F, "Enter or V opens the orbit preview.");
+    draw_text(ui.renderer, 666.0F, 276.0F, "Enter or double-click opens preview.");
     draw_text(ui.renderer, 666.0F, 300.0F, "Drag to orbit; wheel to zoom; Esc closes preview.");
     if (!message.empty()) {
         color(ui.renderer, 255, 189, 99);
         draw_text(ui.renderer, 666.0F, 348.0F, message);
     }
+    color(ui.renderer, 93, 196, 255);
+    const SDL_FRect change_game_button{666.0F, 390.0F, 218.0F, 40.0F};
+    (void)SDL_RenderFillRect(ui.renderer, &change_game_button);
+    color(ui.renderer, 13, 19, 29);
+    draw_text(ui.renderer, 690.0F, 404.0F, "CHANGE GAME FOLDER");
 
     color(ui.renderer, 93, 196, 255);
     const SDL_FRect open_button{644.0F, static_cast<float>(height - 72), 218.0F, 40.0F};
@@ -447,6 +453,12 @@ BrowserResult browse_maps(SdlSession& ui, const std::vector<std::string>& maps,
                         }
                     }
                 }
+                const SDL_FRect change_game_button{666.0F, 390.0F, 218.0F, 40.0F};
+                if (event.button.x >= change_game_button.x && event.button.x <= change_game_button.x + change_game_button.w &&
+                    event.button.y >= change_game_button.y && event.button.y <= change_game_button.y + change_game_button.h) {
+                    (void)SDL_StopTextInput(ui.window);
+                    return {false, std::nullopt, true};
+                }
                 int output_width = kWindowWidth, output_height = kWindowHeight;
                 (void)SDL_GetCurrentRenderOutputSize(ui.renderer, &output_width, &output_height);
                 const SDL_FRect open_button{644.0F, static_cast<float>(output_height - 72), 218.0F, 40.0F};
@@ -480,7 +492,7 @@ BrowserResult browse_maps(SdlSession& ui, const std::vector<std::string>& maps,
                 selected = 0;
             } else if (key == SDLK_END && !visible.empty()) {
                 selected = visible.size() - 1;
-            } else if ((key == SDLK_RETURN || key == SDLK_KP_ENTER || key == SDLK_V) && !visible.empty()) {
+            } else if ((key == SDLK_RETURN || key == SDLK_KP_ENTER) && !visible.empty()) {
                 (void)SDL_StopTextInput(ui.window);
                 return {false, maps[visible[selected]]};
             }
@@ -593,38 +605,52 @@ int launch_gui(const std::filesystem::path& requested_path) {
         save_game_path(*game_directory);
 
         for (;;) {
-            SdlSession ui;
-            const auto selection = browse_maps(ui, maps, game_directory->string());
-            if (selection.quit || !selection.preview_map) return 0;
-#ifndef LIBRESOURCE_HAS_SDL3_VIEWER
-            draw_center_message(ui, "Interactive preview is unavailable",
-                                "This build has SDL3 but no Vulkan renderer.",
-                                "Install the Vulkan SDK and glslc, rebuild, then press any key to return.");
-            bool done = false;
-            while (!done) {
-                SDL_Event event{};
-                while (SDL_PollEvent(&event)) {
-                    if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)
-                        return 0;
-                    if (event.type == SDL_EVENT_KEY_DOWN) done = true;
-                }
-                SDL_Delay(16);
-            }
-#else
+            bool change_game_folder = false;
             std::optional<PreparedMapPreview> selected_scene;
-            try {
-                selected_scene = prepare_with_progress(ui, *files, *selection.preview_map);
-            } catch (const std::exception& error) {
-                draw_center_message(ui, "Could not prepare map", error.what(), "Press Esc to return.");
-                bool done = false;
-                while (!done) {
-                    SDL_Event event{};
-                    while (SDL_PollEvent(&event))
-                        if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED ||
-                            (event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_ESCAPE)) done = true;
-                    SDL_Delay(16);
+            {
+                SdlSession ui;
+                const auto selection = browse_maps(ui, maps, game_directory->string());
+                if (selection.quit) return 0;
+                if (selection.change_game_folder) {
+                    const auto selected = enter_game_folder(ui, "Enter the new game folder path and press Enter.");
+                    if (selected) {
+                        game_path = *selected;
+                        change_game_folder = true;
+                    }
+                } else if (selection.preview_map) {
+#ifndef LIBRESOURCE_HAS_SDL3_VIEWER
+                    draw_center_message(ui, "Interactive preview is unavailable",
+                                        "This build has SDL3 but no Vulkan renderer.",
+                                        "Install the Vulkan SDK and glslc, rebuild, then press any key to return.");
+                    bool done = false;
+                    while (!done) {
+                        SDL_Event event{};
+                        while (SDL_PollEvent(&event)) {
+                            if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)
+                                return 0;
+                            if (event.type == SDL_EVENT_KEY_DOWN) done = true;
+                        }
+                        SDL_Delay(16);
+                    }
+#else
+                    try {
+                        selected_scene = prepare_with_progress(ui, *files, *selection.preview_map);
+                    } catch (const std::exception& error) {
+                        draw_center_message(ui, "Could not prepare map", error.what(), "Press Esc to return.");
+                        bool done = false;
+                        while (!done) {
+                            SDL_Event event{};
+                            while (SDL_PollEvent(&event))
+                                if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED ||
+                                    (event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_ESCAPE)) done = true;
+                            SDL_Delay(16);
+                        }
+                    }
+#endif
                 }
             }
+            if (change_game_folder) break;
+#ifdef LIBRESOURCE_HAS_SDL3_VIEWER
             if (selected_scene) (void)open_map_preview(std::move(*selected_scene));
 #endif
         }
