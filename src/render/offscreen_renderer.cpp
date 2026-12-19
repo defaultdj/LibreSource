@@ -167,7 +167,7 @@ VkShaderModule shader_module(VkDevice device, const std::string& path) {
 }
 
 struct ScreenPoint { double x, y, depth; };
-struct GpuVertex { std::array<float, 3> position; std::array<float, 2> uv; std::array<float, 3> light; float blend_alpha; };
+struct GpuVertex { std::array<float, 4> position; std::array<float, 2> uv; std::array<float, 3> light; float blend_alpha; };
 struct MaterialPushConstants { float alpha_test_enabled; float alpha_test_reference; float translucent_enabled; };
 } // namespace
 
@@ -201,8 +201,13 @@ RgbaImage OffscreenRenderer::render(
     if (width == 0 || height == 0 || width > 4096 || height > 4096)
         throw std::runtime_error("render dimensions must be between 1 and 4096 pixels");
     if (!std::isfinite(camera.yaw_degrees)) throw std::runtime_error("camera yaw must be finite");
-    if (!std::isfinite(camera.elevation_degrees) || camera.elevation_degrees < 1.0F || camera.elevation_degrees > 89.0F)
-        throw std::runtime_error("camera elevation must be between 1 and 89 degrees");
+    if (!std::isfinite(camera.elevation_degrees) ||
+        (camera.first_person ? (camera.elevation_degrees < -89.0F || camera.elevation_degrees > 89.0F)
+                             : (camera.elevation_degrees < 1.0F || camera.elevation_degrees > 89.0F)))
+        throw std::runtime_error("camera elevation is outside its supported range");
+    if (camera.first_person && !std::all_of(camera.position.begin(), camera.position.end(),
+            [](float component) { return std::isfinite(component); }))
+        throw std::runtime_error("first-person camera position must be finite");
     if (!std::isfinite(camera.zoom) || camera.zoom < 0.05F || camera.zoom > 32.0F)
         throw std::runtime_error("camera zoom must be between 0.05 and 32");
     if (mesh.indices.size() > std::numeric_limits<std::uint32_t>::max())
@@ -263,10 +268,21 @@ RgbaImage OffscreenRenderer::render(
     for (const auto& vertex : mesh.vertices) {
         const double x = vertex.position[0], y = vertex.position[1], z = vertex.position[2];
         if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) throw std::runtime_error("mesh has non-finite coordinates");
-        const double horizontal_depth = cos_yaw * x + sin_yaw * y;
-        const double px = sin_yaw * x - cos_yaw * y;
-        const double py = sin_elevation * horizontal_depth - cos_elevation * z;
-        const double depth = cos_elevation * horizontal_depth + sin_elevation * z;
+        double px{}, py{}, depth{};
+        if (camera.first_person) {
+            const double dx = x - camera.position[0];
+            const double dy = y - camera.position[1];
+            const double dz = z - camera.position[2];
+            const double horizontal = cos_yaw * dx + sin_yaw * dy;
+            px = -sin_yaw * dx + cos_yaw * dy;
+            py = -sin_elevation * horizontal + cos_elevation * dz;
+            depth = cos_elevation * horizontal + sin_elevation * dz;
+        } else {
+            const double horizontal_depth = cos_yaw * x + sin_yaw * y;
+            px = sin_yaw * x - cos_yaw * y;
+            py = sin_elevation * horizontal_depth - cos_elevation * z;
+            depth = cos_elevation * horizontal_depth + sin_elevation * z;
+        }
         projected.push_back({px, py, depth});
         min_x = std::min(min_x, px); max_x = std::max(max_x, px);
         min_y = std::min(min_y, py); max_y = std::max(max_y, py);
@@ -284,14 +300,27 @@ RgbaImage OffscreenRenderer::render(
     gpu_vertices.reserve(projected.size());
     for (std::size_t i = 0; i < projected.size(); ++i) {
         const auto& point = projected[i];
-        const float clip_x = static_cast<float>((point.x - center_x) * pixels_per_unit * 2.0 / width);
-        // Vulkan's positive-height viewport maps positive NDC Y toward the bottom.
-        // point.y is already camera-space screen-down (world Z projects negative).
-        const float clip_y = static_cast<float>((point.y - center_y) * pixels_per_unit * 2.0 / height);
-        const float clip_z = static_cast<float>(0.05 + 0.9 * (max_depth - point.depth) / depth_span);
+        float clip_x{}, clip_y{}, clip_z{}, clip_w{1.0F};
+        if (camera.first_person) {
+            constexpr double near_plane = 2.0;
+            constexpr double far_plane = 32768.0;
+            constexpr double vertical_fov = 75.0 * pi / 180.0;
+            const double focal = 1.0 / std::tan(vertical_fov * 0.5);
+            clip_w = static_cast<float>(point.depth);
+            clip_x = static_cast<float>(point.x * focal * height / width);
+            // Vulkan's positive-height viewport maps positive NDC Y toward the bottom.
+            clip_y = static_cast<float>(-point.y * focal);
+            clip_z = static_cast<float>((far_plane / (far_plane - near_plane)) * point.depth -
+                                        (near_plane * far_plane) / (far_plane - near_plane));
+        } else {
+            clip_x = static_cast<float>((point.x - center_x) * pixels_per_unit * 2.0 / width);
+            // point.y is already camera-space screen-down (world Z projects negative).
+            clip_y = static_cast<float>((point.y - center_y) * pixels_per_unit * 2.0 / height);
+            clip_z = static_cast<float>(0.05 + 0.9 * (max_depth - point.depth) / depth_span);
+        }
         const std::array<float, 3> vertex_light = apply_vertex_lighting
             ? mesh.vertices[i].light : std::array<float, 3>{1.0F, 1.0F, 1.0F};
-        gpu_vertices.push_back({{clip_x, clip_y, clip_z}, mesh.vertices[i].uv, vertex_light,
+        gpu_vertices.push_back({{clip_x, clip_y, clip_z, clip_w}, mesh.vertices[i].uv, vertex_light,
                                 std::clamp(mesh.vertices[i].blend_alpha, 0.0F, 1.0F)});
     }
 
@@ -431,7 +460,7 @@ RgbaImage OffscreenRenderer::render(
     binding.stride = sizeof(GpuVertex);
     binding.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
     const std::array<VkVertexInputAttributeDescription, 4> attributes{{
-        {0, 0, VK_FORMAT_R32G32B32_SFLOAT, static_cast<std::uint32_t>(offsetof(GpuVertex, position))},
+        {0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, static_cast<std::uint32_t>(offsetof(GpuVertex, position))},
         {1, 0, VK_FORMAT_R32G32_SFLOAT, static_cast<std::uint32_t>(offsetof(GpuVertex, uv))},
         {2, 0, VK_FORMAT_R32G32B32_SFLOAT, static_cast<std::uint32_t>(offsetof(GpuVertex, light))},
         {3, 0, VK_FORMAT_R32_SFLOAT, static_cast<std::uint32_t>(offsetof(GpuVertex, blend_alpha))}

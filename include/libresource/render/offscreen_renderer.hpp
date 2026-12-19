@@ -22,6 +22,8 @@ struct OrbitCamera {
     float yaw_degrees{45.0F};
     float elevation_degrees{35.26439F};
     float zoom{1.0F};
+    bool first_person{};
+    std::array<float, 3> position{};
 };
 
 // Small offscreen Vulkan renderer used for BSP bring-up and regression images.

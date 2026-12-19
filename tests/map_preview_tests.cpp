@@ -42,6 +42,8 @@ int main() {
         [&progress](const auto& update) { progress.push_back(update); });
 
     require(scene.title == "preview_fixture.bsp", "prepared scene title does not match map filename");
+    require(scene.collision_map && scene.collision_map->version() == 20,
+            "prepared scene did not retain the parsed map for player collision");
     require(scene.mesh.vertices.empty() && scene.mesh.indices.empty(), "empty BSP fixture unexpectedly produced geometry");
     require(scene.textures.base.size() == 1 && scene.textures.base[0].width == 1 &&
             scene.textures.base[0].height == 1 && scene.textures.base[0].pixels ==

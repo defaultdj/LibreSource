@@ -53,17 +53,17 @@ PreparedMapPreview prepare_map_preview(filesystem::GameFileSystem& files, std::s
     auto bytes = files.read(game_path);
     throw_if_cancelled(cancellation);
     if (!bytes) throw std::runtime_error("map file was not found in mounted game content: " + std::string(game_path));
-    const auto map = bsp::Map::from_bytes(std::move(*bytes), std::filesystem::path(game_path));
+    auto map = std::make_shared<bsp::Map>(bsp::Map::from_bytes(std::move(*bytes), std::filesystem::path(game_path)));
     throw_if_cancelled(cancellation);
     report_progress(progress, MapPreviewLoadStage::reading_map, 1, 1);
 
     ScopedBspPakfileMount pakfile_mount(files);
-    pakfile_mount.mount(map.lump_bytes(40));
+    pakfile_mount.mount(map->lump_bytes(40));
     throw_if_cancelled(cancellation);
     report_progress(progress, MapPreviewLoadStage::building_geometry, 0, 1);
     bsp::TriangleMesh mesh;
     try {
-        mesh = bsp::build_triangle_mesh(map, std::nullopt, cancellation);
+        mesh = bsp::build_triangle_mesh(*map, std::nullopt, cancellation);
     } catch (...) {
         if (cancellation.stop_requested()) throw MapPreviewCancelled{};
         throw;
@@ -73,7 +73,7 @@ PreparedMapPreview prepare_map_preview(filesystem::GameFileSystem& files, std::s
 
     std::vector<bsp::StaticPropInstance> static_props;
     try {
-        static_props = map.static_props();
+        static_props = map->static_props();
     } catch (const std::exception& error) {
         std::cerr << "warning: omitting static props from map preview: " << error.what() << '\n';
     }
@@ -98,7 +98,7 @@ PreparedMapPreview prepare_map_preview(filesystem::GameFileSystem& files, std::s
         });
     throw_if_cancelled(cancellation);
     report_progress(progress, MapPreviewLoadStage::ready, 1, 1);
-    return {std::filesystem::path(game_path).filename().string(), std::move(mesh), std::move(textures)};
+    return {std::filesystem::path(game_path).filename().string(), std::move(mesh), std::move(textures), std::move(map)};
 }
 
 int open_map_preview(PreparedMapPreview scene) {
@@ -115,7 +115,7 @@ int open_map_preview(PreparedMapPreview scene) {
             return renderer.render(scene.mesh, scene.textures.base, scene.textures.secondary,
                                    scene.textures.alpha_test, scene.textures.alpha_test_reference,
                                    scene.textures.translucent, width, height, true, camera);
-        });
+        }, scene.collision_map);
 #endif
 }
 

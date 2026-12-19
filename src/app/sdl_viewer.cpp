@@ -1,5 +1,7 @@
 #include "libresource/app/sdl_viewer.hpp"
 
+#include "libresource/player/controller.hpp"
+
 #include <SDL3/SDL.h>
 
 #include <algorithm>
@@ -14,6 +16,7 @@
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace libresource::app {
 namespace {
@@ -136,7 +139,8 @@ private:
 };
 } // namespace
 
-int run_sdl_viewer(const std::string& title, InteractiveRender render_scene) {
+int run_sdl_viewer(const std::string& title, InteractiveRender render_scene,
+                   std::shared_ptr<const bsp::Map> collision_map) {
     if (!render_scene) throw std::runtime_error("interactive viewer requires a scene renderer");
     SdlSession session;
     if (!SDL_Init(SDL_INIT_VIDEO)) throw_sdl_error("SDL_Init");
@@ -151,6 +155,13 @@ int run_sdl_viewer(const std::string& title, InteractiveRender render_scene) {
 
     RenderWorker render_worker(std::move(render_scene));
     render::OrbitCamera camera;
+    render::OrbitCamera saved_orbit_camera;
+    player::Controller player_controller;
+    std::vector<bsp::PlayerSpawnPoint> spawn_points;
+    if (collision_map) spawn_points = collision_map->player_spawn_points();
+    player::State player_state;
+    float player_pitch = 0.0F;
+    bool player_mode = false;
     bool dirty = true;
     bool dragging = false;
     bool first_frame = true;
@@ -160,6 +171,7 @@ int run_sdl_viewer(const std::string& title, InteractiveRender render_scene) {
     float last_mouse_y = 0.0F;
     auto last_camera_change = std::chrono::steady_clock::now() - std::chrono::milliseconds(250);
     auto last_preview_request = last_camera_change;
+    auto last_tick = std::chrono::steady_clock::now();
     const auto queue_render = [&](bool draft) {
         int width = 0, height = 0;
         if (!SDL_GetCurrentRenderOutputSize(session.renderer, &width, &height))
@@ -182,6 +194,14 @@ int run_sdl_viewer(const std::string& title, InteractiveRender render_scene) {
         }
         return true;
     };
+    const auto update_player_camera = [&] {
+        camera.first_person = true;
+        camera.position = player_state.origin;
+        camera.position[2] += 64.0F;
+        camera.yaw_degrees = player_state.yaw_degrees;
+        camera.elevation_degrees = player_pitch;
+        camera.zoom = 1.0F;
+    };
     int result = 0;
     while (result == 0) {
         SDL_Event event{};
@@ -195,20 +215,58 @@ int run_sdl_viewer(const std::string& title, InteractiveRender render_scene) {
                 last_camera_change = std::chrono::steady_clock::now();
             } else if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat) {
                 if (event.key.key == SDLK_ESCAPE || event.key.key == SDLK_Q) result = 1;
-                else if (event.key.key == SDLK_R) {
+                else if (event.key.key == SDLK_P) {
+                    if (!player_mode && !spawn_points.empty()) {
+                        saved_orbit_camera = camera;
+                        player_state = player_controller.spawn_at(spawn_points.front());
+                        player_pitch = 0.0F;
+                        player_mode = true;
+                        if (!SDL_SetWindowRelativeMouseMode(session.window, true))
+                            throw_sdl_error("SDL_SetWindowRelativeMouseMode");
+                        update_player_camera();
+                        SDL_SetWindowTitle(session.window,
+                            (title + " — WASD move | Space jump | mouse look | P return to orbit | Esc close").c_str());
+                    } else if (!player_mode) {
+                        SDL_SetWindowTitle(session.window,
+                            (title + " — no recognized player spawn in this BSP").c_str());
+                    } else if (player_mode) {
+                        player_mode = false;
+                        if (!SDL_SetWindowRelativeMouseMode(session.window, false))
+                            throw_sdl_error("SDL_SetWindowRelativeMouseMode");
+                        camera = saved_orbit_camera;
+                        SDL_SetWindowTitle(session.window,
+                            (title + " — drag orbit | wheel zoom | P play | R reset | Esc close").c_str());
+                    }
                     render_worker.invalidate();
-                    camera = {};
                     dirty = true;
-                    final_quality_pending = true;
+                    final_quality_pending = !player_mode;
+                    last_camera_change = std::chrono::steady_clock::now();
+                } else if (event.key.key == SDLK_R) {
+                    render_worker.invalidate();
+                    if (player_mode && !spawn_points.empty()) {
+                        player_state = player_controller.spawn_at(spawn_points.front());
+                        player_pitch = 0.0F;
+                        update_player_camera();
+                    } else {
+                        camera = {};
+                    }
+                    dirty = true;
+                    final_quality_pending = !player_mode;
                     last_camera_change = std::chrono::steady_clock::now();
                 }
-            } else if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && event.button.button == SDL_BUTTON_LEFT) {
+            } else if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && event.button.button == SDL_BUTTON_LEFT && !player_mode) {
                 dragging = true;
                 last_mouse_x = event.button.x;
                 last_mouse_y = event.button.y;
             } else if (event.type == SDL_EVENT_MOUSE_BUTTON_UP && event.button.button == SDL_BUTTON_LEFT) {
                 dragging = false;
                 if (final_quality_pending) dirty = true;
+                last_camera_change = std::chrono::steady_clock::now();
+            } else if (event.type == SDL_EVENT_MOUSE_MOTION && player_mode) {
+                player_state.yaw_degrees += event.motion.xrel * 0.12F;
+                player_pitch = std::clamp(player_pitch - event.motion.yrel * 0.12F, -85.0F, 85.0F);
+                update_player_camera();
+                dirty = true;
                 last_camera_change = std::chrono::steady_clock::now();
             } else if (event.type == SDL_EVENT_MOUSE_MOTION && dragging) {
                 const float dx = event.motion.x - last_mouse_x;
@@ -221,7 +279,7 @@ int run_sdl_viewer(const std::string& title, InteractiveRender render_scene) {
                 dirty = true;
                 final_quality_pending = true;
                 last_camera_change = std::chrono::steady_clock::now();
-            } else if (event.type == SDL_EVENT_MOUSE_WHEEL) {
+            } else if (event.type == SDL_EVENT_MOUSE_WHEEL && !player_mode) {
                 render_worker.invalidate();
                 camera.zoom = std::clamp(camera.zoom * std::exp(event.wheel.y * 0.12F), 0.1F, 12.0F);
                 dirty = true;
@@ -230,6 +288,28 @@ int run_sdl_viewer(const std::string& title, InteractiveRender render_scene) {
             }
         }
         if (result != 0) break;
+
+        const auto tick = std::chrono::steady_clock::now();
+        const float delta_seconds = std::chrono::duration<float>(tick - last_tick).count();
+        last_tick = tick;
+        if (player_mode && collision_map) {
+            int key_count = 0;
+            const bool* keys = SDL_GetKeyboardState(&key_count);
+            const auto pressed = [keys, key_count](SDL_Scancode scan) {
+                return static_cast<int>(scan) < key_count && keys[scan];
+            };
+            const player::Input input{
+                static_cast<float>(pressed(SDL_SCANCODE_W)) - static_cast<float>(pressed(SDL_SCANCODE_S)),
+                static_cast<float>(pressed(SDL_SCANCODE_D)) - static_cast<float>(pressed(SDL_SCANCODE_A)),
+                pressed(SDL_SCANCODE_SPACE)
+            };
+            const auto old_origin = player_state.origin;
+            player_controller.update(*collision_map, player_state, input, delta_seconds);
+            if (old_origin != player_state.origin) {
+                update_player_camera();
+                dirty = true;
+            }
+        }
 
         if (auto frame = render_worker.take_completed()) {
             const auto& image = frame->image;
@@ -249,9 +329,9 @@ int run_sdl_viewer(const std::string& title, InteractiveRender render_scene) {
             needs_present = true;
             if (frame->draft) {
                 SDL_SetWindowTitle(session.window, (title + " — interactive preview...").c_str());
-            } else if (!dirty && !dragging) {
+            } else if (!dirty && !dragging && !player_mode) {
                 SDL_SetWindowTitle(session.window,
-                    (title + " — drag and release: orbit | wheel: zoom | R: reset | Esc: close").c_str());
+                    (title + " — drag orbit | wheel zoom | P play | R reset | Esc close").c_str());
             }
         }
 
@@ -266,9 +346,9 @@ int run_sdl_viewer(const std::string& title, InteractiveRender render_scene) {
         const auto now = std::chrono::steady_clock::now();
         const bool camera_settled = now - last_camera_change >= std::chrono::milliseconds(180);
         const bool draft_interval_elapsed = now - last_preview_request >= std::chrono::milliseconds(120);
-        if (dirty && dragging && draft_interval_elapsed) {
+        if (dirty && (dragging || player_mode) && draft_interval_elapsed) {
             if (queue_render(true)) last_preview_request = now;
-        } else if (dirty && !dragging && final_quality_pending && (first_frame || camera_settled)) {
+        } else if (dirty && !dragging && !player_mode && final_quality_pending && (first_frame || camera_settled)) {
             (void)queue_render(false);
         }
         SDL_Delay(8);

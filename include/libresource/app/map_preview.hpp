@@ -1,12 +1,14 @@
 #pragma once
 
 #include "libresource/bsp/geometry.hpp"
+#include "libresource/bsp/map.hpp"
 #include "libresource/filesystem/game_filesystem.hpp"
 #include "libresource/model/scene.hpp"
 
 #include <cstddef>
 #include <exception>
 #include <functional>
+#include <memory>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -37,6 +39,7 @@ struct PreparedMapPreview {
     std::string title;
     bsp::TriangleMesh mesh;
     model::SceneMaterialTextures textures;
+    std::shared_ptr<const bsp::Map> collision_map;
 };
 
 // Prepares a renderable BSP scene from a mounted game search path. Progress
