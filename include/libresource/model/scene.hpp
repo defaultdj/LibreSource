@@ -11,6 +11,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -28,8 +29,10 @@ struct PlacedModel {
 
 // Loads unique static-prop model/skin pairs concurrently (up to four workers) through
 // mounted loose files/VPKs/BSP pakfiles, then returns placements in source order.
+// A requested cancellation stops dispatching further model requests.
 [[nodiscard]] std::vector<PlacedModel> load_static_prop_models(
-    filesystem::GameFileSystem& game_files, const std::vector<bsp::StaticPropInstance>& static_props);
+    filesystem::GameFileSystem& game_files, const std::vector<bsp::StaticPropInstance>& static_props,
+    std::stop_token cancellation = {});
 
 // Appends transformed prop meshes and their material slots to BSP-compatible geometry.
 void append_placed_models(bsp::TriangleMesh& world, const std::vector<PlacedModel>& props);

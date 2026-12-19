@@ -37,7 +37,8 @@ std::string lower(std::string text) {
 }
 } // namespace
 
-TriangleMesh build_triangle_mesh(const Map& map, std::optional<std::uint32_t> visibility_cluster) {
+TriangleMesh build_triangle_mesh(const Map& map, std::optional<std::uint32_t> visibility_cluster,
+                                 std::stop_token cancellation) {
     const auto vertex_data = map.lump_bytes(3);
     const auto edge_data = map.lump_bytes(12);
     const auto surfedge_data = map.lump_bytes(13);
@@ -86,6 +87,8 @@ TriangleMesh build_triangle_mesh(const Map& map, std::optional<std::uint32_t> vi
     std::vector<MeshVertex> source_vertices;
     source_vertices.reserve(vertex_count);
     for (std::uint32_t i = 0; i < vertex_count; ++i) {
+        if ((i & 0x3FFU) == 0 && cancellation.stop_requested())
+            throw std::runtime_error("BSP geometry build cancelled");
         const auto* entry = vertex_data.data() + static_cast<std::size_t>(i) * 12;
         MeshVertex vertex;
         vertex.position = {f32(entry), f32(entry + 4), f32(entry + 8)};
@@ -104,6 +107,8 @@ TriangleMesh build_triangle_mesh(const Map& map, std::optional<std::uint32_t> vi
     }
     mesh.stats.source_faces = face_count;
     for (std::uint32_t face_index = 0; face_index < face_count; ++face_index) {
+        if ((face_index & 0xFFU) == 0 && cancellation.stop_requested())
+            throw std::runtime_error("BSP geometry build cancelled");
         const auto* face = face_data.data() + static_cast<std::size_t>(face_index) * 56;
         if (face_index < world_first_face || face_index >= world_face_end) {
             ++mesh.stats.skipped_faces;

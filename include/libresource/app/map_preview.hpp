@@ -5,7 +5,9 @@
 #include "libresource/model/scene.hpp"
 
 #include <cstddef>
+#include <exception>
 #include <functional>
+#include <stop_token>
 #include <string>
 #include <string_view>
 
@@ -26,6 +28,11 @@ struct MapPreviewProgress {
 };
 using MapPreviewProgressCallback = std::function<void(const MapPreviewProgress&)>;
 
+class MapPreviewCancelled final : public std::exception {
+public:
+    [[nodiscard]] const char* what() const noexcept override { return "map preview preparation cancelled"; }
+};
+
 struct PreparedMapPreview {
     std::string title;
     bsp::TriangleMesh mesh;
@@ -33,10 +40,11 @@ struct PreparedMapPreview {
 };
 
 // Prepares a renderable BSP scene from a mounted game search path. Progress
-// callbacks are serialized but the material-loading updates may run on a worker.
+// callbacks are serialized but material updates may run on a worker. Cancellation
+// is cooperative and checked between stages and within geometry/asset loops.
 [[nodiscard]] PreparedMapPreview prepare_map_preview(
     filesystem::GameFileSystem& files, std::string_view game_path,
-    const MapPreviewProgressCallback& progress = {});
+    const MapPreviewProgressCallback& progress = {}, std::stop_token cancellation = {});
 
 // Opens an already prepared scene in the interactive SDL preview. This overload
 // lets a GUI prepare scenes on a worker, show progress, then hand the result over.

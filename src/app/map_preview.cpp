@@ -39,20 +39,36 @@ void report_progress(const MapPreviewProgressCallback& callback, MapPreviewLoadS
                      std::size_t completed, std::size_t total) {
     if (callback) callback({stage, completed, total});
 }
+
+void throw_if_cancelled(std::stop_token cancellation) {
+    if (cancellation.stop_requested()) throw MapPreviewCancelled{};
+}
 } // namespace
 
 PreparedMapPreview prepare_map_preview(filesystem::GameFileSystem& files, std::string_view game_path,
-                                       const MapPreviewProgressCallback& progress) {
+                                       const MapPreviewProgressCallback& progress,
+                                       std::stop_token cancellation) {
+    throw_if_cancelled(cancellation);
     report_progress(progress, MapPreviewLoadStage::reading_map, 0, 1);
     auto bytes = files.read(game_path);
+    throw_if_cancelled(cancellation);
     if (!bytes) throw std::runtime_error("map file was not found in mounted game content: " + std::string(game_path));
     const auto map = bsp::Map::from_bytes(std::move(*bytes), std::filesystem::path(game_path));
+    throw_if_cancelled(cancellation);
     report_progress(progress, MapPreviewLoadStage::reading_map, 1, 1);
 
     ScopedBspPakfileMount pakfile_mount(files);
     pakfile_mount.mount(map.lump_bytes(40));
+    throw_if_cancelled(cancellation);
     report_progress(progress, MapPreviewLoadStage::building_geometry, 0, 1);
-    auto mesh = bsp::build_triangle_mesh(map);
+    bsp::TriangleMesh mesh;
+    try {
+        mesh = bsp::build_triangle_mesh(map, std::nullopt, cancellation);
+    } catch (...) {
+        if (cancellation.stop_requested()) throw MapPreviewCancelled{};
+        throw;
+    }
+    throw_if_cancelled(cancellation);
     report_progress(progress, MapPreviewLoadStage::building_geometry, 1, 1);
 
     std::vector<bsp::StaticPropInstance> static_props;
@@ -61,15 +77,26 @@ PreparedMapPreview prepare_map_preview(filesystem::GameFileSystem& files, std::s
     } catch (const std::exception& error) {
         std::cerr << "warning: omitting static props from map preview: " << error.what() << '\n';
     }
+    throw_if_cancelled(cancellation);
     report_progress(progress, MapPreviewLoadStage::loading_static_props, 0, 1);
-    const auto placed_models = model::load_static_prop_models(files, static_props);
+    std::vector<model::PlacedModel> placed_models;
+    try {
+        placed_models = model::load_static_prop_models(files, static_props, cancellation);
+    } catch (...) {
+        if (cancellation.stop_requested()) throw MapPreviewCancelled{};
+        throw;
+    }
+    throw_if_cancelled(cancellation);
     model::append_placed_models(mesh, placed_models);
+    throw_if_cancelled(cancellation);
     report_progress(progress, MapPreviewLoadStage::loading_static_props, 1, 1);
 
     auto textures = model::load_scene_material_texture_sets(mesh, files,
-        [&progress](std::size_t completed, std::size_t total) {
+        [&progress, cancellation](std::size_t completed, std::size_t total) {
+            throw_if_cancelled(cancellation);
             report_progress(progress, MapPreviewLoadStage::loading_materials, completed, total);
         });
+    throw_if_cancelled(cancellation);
     report_progress(progress, MapPreviewLoadStage::ready, 1, 1);
     return {std::filesystem::path(game_path).filename().string(), std::move(mesh), std::move(textures)};
 }

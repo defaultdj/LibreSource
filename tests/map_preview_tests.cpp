@@ -54,6 +54,29 @@ int main() {
     require(progress.back().completed == 1 && progress.back().total == 1,
             "ready progress event should be complete");
 
+    std::stop_source cancellation;
+    cancellation.request_stop();
+    bool cancelled = false;
+    try {
+        (void)libresource::app::prepare_map_preview(files, "maps/preview_fixture.bsp", {}, cancellation.get_token());
+    } catch (const libresource::app::MapPreviewCancelled&) {
+        cancelled = true;
+    }
+    require(cancelled, "map preparation should honor a cancellation requested before it starts");
+
+    std::stop_source mid_stage_cancellation;
+    bool mid_stage_cancelled = false;
+    try {
+        (void)libresource::app::prepare_map_preview(files, "maps/preview_fixture.bsp",
+            [&mid_stage_cancellation](const auto& update) {
+                if (update.stage == libresource::app::MapPreviewLoadStage::building_geometry && update.completed == 0)
+                    mid_stage_cancellation.request_stop();
+            }, mid_stage_cancellation.get_token());
+    } catch (const libresource::app::MapPreviewCancelled&) {
+        mid_stage_cancelled = true;
+    }
+    require(mid_stage_cancelled, "map preparation should stop when cancellation is requested during loading");
+
 #ifndef LIBRESOURCE_HAS_SDL3_VIEWER
     bool preview_error_reported = false;
     try {

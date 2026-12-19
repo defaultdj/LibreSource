@@ -520,7 +520,12 @@ BrowserResult browse_maps(SdlSession& ui, const std::vector<std::string>& maps,
     }
 }
 
-std::optional<PreparedMapPreview> prepare_with_progress(
+struct PrepareResult {
+    bool quit{};
+    std::optional<PreparedMapPreview> scene;
+};
+
+PrepareResult prepare_with_progress(
     SdlSession& ui, filesystem::GameFileSystem& files, const std::string& map_path) {
     struct LoadState {
         std::mutex mutex;
@@ -529,14 +534,17 @@ std::optional<PreparedMapPreview> prepare_with_progress(
         std::exception_ptr error;
         MapPreviewProgress progress{MapPreviewLoadStage::reading_map, 0, 1};
     } state;
+    std::stop_source cancellation;
+    const auto token = cancellation.get_token();
     std::thread loader([&] {
         try {
             auto scene = prepare_map_preview(files, map_path, [&](const MapPreviewProgress& progress) {
                 std::lock_guard lock(state.mutex);
                 state.progress = progress;
-            });
+            }, token);
             std::lock_guard lock(state.mutex);
             state.scene = std::move(scene);
+        } catch (const MapPreviewCancelled&) {
         } catch (...) {
             std::lock_guard lock(state.mutex);
             state.error = std::current_exception();
@@ -545,7 +553,9 @@ std::optional<PreparedMapPreview> prepare_with_progress(
         state.done = true;
     });
 
+    constexpr SDL_FRect cancel_button{40.0F, 322.0F, 190.0F, 42.0F};
     bool quit = false;
+    bool cancel_requested = false;
     for (;;) {
         MapPreviewProgress progress;
         bool done = false;
@@ -556,31 +566,52 @@ std::optional<PreparedMapPreview> prepare_with_progress(
         }
         if (done) break;
         SDL_Event event{};
-        while (SDL_PollEvent(&event))
-            if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) quit = true;
-        if (!quit) {
-            const char* stage = "Preparing map";
-            switch (progress.stage) {
-            case MapPreviewLoadStage::reading_map: stage = "Reading BSP"; break;
-            case MapPreviewLoadStage::building_geometry: stage = "Building geometry"; break;
-            case MapPreviewLoadStage::loading_static_props: stage = "Loading static props"; break;
-            case MapPreviewLoadStage::loading_materials: stage = "Loading materials"; break;
-            case MapPreviewLoadStage::ready: stage = "Scene ready"; break;
-            }
-            draw_center_message(ui, "Preparing selected map", stage, "Please wait...");
-            if (progress.total != 0) {
-                color(ui.renderer, 93, 196, 255);
-                draw_text(ui.renderer, 40.0F, 270.0F,
-                          std::to_string(progress.completed) + " / " + std::to_string(progress.total));
-                (void)SDL_RenderPresent(ui.renderer);
+        while (SDL_PollEvent(&event)) {
+            if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
+                quit = true;
+                cancel_requested = true;
+                cancellation.request_stop();
+            } else if (event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_ESCAPE) {
+                cancel_requested = true;
+                cancellation.request_stop();
+            } else if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && event.button.button == SDL_BUTTON_LEFT &&
+                       event.button.x >= cancel_button.x && event.button.x <= cancel_button.x + cancel_button.w &&
+                       event.button.y >= cancel_button.y && event.button.y <= cancel_button.y + cancel_button.h) {
+                cancel_requested = true;
+                cancellation.request_stop();
             }
         }
+
+        const char* stage = "Preparing map";
+        switch (progress.stage) {
+        case MapPreviewLoadStage::reading_map: stage = "Reading BSP"; break;
+        case MapPreviewLoadStage::building_geometry: stage = "Building geometry"; break;
+        case MapPreviewLoadStage::loading_static_props: stage = "Loading static props"; break;
+        case MapPreviewLoadStage::loading_materials: stage = "Loading materials"; break;
+        case MapPreviewLoadStage::ready: stage = "Scene ready"; break;
+        }
+        draw_center_message(ui,
+            cancel_requested ? (quit ? "Stopping map preparation" : "Cancelling map preparation")
+                             : "Preparing selected map",
+            cancel_requested ? "Waiting for the current asset operation to finish..." : stage,
+            cancel_requested ? "The map list will return when it is safe." : "Press Esc or click Cancel to stop.");
+        if (!cancel_requested) {
+            color(ui.renderer, 93, 196, 255);
+            (void)SDL_RenderFillRect(ui.renderer, &cancel_button);
+            color(ui.renderer, 13, 19, 29);
+            draw_text(ui.renderer, 96.0F, 336.0F, "CANCEL LOAD");
+        }
+        if (progress.total != 0) {
+            color(ui.renderer, 167, 182, 202);
+            draw_text(ui.renderer, 40.0F, 275.0F,
+                      std::to_string(progress.completed) + " / " + std::to_string(progress.total));
+        }
+        (void)SDL_RenderPresent(ui.renderer);
         SDL_Delay(16);
     }
     loader.join();
-    if (quit) return std::nullopt;
     if (state.error) std::rethrow_exception(state.error);
-    return std::move(state.scene);
+    return {quit, std::move(state.scene)};
 }
 } // namespace
 
@@ -654,7 +685,9 @@ int launch_gui(const std::filesystem::path& requested_path) {
                     }
 #else
                     try {
-                        selected_scene = prepare_with_progress(ui, *files, *selection.preview_map);
+                        auto prepared = prepare_with_progress(ui, *files, *selection.preview_map);
+                        if (prepared.quit) return 0;
+                        selected_scene = std::move(prepared.scene);
                     } catch (const std::exception& error) {
                         draw_center_message(ui, "Could not prepare map", error.what(), "Press Esc to return.");
                         bool done = false;

@@ -326,7 +326,8 @@ void write_texture_ppm(const std::filesystem::path& path, const texture::RgbaTex
 }
 
 std::vector<PlacedModel> load_static_prop_models(
-    filesystem::GameFileSystem& game_files, const std::vector<bsp::StaticPropInstance>& static_props) {
+    filesystem::GameFileSystem& game_files, const std::vector<bsp::StaticPropInstance>& static_props,
+    std::stop_token cancellation) {
     struct ModelRequest {
         std::string path;
         std::int32_t skin{};
@@ -335,6 +336,8 @@ std::vector<PlacedModel> load_static_prop_models(
     std::unordered_map<std::string, std::size_t> request_indices;
     request_indices.reserve(static_props.size());
     for (const auto& prop : static_props) {
+        if ((requests.size() & 0xFFU) == 0 && cancellation.stop_requested())
+            throw std::runtime_error("static-prop model loading cancelled");
         auto key = prop.model_path + "#skin=" + std::to_string(prop.skin);
         if (request_indices.emplace(key, requests.size()).second)
             requests.push_back({prop.model_path, prop.skin});
@@ -347,6 +350,7 @@ std::vector<PlacedModel> load_static_prop_models(
     std::mutex exception_mutex;
     const auto worker = [&] {
         for (;;) {
+            if (cancellation.stop_requested()) return;
             const auto index = next_request.fetch_add(1, std::memory_order_relaxed);
             if (index >= requests.size()) return;
             const auto& request = requests[index];
@@ -394,6 +398,7 @@ std::vector<PlacedModel> load_static_prop_models(
         for (auto& thread : workers) thread.join();
     }
     if (worker_exception) std::rethrow_exception(worker_exception);
+    if (cancellation.stop_requested()) throw std::runtime_error("static-prop model loading cancelled");
     for (std::size_t i = 0; i < requests.size(); ++i) {
         if (!load_errors[i].empty())
             std::cerr << "warning: skipping static prop " << requests[i].path << " (skin " << requests[i].skin << "): "
@@ -403,6 +408,8 @@ std::vector<PlacedModel> load_static_prop_models(
     std::vector<PlacedModel> placed_models;
     placed_models.reserve(static_props.size());
     for (const auto& prop : static_props) {
+        if ((placed_models.size() & 0xFFU) == 0 && cancellation.stop_requested())
+            throw std::runtime_error("static-prop placement cancelled");
         const auto model_key = prop.model_path + "#skin=" + std::to_string(prop.skin);
         const auto found = request_indices.find(model_key);
         if (found == request_indices.end() || !loaded_models[found->second]) continue;
