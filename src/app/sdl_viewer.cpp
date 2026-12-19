@@ -39,6 +39,13 @@ struct RenderRequest {
     std::uint32_t height{};
     render::OrbitCamera camera;
     std::uint64_t generation{};
+    bool draft{};
+};
+
+struct CompletedFrame {
+    render::RgbaImage image;
+    std::uint64_t generation{};
+    bool draft{};
 };
 
 class RenderWorker {
@@ -54,7 +61,7 @@ public:
             std::lock_guard lock(mutex_);
             if (stopping_) return;
             request.generation = ++generation_;
-            completed_.reset();
+            if (completed_ && !completed_->draft) completed_.reset();
             error_ = {};
             request_ = std::move(request); // Replace stale queued camera requests with the latest view.
         }
@@ -65,11 +72,11 @@ public:
         std::lock_guard lock(mutex_);
         ++generation_;
         request_.reset();
-        completed_.reset();
+        if (completed_ && !completed_->draft) completed_.reset();
         error_ = {};
     }
 
-    std::optional<render::RgbaImage> take_completed() {
+    std::optional<CompletedFrame> take_completed() {
         std::lock_guard lock(mutex_);
         if (error_) {
             const auto error = std::exchange(error_, {});
@@ -104,7 +111,12 @@ private:
             try {
                 auto image = render_scene_(request.width, request.height, request.camera);
                 std::lock_guard lock(mutex_);
-                if (!stopping_ && request.generation == generation_) completed_ = std::move(image);
+                // A draft may be one input event behind: keep it visible during continuous
+                // motion instead of starving the preview. Final-quality frames must be current.
+                if (!stopping_ && (request.generation == generation_ || request.draft) &&
+                    (!completed_ || request.generation > completed_->generation)) {
+                    completed_ = CompletedFrame{std::move(image), request.generation, request.draft};
+                }
             } catch (...) {
                 std::lock_guard lock(mutex_);
                 if (!stopping_ && request.generation == generation_) error_ = std::current_exception();
@@ -116,7 +128,7 @@ private:
     std::mutex mutex_;
     std::condition_variable condition_;
     std::optional<RenderRequest> request_;
-    std::optional<render::RgbaImage> completed_;
+    std::optional<CompletedFrame> completed_;
     std::exception_ptr error_;
     std::uint64_t generation_{};
     bool stopping_{};
@@ -160,7 +172,7 @@ int run_sdl_viewer(const std::string& title, InteractiveRender render_scene) {
             height = std::max(1, height / 2);
         }
         render_worker.request({static_cast<std::uint32_t>(width),
-                               static_cast<std::uint32_t>(height), camera});
+                               static_cast<std::uint32_t>(height), camera, 0, draft});
         SDL_SetWindowTitle(session.window,
             (title + (draft ? " — rendering interactive draft..." : " — rendering final view...")).c_str());
         dirty = false;
@@ -219,24 +231,28 @@ int run_sdl_viewer(const std::string& title, InteractiveRender render_scene) {
         }
         if (result != 0) break;
 
-        if (auto image = render_worker.take_completed()) {
-            if (image->width == 0 || image->height == 0 ||
-                image->pixels.size() != static_cast<std::size_t>(image->width) * image->height * 4)
+        if (auto frame = render_worker.take_completed()) {
+            const auto& image = frame->image;
+            if (image.width == 0 || image.height == 0 ||
+                image.pixels.size() != static_cast<std::size_t>(image.width) * image.height * 4)
                 throw std::runtime_error("scene renderer returned an invalid RGBA image");
             if (session.texture) SDL_DestroyTexture(session.texture);
             session.texture = SDL_CreateTexture(session.renderer, SDL_PIXELFORMAT_RGBA32,
                                                 SDL_TEXTUREACCESS_STREAMING,
-                                                static_cast<int>(image->width), static_cast<int>(image->height));
+                                                static_cast<int>(image.width), static_cast<int>(image.height));
             if (!session.texture) throw_sdl_error("SDL_CreateTexture");
-            if (!SDL_UpdateTexture(session.texture, nullptr, image->pixels.data(),
-                                   static_cast<int>(image->width * 4)))
+            if (!SDL_UpdateTexture(session.texture, nullptr, image.pixels.data(),
+                                   static_cast<int>(image.width * 4)))
                 throw_sdl_error("SDL_UpdateTexture");
             if (!SDL_SetTextureScaleMode(session.texture, SDL_SCALEMODE_LINEAR))
                 throw_sdl_error("SDL_SetTextureScaleMode");
             needs_present = true;
-            if (!dirty && !dragging)
+            if (frame->draft) {
+                SDL_SetWindowTitle(session.window, (title + " — interactive preview...").c_str());
+            } else if (!dirty && !dragging) {
                 SDL_SetWindowTitle(session.window,
                     (title + " — drag and release: orbit | wheel: zoom | R: reset | Esc: close").c_str());
+            }
         }
 
         if (needs_present && session.texture) {
@@ -249,7 +265,7 @@ int run_sdl_viewer(const std::string& title, InteractiveRender render_scene) {
 
         const auto now = std::chrono::steady_clock::now();
         const bool camera_settled = now - last_camera_change >= std::chrono::milliseconds(180);
-        const bool draft_interval_elapsed = now - last_preview_request >= std::chrono::milliseconds(250);
+        const bool draft_interval_elapsed = now - last_preview_request >= std::chrono::milliseconds(120);
         if (dirty && dragging && draft_interval_elapsed) {
             if (queue_render(true)) last_preview_request = now;
         } else if (dirty && !dragging && final_quality_pending && (first_frame || camera_settled)) {
