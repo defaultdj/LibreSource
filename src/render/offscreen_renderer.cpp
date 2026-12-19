@@ -171,6 +171,11 @@ struct GpuVertex { std::array<float, 3> position; std::array<float, 2> uv; std::
 struct MaterialPushConstants { float alpha_test_enabled; float alpha_test_reference; float translucent_enabled; };
 } // namespace
 
+OffscreenRenderer::~OffscreenRenderer() {
+    if (pipeline_cache_ != VK_NULL_HANDLE)
+        vkDestroyPipelineCache(context_.device(), pipeline_cache_, nullptr);
+}
+
 RgbaImage OffscreenRenderer::render(const bsp::TriangleMesh& mesh, std::span<const texture::RgbaTexture> textures,
                                     std::uint32_t width, std::uint32_t height,
                                     bool apply_vertex_lighting, float view_yaw_degrees) const {
@@ -545,17 +550,31 @@ RgbaImage OffscreenRenderer::render(
     pipeline_info.layout = resources.pipeline_layout;
     pipeline_info.renderPass = resources.render_pass;
     pipeline_info.subpass = 0;
-    const auto pipeline_result = vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipeline_info, nullptr, &resources.pipeline);
-    depth_state.depthWriteEnable = VK_FALSE;
-    blend_attachment.blendEnable = VK_TRUE;
-    blend_attachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
-    blend_attachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-    blend_attachment.colorBlendOp = VK_BLEND_OP_ADD;
-    blend_attachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-    blend_attachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-    blend_attachment.alphaBlendOp = VK_BLEND_OP_ADD;
-    const auto translucent_pipeline_result = vkCreateGraphicsPipelines(
-        device, VK_NULL_HANDLE, 1, &pipeline_info, nullptr, &resources.translucent_pipeline);
+    VkResult pipeline_result = VK_SUCCESS;
+    VkResult translucent_pipeline_result = VK_SUCCESS;
+    {
+        // Keep driver pipeline compilation data across preview frames. Vulkan requires
+        // external synchronization when the same cache is used by multiple calls.
+        std::lock_guard cache_lock(pipeline_cache_mutex_);
+        if (pipeline_cache_ == VK_NULL_HANDLE) {
+            VkPipelineCacheCreateInfo cache_info{};
+            cache_info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+            check(vkCreatePipelineCache(device, &cache_info, nullptr, &pipeline_cache_),
+                  "vkCreatePipelineCache");
+        }
+        pipeline_result = vkCreateGraphicsPipelines(
+            device, pipeline_cache_, 1, &pipeline_info, nullptr, &resources.pipeline);
+        depth_state.depthWriteEnable = VK_FALSE;
+        blend_attachment.blendEnable = VK_TRUE;
+        blend_attachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        blend_attachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        blend_attachment.colorBlendOp = VK_BLEND_OP_ADD;
+        blend_attachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        blend_attachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        blend_attachment.alphaBlendOp = VK_BLEND_OP_ADD;
+        translucent_pipeline_result = vkCreateGraphicsPipelines(
+            device, pipeline_cache_, 1, &pipeline_info, nullptr, &resources.translucent_pipeline);
+    }
     vkDestroyShaderModule(device, vertex_shader, nullptr);
     vkDestroyShaderModule(device, fragment_shader, nullptr);
     check(pipeline_result, "vkCreateGraphicsPipelines(opaque)");

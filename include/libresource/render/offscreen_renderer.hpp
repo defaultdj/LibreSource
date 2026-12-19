@@ -5,6 +5,7 @@
 #include "libresource/texture/vtf.hpp"
 
 #include <cstdint>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <vector>
@@ -27,10 +28,14 @@ struct OrbitCamera {
 // The renderer uses a fixed neutral material and an inspection view. BSP
 // displacement grids are reconstructed and can blend a secondary texture via
 // vertex alpha, but full Source materials/lightmaps and displacement LOD/neighbor
-// stitching are not implemented.
+// stitching are not implemented. Vulkan pipeline compilation data is retained for
+// the lifetime of this renderer so repeated camera previews can reuse it.
 class OffscreenRenderer {
 public:
     explicit OffscreenRenderer(const VulkanContext& context) : context_(context) {}
+    ~OffscreenRenderer();
+    OffscreenRenderer(const OffscreenRenderer&) = delete;
+    OffscreenRenderer& operator=(const OffscreenRenderer&) = delete;
     [[nodiscard]] RgbaImage render(const bsp::TriangleMesh& mesh, std::span<const texture::RgbaTexture> textures,
                                    std::uint32_t width, std::uint32_t height,
                                    bool apply_vertex_lighting = true,
@@ -53,6 +58,8 @@ public:
 
 private:
     const VulkanContext& context_;
+    mutable std::mutex pipeline_cache_mutex_;
+    mutable VkPipelineCache pipeline_cache_{VK_NULL_HANDLE};
 };
 
 } // namespace libresource::render
