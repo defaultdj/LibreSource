@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <limits>
 #include <optional>
 #include <stop_token>
 #include <span>
@@ -66,6 +67,7 @@ struct TraceResult {
     std::array<float, 3> end_position{};
     std::array<float, 3> plane_normal{};
     std::uint32_t contents{};
+    std::uint32_t brush_index{std::numeric_limits<std::uint32_t>::max()};
     bool hit{};
     bool start_solid{};
 };
@@ -94,7 +96,8 @@ public:
     // Sweeps an axis-aligned hull through world-model solid/player-clip BSP brushes.
     [[nodiscard]] TraceResult trace_hull(const std::array<float, 3>& start,
         const std::array<float, 3>& end, const std::array<float, 3>& mins,
-        const std::array<float, 3>& maxs, std::uint32_t contents_mask = kPlayerCollisionMask) const;
+        const std::array<float, 3>& maxs, std::uint32_t contents_mask = kPlayerCollisionMask,
+        float collision_epsilon = 1.0F / 32.0F) const;
     [[nodiscard]] std::vector<std::uint32_t> visible_faces(std::uint32_t cluster) const;
     [[nodiscard]] const std::filesystem::path& file_path() const noexcept { return file_path_; }
 

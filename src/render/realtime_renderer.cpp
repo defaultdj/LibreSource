@@ -80,6 +80,16 @@ bool is_srgb_format(VkFormat format) {
     return format == VK_FORMAT_B8G8R8A8_SRGB || format == VK_FORMAT_R8G8B8A8_SRGB;
 }
 
+const char* present_mode_name(VkPresentModeKHR mode) {
+    switch (mode) {
+    case VK_PRESENT_MODE_FIFO_KHR: return "FIFO";
+    case VK_PRESENT_MODE_MAILBOX_KHR: return "MAILBOX";
+    case VK_PRESENT_MODE_IMMEDIATE_KHR: return "IMMEDIATE";
+    case VK_PRESENT_MODE_FIFO_RELAXED_KHR: return "FIFO_RELAXED";
+    default: return "UNKNOWN";
+    }
+}
+
 VkCompositeAlphaFlagBitsKHR choose_composite_alpha(VkCompositeAlphaFlagsKHR supported) {
     constexpr std::array<VkCompositeAlphaFlagBitsKHR, 4> choices{
         VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
@@ -100,7 +110,10 @@ struct RealtimeRenderer::Impl {
         VkFence fence{VK_NULL_HANDLE};
     };
 
-    explicit Impl(const VulkanContext& owner) : context(owner), device(owner.device()) {}
+    explicit Impl(const VulkanContext& owner) : context(owner), device(owner.device()) {
+        const char* debug = std::getenv("LIBRESOURCE_DEBUG_WINDOW");
+        window_debug = debug && std::strcmp(debug, "0") != 0 && std::strcmp(debug, "false") != 0;
+    }
     ~Impl() { cleanup(); }
 
     const VulkanContext& context;
@@ -135,6 +148,10 @@ struct RealtimeRenderer::Impl {
     std::uint32_t current_frame{};
     VkRenderPass render_pass{VK_NULL_HANDLE};
     VkFormat depth_format{VK_FORMAT_UNDEFINED};
+    std::uint32_t last_requested_width{};
+    std::uint32_t last_requested_height{};
+    bool window_debug{};
+    bool has_created_swapchain{};
     bool initialized{};
 
     void initialize(const bsp::TriangleMesh& mesh, const model::SceneMaterialTextures& textures,
@@ -205,7 +222,8 @@ struct RealtimeRenderer::Impl {
         select_depth_format();
         create_scene_resources(mesh, base, textures);
         if (width == 0 || height == 0) throw std::runtime_error("initial Vulkan drawable extent is zero");
-        recreate_swapchain(width, height);
+        if (!recreate_swapchain(width, height, "initial", true))
+            throw std::runtime_error("Vulkan surface has a zero drawable extent during initialization");
         create_frames();
         initialized = true;
         stats.vertex_bytes = static_cast<std::uint64_t>(mesh.vertices.size()) * sizeof(bsp::MeshVertex);
@@ -831,16 +849,29 @@ struct RealtimeRenderer::Impl {
         render_pass = VK_NULL_HANDLE;
     }
 
-    void recreate_swapchain(std::uint32_t width, std::uint32_t height) {
-        if (width == 0 || height == 0) return;
-        check(vkDeviceWaitIdle(device), "vkDeviceWaitIdle(swapchain recreation)");
-        if (context.present_queue() != context.graphics_queue())
-            check(vkQueueWaitIdle(context.present_queue()), "vkQueueWaitIdle(present recreation)");
+    bool recreate_swapchain(std::uint32_t width, std::uint32_t height, const char* reason, bool force) {
+        if (width == 0 || height == 0) return false;
         const auto support = query_swapchain_support();
         const auto surface_format = choose_surface_format(support.formats);
         const auto mode = choose_present_mode(support.modes);
         const auto extent = choose_extent(support.capabilities, width, height);
-        if (extent.width == 0 || extent.height == 0) return;
+        if (extent.width == 0 || extent.height == 0) return false;
+        const VkExtent2D old_extent = stats.extent;
+        const bool same_extent = old_extent.width == extent.width && old_extent.height == extent.height;
+        const bool same_format = stats.surface_format == surface_format.format;
+        const bool same_mode = stats.present_mode == mode;
+        if (!force && swapchain != VK_NULL_HANDLE && same_extent && same_format && same_mode) {
+            last_requested_width = width;
+            last_requested_height = height;
+            if (window_debug && (old_extent.width != width || old_extent.height != height))
+                std::cerr << "[Window] swapchain recreate skipped: " << reason << " requested " << width << 'x'
+                          << height << " resolves to unchanged surface extent " << extent.width << 'x'
+                          << extent.height << '\n';
+            return true;
+        }
+        check(vkDeviceWaitIdle(device), "vkDeviceWaitIdle(swapchain recreation)");
+        if (context.present_queue() != context.graphics_queue())
+            check(vkQueueWaitIdle(context.present_queue()), "vkQueueWaitIdle(present recreation)");
         const bool format_changed = render_pass != VK_NULL_HANDLE && stats.surface_format != surface_format.format;
         destroy_swapchain();
         if (format_changed) destroy_pipelines_and_pass();
@@ -926,13 +957,24 @@ struct RealtimeRenderer::Impl {
             check(vkCreateFramebuffer(device, &framebuffer, nullptr, &framebuffers[i]), "vkCreateFramebuffer");
         }
         stats.swapchain_images = actual_count;
-        std::cout << "[Renderer] Surface format: " << static_cast<int>(stats.surface_format)
-                  << " (" << (is_srgb_format(stats.surface_format) ? "sRGB" : "non-sRGB") << ")\n"
-                  << "[Renderer] Depth format: " << static_cast<int>(depth_format) << "\n"
-                  << "[Renderer] Swapchain extent: " << extent.width << 'x' << extent.height << "\n"
-                  << "[Renderer] Present mode: " << static_cast<int>(mode) << "\n"
-                  << "[Renderer] Swapchain images: " << actual_count << "\n"
-                  << "[Renderer] Frames in flight: " << kFramesInFlight << '\n';
+        last_requested_width = width;
+        last_requested_height = height;
+        if (!has_created_swapchain) {
+            std::cout << "[Renderer] Surface format: " << static_cast<int>(stats.surface_format)
+                      << " (" << (is_srgb_format(stats.surface_format) ? "sRGB" : "non-sRGB") << ")\n"
+                      << "[Renderer] Depth format: " << static_cast<int>(depth_format) << "\n"
+                      << "[Renderer] Swapchain extent: " << extent.width << 'x' << extent.height << "\n"
+                      << "[Renderer] Present mode: " << present_mode_name(mode) << "\n"
+                      << "[Renderer] Swapchain images: " << actual_count << "\n"
+                      << "[Renderer] Frames in flight: " << kFramesInFlight << '\n';
+            has_created_swapchain = true;
+        } else {
+            std::cout << "[Renderer] Swapchain recreated (" << reason << "): "
+                      << old_extent.width << 'x' << old_extent.height << " -> "
+                      << extent.width << 'x' << extent.height
+                      << ", present mode " << present_mode_name(mode) << '\n';
+        }
+        return true;
     }
 
     void record_draw(VkCommandBuffer command, std::uint32_t image_index, const OrbitCamera& camera) {
@@ -1010,7 +1052,8 @@ struct RealtimeRenderer::Impl {
     bool draw(const OrbitCamera& camera, std::uint32_t width, std::uint32_t height) {
         if (width == 0 || height == 0) return false;
         if (!initialized) return false;
-        if (width != stats.extent.width || height != stats.extent.height) recreate_swapchain(width, height);
+        if (width != last_requested_width || height != last_requested_height)
+            recreate_swapchain(width, height, "drawable-size-changed", false);
         if (stats.extent.width == 0 || stats.extent.height == 0 || framebuffers.empty()) return false;
 
         Frame& frame = frames[current_frame];
@@ -1019,9 +1062,12 @@ struct RealtimeRenderer::Impl {
         const VkResult acquire = vkAcquireNextImageKHR(device, swapchain, UINT64_MAX,
                                                        frame.image_available, VK_NULL_HANDLE, &image_index);
         if (acquire == VK_ERROR_OUT_OF_DATE_KHR) {
-            recreate_swapchain(width, height);
+            if (window_debug) std::cerr << "[Window] acquire returned OUT_OF_DATE\n";
+            recreate_swapchain(width, height, "acquire-out-of-date", true);
             return false;
         }
+        if (acquire == VK_SUBOPTIMAL_KHR && window_debug)
+            std::cerr << "[Window] acquire returned SUBOPTIMAL\n";
         if (acquire != VK_SUCCESS && acquire != VK_SUBOPTIMAL_KHR) check(acquire, "vkAcquireNextImageKHR");
         if (image_index >= framebuffers.size()) throw std::runtime_error("acquired swapchain image index is invalid");
         if (images_in_flight[image_index] != VK_NULL_HANDLE)
@@ -1054,7 +1100,10 @@ struct RealtimeRenderer::Impl {
         const VkResult result = vkQueuePresentKHR(context.present_queue(), &present);
         current_frame = (current_frame + 1) % kFramesInFlight;
         if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR || acquire == VK_SUBOPTIMAL_KHR) {
-            recreate_swapchain(width, height);
+            const char* reason = result == VK_ERROR_OUT_OF_DATE_KHR ? "present-out-of-date" :
+                (result == VK_SUBOPTIMAL_KHR ? "present-suboptimal" : "acquire-suboptimal");
+            if (window_debug) std::cerr << "[Window] swapchain recreation required: " << reason << '\n';
+            recreate_swapchain(width, height, reason, true);
             return result != VK_ERROR_OUT_OF_DATE_KHR;
         }
         check(result, "vkQueuePresentKHR");
