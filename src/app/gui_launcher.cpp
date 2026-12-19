@@ -6,9 +6,11 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -220,6 +222,106 @@ std::string lowercase(std::string text) {
     std::transform(text.begin(), text.end(), text.begin(),
                    [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
     return text;
+}
+
+std::filesystem::path game_path_settings_file() {
+#ifdef _WIN32
+    if (const char* app_data = std::getenv("APPDATA"); app_data && *app_data)
+        return std::filesystem::path(app_data) / "LibreSource" / "game-path.txt";
+#endif
+    if (const char* config_home = std::getenv("XDG_CONFIG_HOME"); config_home && *config_home)
+        return std::filesystem::path(config_home) / "LibreSource" / "game-path.txt";
+    if (const char* home = std::getenv("HOME"); home && *home)
+        return std::filesystem::path(home) / ".config" / "LibreSource" / "game-path.txt";
+    return {};
+}
+
+std::optional<std::filesystem::path> saved_game_path() {
+    if (const char* override_path = std::getenv("LIBRESOURCE_GAME_PATH"); override_path && *override_path)
+        return std::filesystem::path(override_path);
+    const auto settings = game_path_settings_file();
+    if (settings.empty()) return std::nullopt;
+    std::ifstream input(settings);
+    std::string path;
+    if (input && std::getline(input, path) && !path.empty()) return std::filesystem::path(path);
+    return std::nullopt;
+}
+
+void save_game_path(const std::filesystem::path& path) {
+    const auto settings = game_path_settings_file();
+    if (settings.empty()) return;
+    std::error_code error;
+    std::filesystem::create_directories(settings.parent_path(), error);
+    if (error) return;
+    std::ofstream output(settings, std::ios::trunc);
+    if (output) output << path.string() << '\n';
+}
+
+std::vector<std::filesystem::path> steam_library_roots() {
+    std::vector<std::filesystem::path> roots;
+    const auto append = [&](const std::filesystem::path& path) {
+        if (!path.empty()) roots.push_back(path);
+    };
+    if (const char* steam_dir = std::getenv("STEAM_DIR"); steam_dir && *steam_dir) append(steam_dir);
+#ifdef _WIN32
+    if (const char* program_files = std::getenv("PROGRAMFILES(X86)")) append(std::filesystem::path(program_files) / "Steam");
+    if (const char* program_files = std::getenv("PROGRAMFILES")) append(std::filesystem::path(program_files) / "Steam");
+    if (const char* local_app_data = std::getenv("LOCALAPPDATA")) append(std::filesystem::path(local_app_data) / "Steam");
+#elif defined(__APPLE__)
+    if (const char* home = std::getenv("HOME"); home && *home)
+        append(std::filesystem::path(home) / "Library/Application Support/Steam");
+#else
+    if (const char* home = std::getenv("HOME"); home && *home) {
+        append(std::filesystem::path(home) / ".steam/steam");
+        append(std::filesystem::path(home) / ".steam/root");
+        append(std::filesystem::path(home) / ".local/share/Steam");
+    }
+#endif
+
+    const auto initial_count = roots.size();
+    for (std::size_t i = 0; i < initial_count; ++i) {
+        std::ifstream input(roots[i] / "steamapps/libraryfolders.vdf");
+        std::string line;
+        while (std::getline(input, line)) {
+            const auto key = line.find("\"path\"");
+            if (key == std::string::npos) continue;
+            const auto start = line.find('"', key + 6);
+            if (start == std::string::npos) continue;
+            const auto end = line.find('"', start + 1);
+            if (end != std::string::npos) append(line.substr(start + 1, end - start - 1));
+        }
+    }
+
+    std::vector<std::filesystem::path> unique_roots;
+    for (const auto& root : roots) {
+        const auto normalized = root.lexically_normal();
+        if (std::find(unique_roots.begin(), unique_roots.end(), normalized) == unique_roots.end())
+            unique_roots.push_back(normalized);
+    }
+    return unique_roots;
+}
+
+std::optional<std::filesystem::path> discover_steam_game_path() {
+    std::error_code error;
+    for (const auto& library : steam_library_roots()) {
+        const auto common = library / "steamapps" / "common";
+        error.clear();
+        for (std::filesystem::directory_iterator item(common, error), end; !error && item != end; item.increment(error)) {
+            if (!item->is_directory(error) || error) {
+                error.clear();
+                continue;
+            }
+            if (lowercase(item->path().filename().string()) != "half-life 2") continue;
+            const auto install = item->path();
+            error.clear();
+            if (std::filesystem::is_regular_file(install / "hl2" / "gameinfo.txt", error) && !error)
+                return install;
+            error.clear();
+            if (std::filesystem::is_regular_file(install / "gameinfo.txt", error) && !error)
+                return install;
+        }
+    }
+    return std::nullopt;
 }
 
 struct BrowserResult {
@@ -453,6 +555,11 @@ std::optional<PreparedMapPreview> prepare_with_progress(
 
 int launch_gui(const std::filesystem::path& requested_path) {
     std::filesystem::path game_path = requested_path;
+    if (game_path.empty()) {
+        auto automatic_path = saved_game_path();
+        if (!automatic_path) automatic_path = discover_steam_game_path();
+        if (automatic_path) game_path = *automatic_path;
+    }
     for (;;) {
         if (game_path.empty()) {
             SdlSession chooser;
@@ -483,6 +590,7 @@ int launch_gui(const std::filesystem::path& requested_path) {
             game_path = *selected;
             continue;
         }
+        save_game_path(*game_directory);
 
         for (;;) {
             SdlSession ui;
