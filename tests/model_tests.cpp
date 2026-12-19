@@ -177,6 +177,21 @@ int main() {
     assert(render_textures.size() == 1 && render_textures[0].width == 1 && render_textures[0].height == 1);
     assert(render_textures[0].pixels[0] == 255 && render_textures[0].pixels[1] == 0 &&
            render_textures[0].pixels[2] == 0 && render_textures[0].pixels[3] == 255);
+    libresource::bsp::TriangleMesh parallel_material_mesh;
+    for (unsigned i = 0; i < 8; ++i)
+        parallel_material_mesh.materials.push_back({"red_" + std::to_string(i), "materials/models/test/red.vmt"});
+    std::vector<std::size_t> material_progress;
+    const auto parallel_textures = libresource::model::load_scene_material_texture_sets(
+        parallel_material_mesh, game_files, [&](std::size_t completed, std::size_t total) {
+            assert(total == 8);
+            material_progress.push_back(completed);
+        });
+    assert(parallel_textures.base.size() == 8 && material_progress.size() == 10 &&
+           material_progress.front() == 0 && material_progress.back() == 8);
+    for (std::size_t i = 1; i < material_progress.size(); ++i)
+        assert(material_progress[i] >= material_progress[i - 1]);
+    for (const auto& image : parallel_textures.base)
+        assert(image.pixels == std::vector<std::uint8_t>({255, 0, 0, 255}));
     libresource::bsp::TriangleMesh transition_mesh;
     transition_mesh.materials.push_back({"transition", "materials/models/test/transition.vmt"});
     const auto transition_textures = libresource::model::load_scene_material_texture_sets(transition_mesh, game_files);

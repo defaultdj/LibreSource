@@ -5,6 +5,7 @@
 #include "libresource/texture/vtf.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
@@ -13,10 +14,12 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <optional>
 #include <set>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -68,6 +71,7 @@ std::string normalize_material_script_path(std::string path) {
 class VmtDocumentCache {
 public:
     const material::KeyValues& read(filesystem::GameFileSystem& game_files, const std::string& path) {
+        std::lock_guard lock(mutex_);
         const auto normalized_path = normalize_material_script_path(path);
         const auto key = lower_ascii(normalized_path);
         if (const auto found = documents_.find(key); found != documents_.end()) return found->second;
@@ -78,16 +82,19 @@ public:
         return documents_.emplace(key, material::KeyValues::parse(source)).first->second;
     }
 private:
+    std::mutex mutex_;
     std::unordered_map<std::string, material::KeyValues> documents_;
 };
 
 class VtfTextureCache {
 public:
-    const texture::RgbaTexture* find(const std::string& path, std::uint32_t max_dimension) const {
+    const texture::RgbaTexture* find(const std::string& path, std::uint32_t max_dimension) {
+        std::lock_guard lock(mutex_);
         const auto found = textures_.find(cache_key(path, max_dimension));
         return found == textures_.end() ? nullptr : &found->second;
     }
     void insert(const std::string& path, std::uint32_t max_dimension, const texture::RgbaTexture& image) {
+        std::lock_guard lock(mutex_);
         constexpr std::size_t cache_budget = 32U * 1024U * 1024U;
         if (image.pixels.size() > cache_budget - cached_bytes_) return;
         try {
@@ -101,6 +108,7 @@ private:
     static std::string cache_key(const std::string& path, std::uint32_t max_dimension) {
         return lower_ascii(path) + "#mip-limit=" + std::to_string(max_dimension);
     }
+    std::mutex mutex_;
     std::unordered_map<std::string, texture::RgbaTexture> textures_;
     std::size_t cached_bytes_{};
 };
@@ -488,78 +496,135 @@ SceneMaterialTextures load_scene_material_texture_sets(
         ++face_counts[face.material_index];
         triangle_counts[face.material_index] += face.index_count / 3;
     }
-    std::vector<std::string> untextured_details;
-    std::vector<std::pair<std::size_t, std::string>> textured_details;
+    struct LoadedMaterial {
+        texture::RgbaTexture base{1, 1, 0, {255, 255, 255, 255}};
+        std::optional<texture::RgbaTexture> secondary;
+        MaterialRenderSettings settings;
+        bool textured{};
+        bool untextured{};
+        bool decode_fallback{};
+        std::string detail;
+        std::optional<std::pair<std::size_t, std::string>> textured_detail;
+        std::vector<std::string> warnings;
+    };
+    std::vector<LoadedMaterial> loaded(scene.materials.size());
     VmtDocumentCache vmt_cache;
     VtfTextureCache texture_cache;
-    for (std::size_t material_index = 0; material_index < scene.materials.size(); ++material_index) {
-        if (progress) progress(material_index + 1, scene.materials.size());
+    constexpr std::uint32_t preview_texture_max_dimension = 1024;
+
+    const auto load_material = [&](std::size_t material_index) {
         const auto& material_slot = scene.materials[material_index];
+        auto& output = loaded[material_index];
         const auto usage = " [" + std::to_string(face_counts[material_index]) + " faces, " +
             std::to_string(triangle_counts[material_index]) + " triangles]";
-        MaterialRenderSettings render_settings;
         if (!material_slot.vmt_path.empty()) {
-            try { render_settings = load_vmt_render_settings(game_files, vmt_cache, material_slot.vmt_path); }
+            try { output.settings = load_vmt_render_settings(game_files, vmt_cache, material_slot.vmt_path); }
             catch (const std::exception& error) {
-                std::cerr << "warning: " << material_slot.name << " alpha-test settings: " << error.what()
-                          << " (using opaque fallback)\n";
+                output.warnings.push_back(material_slot.name + " alpha-test settings: " + error.what() +
+                                          " (using opaque fallback)");
             }
         }
-        result.alpha_test.push_back(render_settings.alpha_test);
-        result.alpha_test_reference.push_back(render_settings.alpha_test_reference);
-        result.translucent.push_back(render_settings.translucent);
-        if (render_settings.alpha_test) ++alpha_test_count;
-        if (render_settings.translucent) ++translucent_count;
         if (material_slot.vmt_path.empty()) {
-            images.push_back(texture::RgbaTexture{1, 1, 0, {255, 255, 255, 255}});
-            result.secondary.push_back(std::nullopt);
-            ++untextured_count;
-            untextured_details.push_back(material_slot.name + " (no VMT path)" + usage);
-            continue;
+            output.untextured = true;
+            output.detail = material_slot.name + " (no VMT path)" + usage;
+            return;
         }
         try {
             std::string no_texture_reason;
             std::string resolved_vtf_path;
-            constexpr std::uint32_t preview_texture_max_dimension = 1024;
             auto image = load_vmt_base_texture(game_files, vmt_cache, texture_cache, material_slot.vmt_path,
                                                &no_texture_reason, &resolved_vtf_path,
                                                preview_texture_max_dimension);
-            if (image) {
-                images.push_back(std::move(*image));
-                ++textured_count;
-                std::string resolved_secondary_path;
-                std::optional<texture::RgbaTexture> secondary;
-                try {
-                    secondary = load_vmt_base_texture2(game_files, vmt_cache, texture_cache, material_slot.vmt_path,
-                                                       &resolved_secondary_path, preview_texture_max_dimension);
-                } catch (const std::exception& error) {
-                    std::cerr << "warning: " << material_slot.name << " secondary texture: "
-                              << error.what() << " (using base texture for both layers)\n";
-                }
-                const bool has_vertex_blend = secondary.has_value();
-                if (has_vertex_blend) ++secondary_texture_count;
-                result.secondary.push_back(std::move(secondary));
-                if (triangle_counts[material_index] != 0) {
-                    const auto alpha_test_description = render_settings.alpha_test
-                        ? " [alpha test, reference " + std::to_string(render_settings.alpha_test_reference) + "]" : std::string{};
-                    const auto translucent_description = render_settings.translucent ? " [translucent]" : std::string{};
-                    textured_details.emplace_back(triangle_counts[material_index], material_slot.name +
-                        " -> " + resolved_vtf_path +
-                        (has_vertex_blend ? " + " + resolved_secondary_path : std::string{}) +
-                        alpha_test_description + translucent_description + usage);
-                }
-            } else {
-                images.push_back(texture::RgbaTexture{1, 1, 0, {255, 255, 255, 255}});
-                result.secondary.push_back(std::nullopt);
-                ++untextured_count;
-                untextured_details.push_back(material_slot.name + " (" + no_texture_reason + ")" + usage);
+            if (!image) {
+                output.untextured = true;
+                output.detail = material_slot.name + " (" + no_texture_reason + ")" + usage;
+                return;
+            }
+            output.base = std::move(*image);
+            output.textured = true;
+            std::string resolved_secondary_path;
+            try {
+                output.secondary = load_vmt_base_texture2(game_files, vmt_cache, texture_cache,
+                    material_slot.vmt_path, &resolved_secondary_path, preview_texture_max_dimension);
+            } catch (const std::exception& error) {
+                output.warnings.push_back(material_slot.name + " secondary texture: " + error.what() +
+                                          " (using base texture for both layers)");
+            }
+            if (triangle_counts[material_index] != 0) {
+                const auto alpha_test_description = output.settings.alpha_test
+                    ? " [alpha test, reference " + std::to_string(output.settings.alpha_test_reference) + "]" : std::string{};
+                const auto translucent_description = output.settings.translucent ? " [translucent]" : std::string{};
+                output.textured_detail.emplace(triangle_counts[material_index], material_slot.name +
+                    " -> " + resolved_vtf_path +
+                    (output.secondary ? " + " + resolved_secondary_path : std::string{}) +
+                    alpha_test_description + translucent_description + usage);
             }
         } catch (const std::exception& error) {
-            std::cerr << "warning: " << material_slot.name << ": " << error.what() << " (using magenta fallback)\n";
-            images.push_back(texture::RgbaTexture{1, 1, 0, {255, 0, 255, 255}});
-            result.secondary.push_back(std::nullopt);
-            ++decode_fallback_count;
+            output.base = texture::RgbaTexture{1, 1, 0, {255, 0, 255, 255}};
+            output.decode_fallback = true;
+            output.warnings.push_back(material_slot.name + ": " + error.what() + " (using magenta fallback)");
         }
+    };
+
+    if (progress) progress(0, scene.materials.size());
+    std::atomic<std::size_t> next_material{};
+    std::atomic<bool> failed{};
+    std::mutex progress_mutex;
+    std::size_t completed_materials{};
+    std::mutex exception_mutex;
+    std::exception_ptr worker_exception;
+    const auto worker = [&] {
+        while (!failed.load(std::memory_order_relaxed)) {
+            const auto index = next_material.fetch_add(1, std::memory_order_relaxed);
+            if (index >= scene.materials.size()) return;
+            try {
+                load_material(index);
+                if (progress) {
+                    std::lock_guard lock(progress_mutex);
+                    progress(++completed_materials, scene.materials.size());
+                }
+            } catch (...) {
+                failed.store(true, std::memory_order_relaxed);
+                std::lock_guard lock(exception_mutex);
+                if (!worker_exception) worker_exception = std::current_exception();
+            }
+        }
+    };
+    const auto available_workers = std::max(1U, std::thread::hardware_concurrency());
+    const auto worker_count = std::min<std::size_t>({scene.materials.size(), 4U, available_workers});
+    std::vector<std::thread> workers;
+    workers.reserve(worker_count);
+    try {
+        for (std::size_t i = 0; i < worker_count; ++i) workers.emplace_back(worker);
+    } catch (...) {
+        failed.store(true, std::memory_order_relaxed);
+        for (auto& thread : workers) if (thread.joinable()) thread.join();
+        throw;
+    }
+    for (auto& thread : workers) thread.join();
+    if (worker_exception) std::rethrow_exception(worker_exception);
+
+    std::vector<std::string> untextured_details;
+    std::vector<std::pair<std::size_t, std::string>> textured_details;
+    for (std::size_t i = 0; i < loaded.size(); ++i) {
+        auto& material = loaded[i];
+        result.alpha_test.push_back(material.settings.alpha_test);
+        result.alpha_test_reference.push_back(material.settings.alpha_test_reference);
+        result.translucent.push_back(material.settings.translucent);
+        if (material.settings.alpha_test) ++alpha_test_count;
+        if (material.settings.translucent) ++translucent_count;
+        if (material.textured) ++textured_count;
+        if (material.untextured) {
+            ++untextured_count;
+            untextured_details.push_back(std::move(material.detail));
+        }
+        if (material.decode_fallback) ++decode_fallback_count;
+        if (material.secondary) ++secondary_texture_count;
+        if (material.textured_detail) textured_details.push_back(std::move(*material.textured_detail));
+        for (const auto& warning : material.warnings)
+            std::cerr << "warning: " << warning << '\n';
+        images.push_back(std::move(material.base));
+        result.secondary.push_back(std::move(material.secondary));
     }
     if (progress) progress(scene.materials.size(), scene.materials.size());
     std::cerr << "info: decoded " << textured_count << '/' << scene.materials.size()

@@ -47,7 +47,8 @@ struct SceneMaterialTextures {
 };
 
 // Loads diffuse maps, optional $basetexture2 maps, and basic VMT alpha-test settings.
-using SceneMaterialProgress = std::function<void(std::size_t current, std::size_t total)>;
+// Progress is reported from material-loading workers; callback invocations are serialized.
+using SceneMaterialProgress = std::function<void(std::size_t completed, std::size_t total)>;
 [[nodiscard]] SceneMaterialTextures load_scene_material_texture_sets(
     const bsp::TriangleMesh& scene, filesystem::GameFileSystem& game_files,
     const SceneMaterialProgress& progress = {});
