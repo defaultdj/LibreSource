@@ -56,6 +56,15 @@ PreparedMapPreview prepare_map_preview(filesystem::GameFileSystem& files, std::s
     auto map = std::make_shared<bsp::Map>(bsp::Map::from_bytes(std::move(*bytes), std::filesystem::path(game_path)));
     throw_if_cancelled(cancellation);
     report_progress(progress, MapPreviewLoadStage::reading_map, 1, 1);
+    report_progress(progress, MapPreviewLoadStage::preparing_collision, 0, 1);
+    try {
+        map->prepare_collision_index(cancellation);
+    } catch (...) {
+        if (cancellation.stop_requested()) throw MapPreviewCancelled{};
+        throw;
+    }
+    throw_if_cancelled(cancellation);
+    report_progress(progress, MapPreviewLoadStage::preparing_collision, 1, 1);
 
     ScopedBspPakfileMount pakfile_mount(files);
     pakfile_mount.mount(map->lump_bytes(40));

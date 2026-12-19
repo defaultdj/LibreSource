@@ -239,7 +239,7 @@ int run_sdl_viewer(const std::string& title, InteractiveRender render_scene,
                     }
                     render_worker.invalidate();
                     dirty = true;
-                    final_quality_pending = !player_mode;
+                    final_quality_pending = true;
                     last_camera_change = std::chrono::steady_clock::now();
                 } else if (event.key.key == SDLK_R) {
                     render_worker.invalidate();
@@ -251,7 +251,7 @@ int run_sdl_viewer(const std::string& title, InteractiveRender render_scene,
                         camera = {};
                     }
                     dirty = true;
-                    final_quality_pending = !player_mode;
+                    final_quality_pending = true;
                     last_camera_change = std::chrono::steady_clock::now();
                 }
             } else if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && event.button.button == SDL_BUTTON_LEFT && !player_mode) {
@@ -308,6 +308,8 @@ int run_sdl_viewer(const std::string& title, InteractiveRender render_scene,
             if (old_origin != player_state.origin) {
                 update_player_camera();
                 dirty = true;
+                final_quality_pending = true;
+                last_camera_change = tick;
             }
         }
 
@@ -345,8 +347,11 @@ int run_sdl_viewer(const std::string& title, InteractiveRender render_scene,
 
         const auto now = std::chrono::steady_clock::now();
         const bool camera_settled = now - last_camera_change >= std::chrono::milliseconds(180);
-        const bool draft_interval_elapsed = now - last_preview_request >= std::chrono::milliseconds(120);
-        if (dirty && (dragging || player_mode) && draft_interval_elapsed) {
+        const bool draft_interval_elapsed = now - last_preview_request >= std::chrono::milliseconds(200);
+        if (player_mode && final_quality_pending && camera_settled) {
+            if (!dirty) dirty = true;
+            (void)queue_render(false);
+        } else if (dirty && (dragging || player_mode) && draft_interval_elapsed) {
             if (queue_render(true)) last_preview_request = now;
         } else if (dirty && !dragging && !player_mode && final_quality_pending && (first_frame || camera_settled)) {
             (void)queue_render(false);

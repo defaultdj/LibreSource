@@ -552,6 +552,7 @@ void show_map_browser(libresource::filesystem::GameFileSystem& files,
                     const char* phase = "Подготовка карты";
                     switch (progress.stage) {
                     case MapPreviewLoadStage::reading_map: phase = "Чтение BSP"; break;
+                    case MapPreviewLoadStage::preparing_collision: phase = "Подготовка столкновений"; break;
                     case MapPreviewLoadStage::building_geometry: phase = "Построение геометрии"; break;
                     case MapPreviewLoadStage::loading_static_props: phase = "Загрузка static props"; break;
                     case MapPreviewLoadStage::loading_materials: phase = "Загрузка материалов"; break;

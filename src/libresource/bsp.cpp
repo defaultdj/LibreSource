@@ -6,7 +6,9 @@
 #include <cctype>
 #include <cmath>
 #include <fstream>
+#include <functional>
 #include <limits>
+#include <mutex>
 #include <locale>
 #include <map>
 #include <sstream>
@@ -202,6 +204,23 @@ std::string Entity::value(const std::string& key) const {
     return found == properties.end() ? std::string{} : found->second;
 }
 
+struct Map::CollisionIndex {
+    struct Plane { std::array<float, 3> normal{}; float distance{}; };
+    struct Bounds { std::array<float, 3> mins{}; std::array<float, 3> maxs{}; };
+    struct Brush { std::uint32_t contents{}; Bounds bounds; std::vector<Plane> planes; };
+    struct Node {
+        Bounds bounds;
+        std::size_t left{std::numeric_limits<std::size_t>::max()};
+        std::size_t right{std::numeric_limits<std::size_t>::max()};
+        std::size_t first{};
+        std::size_t count{};
+    };
+    std::once_flag initialized;
+    std::vector<Brush> brushes;
+    std::vector<std::size_t> order;
+    std::vector<Node> nodes;
+};
+
 std::vector<PlayerSpawnPoint> Map::player_spawn_points() const {
     constexpr std::array<std::string_view, 8> supported_classnames{
         "info_player_start", "info_player_deathmatch", "info_player_teamspawn",
@@ -245,6 +264,224 @@ std::vector<PlayerSpawnPoint> Map::player_spawn_points() const {
     return result;
 }
 
+void Map::prepare_collision_index(std::stop_token cancellation) const {
+    if (!collision_index_) return;
+    const auto index = collision_index_;
+    const auto cancelled = [&] {
+        if (cancellation.stop_requested()) throw std::runtime_error("BSP collision index preparation cancelled");
+    };
+    std::call_once(index->initialized, [this, index, &cancelled] {
+        index->brushes.clear();
+        index->order.clear();
+        index->nodes.clear();
+        cancelled();
+        const auto planes = lump_bytes(1);
+        const auto nodes = lump_bytes(5);
+        const auto leaves = lump_bytes(10);
+        const auto leaf_brushes = lump_bytes(17);
+        const auto brushes = lump_bytes(18);
+        const auto sides = lump_bytes(19);
+        const auto models = lump_bytes(14);
+        if (planes.empty() || brushes.empty() || sides.empty()) return;
+        if (planes.size() % 20 != 0 || brushes.size() % 12 != 0 || sides.size() % 8 != 0)
+            throw std::runtime_error("malformed BSP collision lump size");
+        const auto u16 = [](std::span<const std::uint8_t> data, std::size_t offset) {
+            if (offset > data.size() || data.size() - offset < 2) throw std::runtime_error("truncated BSP collision record");
+            return static_cast<std::uint16_t>(data[offset] | (static_cast<std::uint16_t>(data[offset + 1]) << 8U));
+        };
+        const auto u32 = [](std::span<const std::uint8_t> data, std::size_t offset) {
+            if (offset > data.size() || data.size() - offset < 4) throw std::runtime_error("truncated BSP collision record");
+            return static_cast<std::uint32_t>(data[offset]) | (static_cast<std::uint32_t>(data[offset + 1]) << 8U) |
+                (static_cast<std::uint32_t>(data[offset + 2]) << 16U) | (static_cast<std::uint32_t>(data[offset + 3]) << 24U);
+        };
+        const auto i16 = [&](std::span<const std::uint8_t> data, std::size_t offset) {
+            return std::bit_cast<std::int16_t>(u16(data, offset));
+        };
+        const auto i32 = [&](std::span<const std::uint8_t> data, std::size_t offset) {
+            return std::bit_cast<std::int32_t>(u32(data, offset));
+        };
+        const auto f32 = [&](std::span<const std::uint8_t> data, std::size_t offset) {
+            return std::bit_cast<float>(u32(data, offset));
+        };
+        const auto brush_count = brushes.size() / 12;
+        const auto plane_count = planes.size() / 20;
+        const auto side_count = sides.size() / 8;
+        std::vector<bool> world_brush(brush_count, true);
+        std::vector<CollisionIndex::Bounds> leaf_bounds(brush_count);
+        std::vector<bool> has_leaf_bounds(brush_count, false);
+        const bool has_world_tree = models.size() >= 48 && models.size() % 48 == 0 &&
+            nodes.size() % 32 == 0 && leaves.size() % 32 == 0 && leaf_brushes.size() % 2 == 0;
+        if (has_world_tree) {
+            std::fill(world_brush.begin(), world_brush.end(), false);
+            const auto root = i32(models, 36); // The first dmodel_t is the world model.
+            std::vector<std::int32_t> pending{root};
+            std::vector<bool> visited_nodes(nodes.size() / 32, false);
+            while (!pending.empty()) {
+                cancelled();
+                const auto child = pending.back();
+                pending.pop_back();
+                if (child < 0) {
+                    const auto leaf_index = static_cast<std::uint64_t>(-static_cast<std::int64_t>(child) - 1);
+                    if (leaf_index >= leaves.size() / 32) throw std::runtime_error("world BSP tree references an invalid leaf");
+                    const auto leaf_offset = static_cast<std::size_t>(leaf_index) * 32;
+                    const auto first = u16(leaves, leaf_offset + 24);
+                    const auto count = u16(leaves, leaf_offset + 26);
+                    if (static_cast<std::size_t>(first) + count > leaf_brushes.size() / 2)
+                        throw std::runtime_error("BSP leaf references brushes outside the leaf-brush lump");
+                    for (std::size_t i = 0; i < count; ++i) {
+                        const auto brush_index = u16(leaf_brushes, (static_cast<std::size_t>(first) + i) * 2);
+                        if (brush_index >= brush_count) throw std::runtime_error("BSP leaf references an invalid brush");
+                        world_brush[brush_index] = true;
+                        auto& bounds = leaf_bounds[brush_index];
+                        const auto minmax_offset = leaf_offset + 8;
+                        for (std::size_t axis = 0; axis < 3; ++axis) {
+                            const float low = static_cast<float>(i16(leaves, minmax_offset + axis * 2));
+                            const float high = static_cast<float>(i16(leaves, minmax_offset + 6 + axis * 2));
+                            if (!has_leaf_bounds[brush_index]) {
+                                bounds.mins[axis] = low;
+                                bounds.maxs[axis] = high;
+                            } else {
+                                bounds.mins[axis] = std::min(bounds.mins[axis], low);
+                                bounds.maxs[axis] = std::max(bounds.maxs[axis], high);
+                            }
+                        }
+                        has_leaf_bounds[brush_index] = true;
+                    }
+                } else {
+                    const auto node_index = static_cast<std::size_t>(child);
+                    if (node_index >= nodes.size() / 32) throw std::runtime_error("world BSP tree references an invalid node");
+                    if (visited_nodes[node_index]) continue;
+                    visited_nodes[node_index] = true;
+                    const auto node_offset = node_index * 32;
+                    pending.push_back(i32(nodes, node_offset + 8));
+                    pending.push_back(i32(nodes, node_offset + 4));
+                }
+            }
+        }
+
+        const float infinity = std::numeric_limits<float>::infinity();
+        for (std::size_t brush_index = 0; brush_index < brush_count; ++brush_index) {
+            if (!world_brush[brush_index]) continue;
+            if ((brush_index & 255U) == 0) cancelled();
+            const auto brush_offset = brush_index * 12;
+            CollisionIndex::Brush brush;
+            brush.contents = u32(brushes, brush_offset + 8);
+            const auto first_side = i32(brushes, brush_offset);
+            const auto side_total = i32(brushes, brush_offset + 4);
+            if (first_side < 0 || side_total < 4 ||
+                static_cast<std::uint64_t>(first_side) + static_cast<std::uint64_t>(side_total) > side_count)
+                throw std::runtime_error("BSP brush references sides outside the brush-side lump");
+            brush.planes.reserve(static_cast<std::size_t>(side_total));
+            for (std::int32_t i = 0; i < side_total; ++i) {
+                const auto side_offset = (static_cast<std::size_t>(first_side) + static_cast<std::size_t>(i)) * 8;
+                const auto plane_index = u16(sides, side_offset);
+                if (plane_index >= plane_count) throw std::runtime_error("BSP brush side references an invalid plane");
+                const auto plane_offset = static_cast<std::size_t>(plane_index) * 20;
+                CollisionIndex::Plane plane{{f32(planes, plane_offset), f32(planes, plane_offset + 4),
+                                             f32(planes, plane_offset + 8)}, f32(planes, plane_offset + 12)};
+                const auto normal_length = std::hypot(plane.normal[0], plane.normal[1], plane.normal[2]);
+                if (!std::all_of(plane.normal.begin(), plane.normal.end(), [](float v) { return std::isfinite(v); }) ||
+                    !std::isfinite(plane.distance) || normal_length < 1.0e-6F)
+                    throw std::runtime_error("BSP collision plane is invalid");
+                brush.planes.push_back(plane);
+            }
+
+            brush.bounds.mins.fill(infinity);
+            brush.bounds.maxs.fill(-infinity);
+            for (std::size_t a = 0; a < brush.planes.size(); ++a) {
+                for (std::size_t b = a + 1; b < brush.planes.size(); ++b) {
+                    for (std::size_t c = b + 1; c < brush.planes.size(); ++c) {
+                        const auto& p = brush.planes[a];
+                        const auto& q = brush.planes[b];
+                        const auto& r = brush.planes[c];
+                        const std::array<double, 3> q_cross_r{
+                            q.normal[1] * r.normal[2] - q.normal[2] * r.normal[1],
+                            q.normal[2] * r.normal[0] - q.normal[0] * r.normal[2],
+                            q.normal[0] * r.normal[1] - q.normal[1] * r.normal[0]};
+                        const double determinant = p.normal[0] * q_cross_r[0] + p.normal[1] * q_cross_r[1] + p.normal[2] * q_cross_r[2];
+                        if (std::abs(determinant) < 1.0e-7) continue;
+                        const std::array<double, 3> r_cross_p{
+                            r.normal[1] * p.normal[2] - r.normal[2] * p.normal[1],
+                            r.normal[2] * p.normal[0] - r.normal[0] * p.normal[2],
+                            r.normal[0] * p.normal[1] - r.normal[1] * p.normal[0]};
+                        const std::array<double, 3> p_cross_q{
+                            p.normal[1] * q.normal[2] - p.normal[2] * q.normal[1],
+                            p.normal[2] * q.normal[0] - p.normal[0] * q.normal[2],
+                            p.normal[0] * q.normal[1] - p.normal[1] * q.normal[0]};
+                        std::array<double, 3> point{};
+                        for (std::size_t axis = 0; axis < 3; ++axis)
+                            point[axis] = (p.distance * q_cross_r[axis] + q.distance * r_cross_p[axis] +
+                                           r.distance * p_cross_q[axis]) / determinant;
+                        bool inside = true;
+                        for (const auto& side : brush.planes) {
+                            const double signed_distance = side.normal[0] * point[0] + side.normal[1] * point[1] +
+                                                           side.normal[2] * point[2] - side.distance;
+                            if (signed_distance > 0.1) { inside = false; break; }
+                        }
+                        if (!inside) continue;
+                        for (std::size_t axis = 0; axis < 3; ++axis) {
+                            brush.bounds.mins[axis] = std::min(brush.bounds.mins[axis], static_cast<float>(point[axis]));
+                            brush.bounds.maxs[axis] = std::max(brush.bounds.maxs[axis], static_cast<float>(point[axis]));
+                        }
+                    }
+                }
+            }
+            if (!std::isfinite(brush.bounds.mins[0])) {
+                if (has_leaf_bounds[brush_index]) brush.bounds = leaf_bounds[brush_index];
+                else {
+                    brush.bounds.mins.fill(-32768.0F);
+                    brush.bounds.maxs.fill(32768.0F);
+                }
+            } else {
+                for (std::size_t axis = 0; axis < 3; ++axis) {
+                    brush.bounds.mins[axis] -= 0.5F;
+                    brush.bounds.maxs[axis] += 0.5F;
+                }
+            }
+            index->brushes.push_back(std::move(brush));
+        }
+        if (index->brushes.empty()) return;
+        index->order.resize(index->brushes.size());
+        for (std::size_t i = 0; i < index->order.size(); ++i) index->order[i] = i;
+        std::function<std::size_t(std::size_t, std::size_t)> build_node = [&](std::size_t begin, std::size_t end) {
+            const auto node_index = index->nodes.size();
+            index->nodes.emplace_back();
+            auto& node = index->nodes.back();
+            node.bounds.mins.fill(infinity);
+            node.bounds.maxs.fill(-infinity);
+            for (std::size_t i = begin; i < end; ++i) {
+                const auto& bounds = index->brushes[index->order[i]].bounds;
+                for (std::size_t axis = 0; axis < 3; ++axis) {
+                    node.bounds.mins[axis] = std::min(node.bounds.mins[axis], bounds.mins[axis]);
+                    node.bounds.maxs[axis] = std::max(node.bounds.maxs[axis], bounds.maxs[axis]);
+                }
+            }
+            if (end - begin <= 8) {
+                node.first = begin;
+                node.count = end - begin;
+                return node_index;
+            }
+            std::size_t axis = 0;
+            for (std::size_t a = 1; a < 3; ++a)
+                if (node.bounds.maxs[a] - node.bounds.mins[a] > node.bounds.maxs[axis] - node.bounds.mins[axis]) axis = a;
+            const auto middle = begin + (end - begin) / 2;
+            std::nth_element(index->order.begin() + static_cast<std::ptrdiff_t>(begin),
+                             index->order.begin() + static_cast<std::ptrdiff_t>(middle),
+                             index->order.begin() + static_cast<std::ptrdiff_t>(end),
+                [&](std::size_t lhs, std::size_t rhs) {
+                    return index->brushes[lhs].bounds.mins[axis] + index->brushes[lhs].bounds.maxs[axis] <
+                           index->brushes[rhs].bounds.mins[axis] + index->brushes[rhs].bounds.maxs[axis];
+                });
+            const auto left = build_node(begin, middle);
+            const auto right = build_node(middle, end);
+            index->nodes[node_index].left = left;
+            index->nodes[node_index].right = right;
+            return node_index;
+        };
+        (void)build_node(0, index->order.size());
+    });
+}
+
 TraceResult Map::trace_hull(const std::array<float, 3>& start, const std::array<float, 3>& end,
                             const std::array<float, 3>& mins, const std::array<float, 3>& maxs,
                             std::uint32_t contents_mask) const {
@@ -258,74 +495,55 @@ TraceResult Map::trace_hull(const std::array<float, 3>& start, const std::array<
 
     TraceResult result;
     result.end_position = end;
-    const auto planes = lump_bytes(1);
-    const auto brushes = lump_bytes(18);
-    const auto brush_sides = lump_bytes(19);
-    if (planes.empty() || brushes.empty() || brush_sides.empty()) return result;
-    if (planes.size() % 20 != 0 || brushes.size() % 12 != 0 || brush_sides.size() % 8 != 0)
-        throw std::runtime_error("malformed BSP collision lump size");
+    if (!collision_index_) return result;
+    prepare_collision_index();
+    const auto& index = *collision_index_;
+    if (index.nodes.empty()) return result;
 
-    const auto read_u16 = [](std::span<const std::uint8_t> data, std::size_t offset) {
-        if (offset > data.size() || data.size() - offset < 2)
-            throw std::runtime_error("truncated BSP collision record");
-        return static_cast<std::uint16_t>(data[offset] |
-            (static_cast<std::uint16_t>(data[offset + 1]) << 8U));
-    };
-    const auto read_u32 = [](std::span<const std::uint8_t> data, std::size_t offset) {
-        if (offset > data.size() || data.size() - offset < 4)
-            throw std::runtime_error("truncated BSP collision record");
-        return static_cast<std::uint32_t>(data[offset]) |
-            (static_cast<std::uint32_t>(data[offset + 1]) << 8U) |
-            (static_cast<std::uint32_t>(data[offset + 2]) << 16U) |
-            (static_cast<std::uint32_t>(data[offset + 3]) << 24U);
-    };
-    const auto read_i32 = [&](std::span<const std::uint8_t> data, std::size_t offset) {
-        return std::bit_cast<std::int32_t>(read_u32(data, offset));
-    };
-    const auto read_f32 = [&](std::span<const std::uint8_t> data, std::size_t offset) {
-        return std::bit_cast<float>(read_u32(data, offset));
-    };
     constexpr float epsilon = 1.0F / 32.0F;
-    const auto brush_count = brushes.size() / 12;
-    const auto plane_count = planes.size() / 20;
-    const auto side_count = brush_sides.size() / 8;
-    for (std::size_t brush_index = 0; brush_index < brush_count; ++brush_index) {
-        const auto brush_offset = brush_index * 12;
-        const auto contents = read_u32(brushes, brush_offset + 8);
-        if ((contents & contents_mask) == 0) continue;
-        const auto first_side = read_i32(brushes, brush_offset);
-        const auto side_total = read_i32(brushes, brush_offset + 4);
-        if (first_side < 0 || side_total < 4 ||
-            static_cast<std::uint64_t>(first_side) + static_cast<std::uint64_t>(side_total) > side_count)
-            throw std::runtime_error("BSP brush references sides outside the brush-side lump");
+    CollisionIndex::Bounds swept_bounds;
+    for (std::size_t axis = 0; axis < 3; ++axis) {
+        swept_bounds.mins[axis] = std::min(start[axis], end[axis]) + mins[axis] - epsilon;
+        swept_bounds.maxs[axis] = std::max(start[axis], end[axis]) + maxs[axis] + epsilon;
+    }
+    const auto overlaps = [](const CollisionIndex::Bounds& a, const CollisionIndex::Bounds& b) {
+        for (std::size_t axis = 0; axis < 3; ++axis)
+            if (a.maxs[axis] < b.mins[axis] || a.mins[axis] > b.maxs[axis]) return false;
+        return true;
+    };
+    std::vector<std::size_t> candidates;
+    std::vector<std::size_t> pending{0};
+    while (!pending.empty()) {
+        const auto node_index = pending.back();
+        pending.pop_back();
+        const auto& node = index.nodes[node_index];
+        if (!overlaps(node.bounds, swept_bounds)) continue;
+        if (node.count != 0) {
+            for (std::size_t i = 0; i < node.count; ++i) candidates.push_back(index.order[node.first + i]);
+        } else {
+            pending.push_back(node.left);
+            pending.push_back(node.right);
+        }
+    }
 
+    for (const auto brush_index : candidates) {
+        const auto& brush = index.brushes[brush_index];
+        if ((brush.contents & contents_mask) == 0) continue;
         float enter_fraction = 0.0F;
         float leave_fraction = 1.0F;
         std::array<float, 3> enter_normal{};
         bool start_inside = true;
         bool entered = false;
         bool rejected = false;
-        for (std::int32_t side_index = 0; side_index < side_total; ++side_index) {
-            const auto side_offset = (static_cast<std::size_t>(first_side) + static_cast<std::size_t>(side_index)) * 8;
-            const auto plane_index = read_u16(brush_sides, side_offset);
-            if (plane_index >= plane_count) throw std::runtime_error("BSP brush side references an invalid plane");
-            const auto plane_offset = static_cast<std::size_t>(plane_index) * 20;
-            const std::array<float, 3> normal{
-                read_f32(planes, plane_offset), read_f32(planes, plane_offset + 4),
-                read_f32(planes, plane_offset + 8)};
-            const float distance = read_f32(planes, plane_offset + 12);
-            if (!finite_vector(normal) || !std::isfinite(distance) ||
-                (normal[0] == 0.0F && normal[1] == 0.0F && normal[2] == 0.0F))
-                throw std::runtime_error("BSP collision plane is invalid");
-
+        for (const auto& plane : brush.planes) {
             float hull_min_projection = 0.0F;
             for (std::size_t axis = 0; axis < 3; ++axis)
-                hull_min_projection += normal[axis] * (normal[axis] >= 0.0F ? mins[axis] : maxs[axis]);
-            const float expanded_distance = distance - hull_min_projection;
-            const float start_distance = normal[0] * start[0] + normal[1] * start[1] +
-                                         normal[2] * start[2] - expanded_distance;
-            const float end_distance = normal[0] * end[0] + normal[1] * end[1] +
-                                       normal[2] * end[2] - expanded_distance;
+                hull_min_projection += plane.normal[axis] * (plane.normal[axis] >= 0.0F ? mins[axis] : maxs[axis]);
+            const float expanded_distance = plane.distance - hull_min_projection;
+            const float start_distance = plane.normal[0] * start[0] + plane.normal[1] * start[1] +
+                                         plane.normal[2] * start[2] - expanded_distance;
+            const float end_distance = plane.normal[0] * end[0] + plane.normal[1] * end[1] +
+                                       plane.normal[2] * end[2] - expanded_distance;
             if (start_distance >= -epsilon) start_inside = false;
             if (start_distance > epsilon && end_distance > epsilon) {
                 rejected = true;
@@ -335,7 +553,7 @@ TraceResult Map::trace_hull(const std::array<float, 3>& start, const std::array<
                 const float fraction = std::max(0.0F, start_distance / (start_distance - end_distance));
                 if (!entered || fraction > enter_fraction) {
                     enter_fraction = fraction;
-                    enter_normal = normal;
+                    enter_normal = plane.normal;
                 }
                 entered = true;
             } else if (end_distance >= -epsilon && start_distance < end_distance) {
@@ -349,14 +567,14 @@ TraceResult Map::trace_hull(const std::array<float, 3>& start, const std::array<
             result.start_solid = true;
             result.fraction = 0.0F;
             result.end_position = start;
-            result.contents = contents;
+            result.contents = brush.contents;
             return result;
         }
         if (entered && enter_fraction <= leave_fraction && enter_fraction < result.fraction) {
             result.hit = true;
             result.fraction = std::clamp(enter_fraction, 0.0F, 1.0F);
             result.plane_normal = enter_normal;
-            result.contents = contents;
+            result.contents = brush.contents;
         }
     }
 
@@ -614,6 +832,7 @@ Map Map::from_bytes(std::vector<std::uint8_t> bytes, const std::filesystem::path
 
 Map Map::parse_owned(std::vector<std::uint8_t> file_bytes, const std::filesystem::path& source_name) {
     Map map;
+    map.collision_index_ = std::make_shared<CollisionIndex>();
     map.file_path_ = source_name;
     map.file_bytes_ = std::move(file_bytes);
     const auto& bytes = map.file_bytes_;

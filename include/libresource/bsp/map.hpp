@@ -4,7 +4,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
+#include <stop_token>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -87,7 +89,9 @@ public:
     [[nodiscard]] std::vector<StaticPropInstance> static_props(std::optional<std::uint32_t> visibility_cluster = std::nullopt) const;
     // Returns recognized Source player start entities with parsed origin and yaw.
     [[nodiscard]] std::vector<PlayerSpawnPoint> player_spawn_points() const;
-    // Sweeps an axis-aligned hull through solid/player-clip BSP brushes.
+    // Builds and caches world-model collision bounds/BVH before interactive movement.
+    void prepare_collision_index(std::stop_token cancellation = {}) const;
+    // Sweeps an axis-aligned hull through world-model solid/player-clip BSP brushes.
     [[nodiscard]] TraceResult trace_hull(const std::array<float, 3>& start,
         const std::array<float, 3>& end, const std::array<float, 3>& mins,
         const std::array<float, 3>& maxs, std::uint32_t contents_mask = kPlayerCollisionMask) const;
@@ -95,8 +99,10 @@ public:
     [[nodiscard]] const std::filesystem::path& file_path() const noexcept { return file_path_; }
 
 private:
+    struct CollisionIndex;
     static Map parse_owned(std::vector<std::uint8_t> bytes, const std::filesystem::path& source_name);
 
+    std::shared_ptr<CollisionIndex> collision_index_;
     std::filesystem::path file_path_;
     std::uint32_t version_{};
     std::int32_t revision_{};

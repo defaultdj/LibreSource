@@ -585,6 +585,7 @@ PrepareResult prepare_with_progress(
         const char* stage = "Preparing map";
         switch (progress.stage) {
         case MapPreviewLoadStage::reading_map: stage = "Reading BSP"; break;
+        case MapPreviewLoadStage::preparing_collision: stage = "Preparing collision"; break;
         case MapPreviewLoadStage::building_geometry: stage = "Building geometry"; break;
         case MapPreviewLoadStage::loading_static_props: stage = "Loading static props"; break;
         case MapPreviewLoadStage::loading_materials: stage = "Loading materials"; break;

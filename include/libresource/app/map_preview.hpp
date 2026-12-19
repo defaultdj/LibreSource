@@ -17,6 +17,7 @@ namespace libresource::app {
 
 enum class MapPreviewLoadStage {
     reading_map,
+    preparing_collision,
     building_geometry,
     loading_static_props,
     loading_materials,

@@ -231,8 +231,10 @@ int main() {
 
         auto collision_bytes = make_header();
         std::vector<std::uint8_t> collision_planes;
-        const std::array<std::pair<std::array<float, 3>, float>, 6> cube_planes{{
+        const std::array<std::pair<std::array<float, 3>, float>, 12> cube_planes{{
             {{{1, 0, 0}}, 64}, {{{-1, 0, 0}}, 64}, {{{0, 1, 0}}, 64},
+            {{{0, -1, 0}}, 64}, {{{0, 0, 1}}, 128}, {{{0, 0, -1}}, 0},
+            {{{1, 0, 0}}, 192}, {{{-1, 0, 0}}, -128}, {{{0, 1, 0}}, 64},
             {{{0, -1, 0}}, 64}, {{{0, 0, 1}}, 128}, {{{0, 0, -1}}, 0}
         }};
         for (const auto& [normal, distance] : cube_planes) {
@@ -244,13 +246,33 @@ int main() {
         std::vector<std::uint8_t> collision_brushes;
         put32(collision_brushes, 0); put32(collision_brushes, 6);
         put32(collision_brushes, libresource::bsp::kContentsSolid);
+        put32(collision_brushes, 6); put32(collision_brushes, 6);
+        put32(collision_brushes, libresource::bsp::kContentsSolid);
         append_lump(collision_bytes, 18, collision_brushes);
         std::vector<std::uint8_t> collision_sides;
-        for (std::uint16_t plane = 0; plane < 6; ++plane) {
+        for (std::uint16_t plane = 0; plane < 12; ++plane) {
             put16(collision_sides, plane); put16(collision_sides, 0xFFFFU);
             put16(collision_sides, 0xFFFFU); collision_sides.push_back(0); collision_sides.push_back(0);
         }
         append_lump(collision_bytes, 19, collision_sides);
+        std::vector<std::uint8_t> world_model;
+        for (int i = 0; i < 9; ++i) add_float(world_model, 0.0F);
+        put32(world_model, 0); put32(world_model, 0); put32(world_model, 0);
+        append_lump(collision_bytes, 14, world_model);
+        std::vector<std::uint8_t> world_nodes;
+        put32(world_nodes, 0); put32(world_nodes, 0xFFFFFFFFU); put32(world_nodes, 0xFFFFFFFFU);
+        for (int i = 0; i < 6; ++i) put16(world_nodes, 0);
+        put16(world_nodes, 0); put16(world_nodes, 0); put16(world_nodes, 0); put16(world_nodes, 0);
+        append_lump(collision_bytes, 5, world_nodes);
+        std::vector<std::uint8_t> world_leaves;
+        put32(world_leaves, 0); put16(world_leaves, 0); put16(world_leaves, 0);
+        for (int i = 0; i < 6; ++i) put16(world_leaves, 0);
+        put16(world_leaves, 0); put16(world_leaves, 0); put16(world_leaves, 0); put16(world_leaves, 1);
+        put16(world_leaves, 0); put16(world_leaves, 0);
+        append_lump(collision_bytes, 10, world_leaves);
+        std::vector<std::uint8_t> world_leaf_brushes;
+        put16(world_leaf_brushes, 0);
+        append_lump(collision_bytes, 17, world_leaf_brushes);
         const auto collision_map = libresource::bsp::Map::from_bytes(std::move(collision_bytes), "collision_fixture.bsp");
         const auto point_trace = collision_map.trace_hull({100, 0, 10}, {0, 0, 10}, {0, 0, 0}, {0, 0, 0});
         require(point_trace.hit && !point_trace.start_solid && point_trace.plane_normal == std::array<float, 3>{1, 0, 0} &&
@@ -266,6 +288,9 @@ int main() {
         const auto clear_trace = collision_map.trace_hull({100, 100, 10}, {200, 100, 10}, {0, 0, 0}, {0, 0, 0});
         require(!clear_trace.hit && clear_trace.fraction == 1.0F && clear_trace.end_position == std::array<float, 3>{200, 100, 10},
                 "clear collision trace was incorrectly blocked");
+        const auto submodel_trace = collision_map.trace_hull({300, 0, 10}, {150, 0, 10}, {0, 0, 0}, {0, 0, 0});
+        require(!submodel_trace.hit,
+                "brush-model collision was incorrectly treated as worldspawn geometry");
 
         require(map.lumps()[3].name == "Vertices", "lump table name mismatch");
         const auto props = map.static_props();
