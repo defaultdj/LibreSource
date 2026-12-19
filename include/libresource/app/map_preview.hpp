@@ -1,15 +1,47 @@
 #pragma once
 
+#include "libresource/bsp/geometry.hpp"
 #include "libresource/filesystem/game_filesystem.hpp"
+#include "libresource/model/scene.hpp"
 
+#include <cstddef>
+#include <functional>
+#include <string>
 #include <string_view>
 
 namespace libresource::app {
 
-// Loads a BSP and its available static-prop/material assets from mounted game
-// files, opens the interactive SDL preview, and returns when the window closes.
-// The mounted filesystem must outlive this call. Requires SDL3 and the Vulkan
-// renderer at build time; otherwise throws a descriptive runtime error.
-int open_map_preview(filesystem::GameFileSystem& files, std::string_view game_path);
+enum class MapPreviewLoadStage {
+    reading_map,
+    building_geometry,
+    loading_static_props,
+    loading_materials,
+    ready
+};
+
+struct MapPreviewProgress {
+    MapPreviewLoadStage stage{};
+    std::size_t completed{};
+    std::size_t total{};
+};
+using MapPreviewProgressCallback = std::function<void(const MapPreviewProgress&)>;
+
+struct PreparedMapPreview {
+    std::string title;
+    bsp::TriangleMesh mesh;
+    model::SceneMaterialTextures textures;
+};
+
+// Prepares a renderable BSP scene from a mounted game search path. Progress
+// callbacks are serialized but the material-loading updates may run on a worker.
+[[nodiscard]] PreparedMapPreview prepare_map_preview(
+    filesystem::GameFileSystem& files, std::string_view game_path,
+    const MapPreviewProgressCallback& progress = {});
+
+// Loads a map, opens its interactive SDL preview, and returns when the window
+// closes. Requires SDL3 and the Vulkan renderer at build time; otherwise throws.
+// The mounted filesystem must outlive this call.
+int open_map_preview(filesystem::GameFileSystem& files, std::string_view game_path,
+                     const MapPreviewProgressCallback& progress = {});
 
 } // namespace libresource::app

@@ -1,6 +1,5 @@
 #include "libresource/app/map_preview.hpp"
 
-#include "libresource/bsp/geometry.hpp"
 #include "libresource/bsp/map.hpp"
 
 #include <cstdint>
@@ -14,7 +13,6 @@
 
 #ifdef LIBRESOURCE_HAS_SDL3_VIEWER
 #include "libresource/app/sdl_viewer.hpp"
-#include "libresource/model/scene.hpp"
 #include "libresource/render/offscreen_renderer.hpp"
 #include "libresource/render/vulkan_context.hpp"
 #endif
@@ -36,40 +34,64 @@ private:
     filesystem::GameFileSystem& files_;
     bool mounted_{};
 };
+
+void report_progress(const MapPreviewProgressCallback& callback, MapPreviewLoadStage stage,
+                     std::size_t completed, std::size_t total) {
+    if (callback) callback({stage, completed, total});
+}
 } // namespace
 
-int open_map_preview(filesystem::GameFileSystem& files, std::string_view game_path) {
-#ifndef LIBRESOURCE_HAS_SDL3_VIEWER
-    (void)files;
-    (void)game_path;
-    throw std::runtime_error("interactive map preview requires a build with Vulkan, glslc, and SDL3");
-#else
+PreparedMapPreview prepare_map_preview(filesystem::GameFileSystem& files, std::string_view game_path,
+                                       const MapPreviewProgressCallback& progress) {
+    report_progress(progress, MapPreviewLoadStage::reading_map, 0, 1);
     auto bytes = files.read(game_path);
     if (!bytes) throw std::runtime_error("map file was not found in mounted game content: " + std::string(game_path));
     const auto map = bsp::Map::from_bytes(std::move(*bytes), std::filesystem::path(game_path));
+    report_progress(progress, MapPreviewLoadStage::reading_map, 1, 1);
 
     ScopedBspPakfileMount pakfile_mount(files);
     pakfile_mount.mount(map.lump_bytes(40));
+    report_progress(progress, MapPreviewLoadStage::building_geometry, 0, 1);
     auto mesh = bsp::build_triangle_mesh(map);
+    report_progress(progress, MapPreviewLoadStage::building_geometry, 1, 1);
+
     std::vector<bsp::StaticPropInstance> static_props;
     try {
         static_props = map.static_props();
     } catch (const std::exception& error) {
         std::cerr << "warning: omitting static props from map preview: " << error.what() << '\n';
     }
+    report_progress(progress, MapPreviewLoadStage::loading_static_props, 0, 1);
     const auto placed_models = model::load_static_prop_models(files, static_props);
     model::append_placed_models(mesh, placed_models);
-    const auto textures = model::load_scene_material_texture_sets(mesh, files);
+    report_progress(progress, MapPreviewLoadStage::loading_static_props, 1, 1);
 
+    auto textures = model::load_scene_material_texture_sets(mesh, files,
+        [&progress](std::size_t completed, std::size_t total) {
+            report_progress(progress, MapPreviewLoadStage::loading_materials, completed, total);
+        });
+    report_progress(progress, MapPreviewLoadStage::ready, 1, 1);
+    return {std::filesystem::path(game_path).filename().string(), std::move(mesh), std::move(textures)};
+}
+
+int open_map_preview(filesystem::GameFileSystem& files, std::string_view game_path,
+                     const MapPreviewProgressCallback& progress) {
+#ifndef LIBRESOURCE_HAS_SDL3_VIEWER
+    (void)files;
+    (void)game_path;
+    (void)progress;
+    throw std::runtime_error("interactive map preview requires a build with Vulkan, glslc, and SDL3");
+#else
+    auto scene = prepare_map_preview(files, game_path, progress);
     const render::VulkanContext context;
     const render::OffscreenRenderer renderer(context);
-    const auto title = std::filesystem::path(game_path).filename().string() + " — LibreSource map preview";
+    const auto title = scene.title + " — LibreSource map preview";
     return run_sdl_viewer(title,
-        [&renderer, &mesh, &textures](std::uint32_t width, std::uint32_t height,
-                                     const render::OrbitCamera& camera) {
-            return renderer.render(mesh, textures.base, textures.secondary, textures.alpha_test,
-                                   textures.alpha_test_reference, textures.translucent,
-                                   width, height, true, camera);
+        [&renderer, &scene](std::uint32_t width, std::uint32_t height,
+                            const render::OrbitCamera& camera) {
+            return renderer.render(scene.mesh, scene.textures.base, scene.textures.secondary,
+                                   scene.textures.alpha_test, scene.textures.alpha_test_reference,
+                                   scene.textures.translucent, width, height, true, camera);
         });
 #endif
 }

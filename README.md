@@ -80,12 +80,12 @@ Use files from your own installation; no game assets are included.
 
 ## Development roadmap
 
-1. **Game data foundation** — VPK edge cases, filesystem search-path compatibility, broader VTF coverage, and broader game-lump readers (Source LZMA lump decode and BSP ZIP pakfile access are implemented).
-2. **Launchable shell** — accept a user game path, detect a Source game folder, open a keyboard-driven menu and provide UI sounds. The terminal prototype now browses/inspects BSP maps and can save a static Vulkan-rendered map preview from the selected map; next is a graphical menu and an interactive camera preview.
-3. **Interactive Vulkan renderer** — window/platform layer, surface, swapchain, present loop, resize/device-loss handling, and an orbit/free-look camera. (Offscreen pipeline smoke-test exists.)
-4. **First playable map preview** — connect the menu to BSP visibility and geometry, lightmaps, basic materials and textures.
-5. **Assets and runtime** — extend static model extraction into skeletal model rendering, materials and animation; then game-specific audio, input, physics, scripts and behavior.
-6. **Compatibility testing** — use legally obtained user data and build reproducible map/asset test cases.
+1. **Game-data foundation — implemented, expanding.** VPK v1/v2, mounted search paths, BSP metadata/geometry, visibility, pakfiles, common VTF/VMT decoding, static studio models, and synthetic regression fixtures are in place. Remaining work is broader format coverage and compatibility testing against user-owned maps.
+2. **Map-preview vertical slice — first pass implemented.** Start the launcher with a game install, browse all discovered BSPs, select one with `V`, load its geometry, props, and materials, and orbit it in the SDL preview. Scene preparation is exposed separately with progress events so a graphical front end can reuse it. The map list remains a keyboard-driven terminal prototype; next is a graphical launcher with an installation picker, searchable map list, progress display, and preview navigation.
+3. **Interactive renderer — offscreen orbit preview implemented; engine renderer remains.** The current SDL window displays Vulkan-rendered offscreen frames and supports orbit/zoom. A native Vulkan surface/swapchain, direct presentation, device-loss handling, and a frame loop are still future work; optimize only with visual/runtime validation.
+4. **Playable map — not implemented.** Current previews are static BSP geometry and available static props, not a player-controlled world. Collision, player movement, runtime entity behavior, sector/PVS-driven streaming, and richer lighting/material behavior remain open.
+5. **Assets and runtime — in progress at the data layer.** Static MDL/VVD/VTX geometry and skins load; skeletal rendering, animation, complete materials, and game-specific audio/input/physics/scripts/networking remain future work.
+6. **Compatibility testing — foundational tests implemented.** Debug and Release builds run synthetic unit fixtures; broader tests against legally obtained user game content and reproducible map captures remain needed.
 
 The goal is incremental, testable compatibility rather than a claim of immediate or complete Source compatibility.
 

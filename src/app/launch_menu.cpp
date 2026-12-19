@@ -548,7 +548,21 @@ void show_map_browser(libresource::filesystem::GameFileSystem& files,
             if (sounds[1] && audio.play_wave(*sounds[1])) {}
             else audio.play_cue(libresource::audio::MenuCue::confirm);
             try {
-                (void)open_map_preview(files, maps[selected]);
+                (void)open_map_preview(files, maps[selected], [](const MapPreviewProgress& progress) {
+                    const char* phase = "Подготовка карты";
+                    switch (progress.stage) {
+                    case MapPreviewLoadStage::reading_map: phase = "Чтение BSP"; break;
+                    case MapPreviewLoadStage::building_geometry: phase = "Построение геометрии"; break;
+                    case MapPreviewLoadStage::loading_static_props: phase = "Загрузка static props"; break;
+                    case MapPreviewLoadStage::loading_materials: phase = "Загрузка материалов"; break;
+                    case MapPreviewLoadStage::ready: phase = "Сцена готова"; break;
+                    }
+                    std::cout << '\r' << phase;
+                    if (progress.total != 0)
+                        std::cout << " " << progress.completed << '/' << progress.total;
+                    std::cout << "                         " << std::flush;
+                });
+                std::cout << '\n';
                 play_back_sound(sounds, audio);
             } catch (const std::exception& error) {
                 clear_screen();
