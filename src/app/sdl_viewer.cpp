@@ -14,8 +14,10 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <iomanip>
 #include <iostream>
 #include <memory>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -57,6 +59,122 @@ std::uint32_t max_fps_limit() {
         return 0;
     }
     return parsed;
+}
+
+class FramePacer {
+public:
+    using Clock = std::chrono::steady_clock;
+    using FloatingTimePoint = std::chrono::time_point<Clock, std::chrono::duration<double>>;
+
+    explicit FramePacer(std::uint32_t limit) : limit_(limit), period_(limit ? 1.0 / limit : 0.0) {
+        reset();
+    }
+
+    void reset() noexcept {
+        deadline_ = now();
+        overshoot_estimate_ = 0.00005;
+    }
+
+    struct Result { double sleep_overshoot_seconds{}; std::uint64_t missed_deadlines{}; };
+
+    Result wait() {
+        if (limit_ == 0) return {};
+        deadline_ += std::chrono::duration<double>(period_);
+        constexpr double fine_window = 0.00012;
+        auto current = now();
+        if (current < deadline_) {
+            const double lead = std::clamp(overshoot_estimate_, 0.0, fine_window);
+            const auto coarse_deadline = deadline_ - std::chrono::duration<double>(lead);
+            if (current < coarse_deadline) std::this_thread::sleep_until(coarse_deadline);
+            // The active wait is deliberately bounded to at most the fine window
+            // after the coarse sleep target. No whole-frame busy wait is used.
+            current = now();
+            while (current < deadline_ && (deadline_ - current).count() <= fine_window) {
+                std::this_thread::yield();
+                current = now();
+            }
+            if (current < deadline_) std::this_thread::sleep_until(deadline_);
+        }
+        current = now();
+        const double overshoot = std::max(0.0, (current - deadline_).count());
+        overshoot_estimate_ = std::clamp(overshoot_estimate_ * 0.9 + overshoot * 0.1, 0.0, 0.01);
+        std::uint64_t missed = 0;
+        const double late = (current - deadline_).count();
+        if (late >= period_) {
+            missed = static_cast<std::uint64_t>(late / period_);
+            deadline_ += std::chrono::duration<double>(period_ * static_cast<double>(missed));
+        }
+        return {overshoot, missed};
+    }
+
+private:
+    static FloatingTimePoint now() noexcept {
+        return std::chrono::time_point_cast<std::chrono::duration<double>>(Clock::now());
+    }
+
+    std::uint32_t limit_{};
+    double period_{};
+    double overshoot_estimate_{};
+    FloatingTimePoint deadline_{};
+};
+
+class PacingIntervals {
+public:
+    static constexpr std::size_t capacity = 4096;
+    void record(double seconds) noexcept {
+        if (!std::isfinite(seconds) || seconds < 0.0) return;
+        values_[next_] = seconds * 1000.0;
+        next_ = (next_ + 1) % capacity;
+        count_ = std::min(count_ + 1, capacity);
+    }
+    void reset() noexcept { count_ = 0; next_ = 0; }
+    struct Summary {
+        double mean{};
+        double median{};
+        double p95{};
+        double p99{};
+        double maximum{};
+        std::size_t samples{};
+    };
+    [[nodiscard]] Summary summary() const {
+        Summary result;
+        result.samples = count_;
+        if (count_ == 0) return result;
+        auto sorted = values_;
+        std::sort(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(count_));
+        double total = 0.0;
+        for (std::size_t i = 0; i < count_; ++i) total += sorted[i];
+        const auto at = [&](double percentile) {
+            const auto index = static_cast<std::size_t>(
+                std::ceil(percentile * static_cast<double>(count_))) - 1;
+            return sorted[std::min(index, count_ - 1)];
+        };
+        result.mean = total / static_cast<double>(count_);
+        result.median = at(0.50);
+        result.p95 = at(0.95);
+        result.p99 = at(0.99);
+        result.maximum = sorted[count_ - 1];
+        return result;
+    }
+private:
+    std::array<double, capacity> values_{};
+    std::size_t count_{};
+    std::size_t next_{};
+};
+
+float env_float_range(const char* name, float fallback, float minimum, float maximum) {
+    const char* text = std::getenv(name);
+    if (!text || !*text) return fallback;
+    float value = 0.0F;
+    const std::string_view view(text);
+    const auto [end, error] = std::from_chars(view.data(), view.data() + view.size(), value);
+    if (error != std::errc{} || end != view.data() + view.size() || !std::isfinite(value) ||
+        value < minimum || value > maximum) {
+        std::cerr << "[Player] Ignoring invalid " << name << "='" << text << "' (expected "
+                  << minimum << ".." << maximum << ")\n";
+        return fallback;
+    }
+    return value;
 }
 
 std::vector<const char*> get_vulkan_extensions() {
@@ -124,23 +242,35 @@ void clear_mouse_deltas() {
     (void)SDL_GetRelativeMouseState(nullptr, nullptr);
 }
 
-void write_player_diagnostic(const player::State& state, bool noclip) {
-    const auto& collision = state.last_collision;
-    const float horizontal_speed = std::hypot(state.velocity[0], state.velocity[1]);
-    std::cerr << "[Player] pos=(" << state.origin[0] << ',' << state.origin[1] << ',' << state.origin[2]
-              << ") vel=(" << state.velocity[0] << ',' << state.velocity[1] << ',' << state.velocity[2]
-              << ") grounded=" << (state.grounded ? "true" : "false")
-              << " surface=" << player::to_string(state.surface)
-              << " mode=" << (noclip ? "noclip" : "player")
-              << " horizontal_speed=" << horizontal_speed << '\n'
-              << "[Collision] brush=";
-    if (collision.brush_index == UINT32_MAX) std::cerr << "none";
-    else std::cerr << collision.brush_index;
-    std::cerr << " contents=0x" << std::hex << collision.contents << std::dec
-              << " normal=(" << collision.normal[0] << ',' << collision.normal[1] << ',' << collision.normal[2]
-              << ") fraction=" << collision.fraction
-              << " start_solid=" << (collision.start_solid ? "true" : "false") << '\n'
-              << "[Step] result=" << player::to_string(state.last_step) << '\n';
+std::string format_player_diagnostic(const player::State& state, bool noclip,
+                                     float forward, float side) {
+    std::ostringstream output;
+    output << std::fixed << std::setprecision(2);
+    const auto collision_line = [&](const char* label, const player::CollisionDebug& collision) {
+        output << '[' << label << "] brush=";
+        if (collision.brush_index == UINT32_MAX) output << "none";
+        else output << collision.brush_index;
+        output << " contents=0x" << std::hex << collision.contents << std::dec
+               << " normal=(" << collision.normal[0] << ',' << collision.normal[1] << ',' << collision.normal[2]
+               << ") fraction=" << collision.fraction
+               << " start_solid=" << (collision.start_solid ? "true" : "false") << '\n';
+    };
+    output << "[Player] pos=(" << state.origin[0] << ',' << state.origin[1] << ',' << state.origin[2]
+           << ") vel=(" << state.velocity[0] << ',' << state.velocity[1] << ',' << state.velocity[2]
+           << ") grounded=" << (state.grounded ? "true" : "false")
+           << " surface=" << player::to_string(state.surface)
+           << " mode=" << (noclip ? "noclip" : "player")
+           << " horizontal_speed=" << std::hypot(state.velocity[0], state.velocity[1]) << '\n'
+           << "[Input] forward=" << forward << " side=" << side
+           << " wish_dir=(" << state.wish_direction[0] << ',' << state.wish_direction[1] << ','
+           << state.wish_direction[2] << ") wish_velocity=(" << state.wish_velocity[0] << ','
+           << state.wish_velocity[1] << ',' << state.wish_velocity[2] << ")\n";
+    collision_line("Ground", state.ground_collision);
+    collision_line("Blocking", state.blocking_collision);
+    collision_line("TraceContact", state.last_collision);
+    output << "[Slide] planes=" << state.slide_plane_count << " iterations=" << state.slide_iterations
+           << " step=" << player::to_string(state.last_step) << '\n';
+    return output.str();
 }
 } // namespace
 
@@ -149,6 +279,7 @@ int run_sdl_viewer(const std::string& title, const bsp::TriangleMesh& mesh,
                    std::shared_ptr<const bsp::Map> collision_map) {
     const bool window_debug = env_enabled("LIBRESOURCE_DEBUG_WINDOW");
     const bool fps_title = env_enabled("LIBRESOURCE_FPS_TITLE", true);
+    const bool pacing_debug = env_enabled("LIBRESOURCE_DEBUG_PACING");
     const std::uint32_t fps_limit = max_fps_limit();
     SdlWindow window;
     if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) throw_sdl_error("SDL_InitSubSystem(SDL_INIT_VIDEO)");
@@ -186,6 +317,12 @@ int run_sdl_viewer(const std::string& title, const bsp::TriangleMesh& mesh,
 
     const player::Controller player_controller;
     const auto& movement = player_controller.config();
+    render::StepSmoothingConfig step_smoothing;
+    step_smoothing.enabled = env_enabled("LIBRESOURCE_STEP_SMOOTHING", true);
+    step_smoothing.time_constant_seconds = env_float_range(
+        "LIBRESOURCE_STEP_SMOOTHING_TIME", 0.11F, 0.03F, 0.5F);
+    step_smoothing.maximum_vertical_offset = movement.step_height * 2.0F;
+    render::StepCameraSmoother step_camera_smoother;
     std::vector<bsp::PlayerSpawnPoint> spawn_points;
     if (collision_map) spawn_points = collision_map->player_spawn_points();
     player::State player_state;
@@ -208,6 +345,13 @@ int run_sdl_viewer(const std::string& title, const bsp::TriangleMesh& mesh,
     float frame_mouse_dy = 0.0F;
     bool jump_queued = false;
     player::State last_safe_state = player_state;
+    const auto clear_collision_diagnostics = [&] {
+        player_state.last_collision = {};
+        player_state.ground_collision = {};
+        player_state.blocking_collision = {};
+        player_state.slide_plane_count = 0;
+        player_state.slide_iterations = 0;
+    };
     bool orbit_dragging = false;
     float last_orbit_x = 0.0F;
     float last_orbit_y = 0.0F;
@@ -239,6 +383,19 @@ int run_sdl_viewer(const std::string& title, const bsp::TriangleMesh& mesh,
             camera.position[axis] = previous_player_state.origin[axis] * (1.0F - interpolation) +
                                     player_state.origin[axis] * interpolation;
         camera.position[2] += movement.eye_height;
+        float visual_offset = step_camera_smoother.vertical_offset();
+        if (visual_offset != 0.0F && collision_map) {
+            const auto physical_eye = camera.position;
+            auto visual_eye = physical_eye;
+            visual_eye[2] += visual_offset;
+            const auto clearance = collision_map->trace_hull(
+                physical_eye, visual_eye, {0.0F, 0.0F, 0.0F}, {0.0F, 0.0F, 0.0F},
+                bsp::kPlayerCollisionMask, movement.collision_epsilon);
+            if (clearance.start_solid) visual_offset = 0.0F;
+            else if (clearance.hit) visual_offset = clearance.end_position[2] - physical_eye[2];
+            step_camera_smoother.set_vertical_offset(visual_offset, step_smoothing);
+        }
+        camera.position[2] += visual_offset;
         camera.yaw_degrees = player_state.yaw_degrees;
         camera.elevation_degrees = player_pitch;
         camera.zoom = 1.0F;
@@ -248,6 +405,8 @@ int run_sdl_viewer(const std::string& title, const bsp::TriangleMesh& mesh,
         player_state = spawn_player();
         previous_player_state = player_state;
         last_safe_state = player_state;
+        step_camera_smoother.reset();
+        jump_queued = false;
         player_mode = true;
         noclip = use_noclip;
         player_pitch = 0.0F;
@@ -264,6 +423,7 @@ int run_sdl_viewer(const std::string& title, const bsp::TriangleMesh& mesh,
         relative_mouse = false;
         player_mode = false;
         noclip = false;
+        step_camera_smoother.reset();
         jump_queued = false;
         frame_mouse_dx = frame_mouse_dy = 0.0F;
         have_absolute_mouse = false;
@@ -273,13 +433,39 @@ int run_sdl_viewer(const std::string& title, const bsp::TriangleMesh& mesh,
     player::FixedStepAccumulator simulation_clock(movement);
     using Clock = std::chrono::steady_clock;
     auto last_tick_time = Clock::now();
-    auto next_frame_deadline = last_tick_time;
+    FramePacer frame_pacer(fps_limit);
     auto fps_window_start = last_tick_time;
+    auto pacing_window_start = last_tick_time;
+    auto previous_frame_start = last_tick_time;
+    bool have_previous_frame_start = false;
+    PacingIntervals pacing_intervals;
+    std::uint64_t pacing_rendered_frames = 0;
+    std::uint64_t pacing_simulation_ticks = 0;
+    std::uint64_t pacing_missed_deadlines = 0;
+    double pacing_sleep_overshoot_sum = 0.0;
+    double pacing_sleep_overshoot_max = 0.0;
+    std::uint64_t pacing_wait_samples = 0;
+    double pacing_dropped_seconds_start = 0.0;
+    const auto reset_pacing_window = [&] {
+        pacing_intervals.reset();
+        pacing_window_start = Clock::now();
+        previous_frame_start = pacing_window_start;
+        have_previous_frame_start = false;
+        pacing_rendered_frames = 0;
+        pacing_simulation_ticks = 0;
+        pacing_missed_deadlines = 0;
+        pacing_sleep_overshoot_sum = 0.0;
+        pacing_sleep_overshoot_max = 0.0;
+        pacing_wait_samples = 0;
+        pacing_dropped_seconds_start = simulation_clock.dropped_seconds();
+    };
     std::uint32_t presented_frames = 0;
     auto last_debug_log = last_tick_time;
+    std::string last_player_diagnostic;
     bool print_debug_snapshot = false;
     bool running = true;
     while (running) {
+        const auto frame_loop_start = Clock::now();
         SDL_Event event{};
         bool saw_resize_event = false;
         while (SDL_PollEvent(&event)) {
@@ -298,12 +484,20 @@ int run_sdl_viewer(const std::string& title, const bsp::TriangleMesh& mesh,
                 } else if (event.type == SDL_EVENT_WINDOW_MINIMIZED) {
                     minimized = true;
                     simulation_clock.reset();
+                    step_camera_smoother.reset();
+                    previous_player_state = player_state;
+                    frame_pacer.reset();
+                    reset_pacing_window();
                     last_tick_time = Clock::now();
                     jump_queued = false;
                     if (window_debug) std::cerr << "[Window] event=MINIMIZED\n";
                 } else if (event.type == SDL_EVENT_WINDOW_RESTORED || event.type == SDL_EVENT_WINDOW_MAXIMIZED) {
                     minimized = false;
                     simulation_clock.reset();
+                    step_camera_smoother.reset();
+                    previous_player_state = player_state;
+                    frame_pacer.reset();
+                    reset_pacing_window();
                     last_tick_time = Clock::now();
                     clear_mouse_deltas();
                     have_absolute_mouse = false;
@@ -312,6 +506,10 @@ int run_sdl_viewer(const std::string& title, const bsp::TriangleMesh& mesh,
                 } else if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
                     keyboard_focus = false;
                     jump_queued = false;
+                    step_camera_smoother.reset();
+                    previous_player_state = player_state;
+                    frame_pacer.reset();
+                    reset_pacing_window();
                     frame_mouse_dx = frame_mouse_dy = 0.0F;
                     have_absolute_mouse = false;
                     if (relative_mouse) {
@@ -322,6 +520,10 @@ int run_sdl_viewer(const std::string& title, const bsp::TriangleMesh& mesh,
                 } else if (event.type == SDL_EVENT_WINDOW_FOCUS_GAINED) {
                     keyboard_focus = true;
                     simulation_clock.reset();
+                    step_camera_smoother.reset();
+                    previous_player_state = player_state;
+                    frame_pacer.reset();
+                    reset_pacing_window();
                     last_tick_time = Clock::now();
                     frame_mouse_dx = frame_mouse_dy = 0.0F;
                     have_absolute_mouse = false;
@@ -351,19 +553,36 @@ int run_sdl_viewer(const std::string& title, const bsp::TriangleMesh& mesh,
                     if (!player_mode) activate_player_mode(true);
                     else if (!noclip) {
                         noclip = true;
+                        jump_queued = false;
+                        step_camera_smoother.reset();
+                        clear_collision_diagnostics();
+                        player_state.wish_direction = {};
+                        player_state.wish_velocity = {};
                         player_state.velocity = {};
-                        std::cerr << "[Player] Noclip enabled\n";
+                        player_state.grounded = false;
+                        player_state.surface = player::SurfaceState::airborne;
+                        std::cerr << "[Player] Noclip enabled; previous collision contacts cleared\n";
                     } else {
+                        jump_queued = false;
+                        step_camera_smoother.reset();
                         const auto validation = collision_map
                             ? collision_map->trace_hull(player_state.origin, player_state.origin,
                                 movement.hull_mins, movement.hull_maxs, bsp::kPlayerCollisionMask,
                                 movement.collision_epsilon)
                             : bsp::TraceResult{};
                         if (validation.start_solid) {
+                            std::cerr << "[Player] Noclip exit rejected: start_solid brush="
+                                      << validation.brush_index << " contents=0x" << std::hex
+                                      << validation.contents << std::dec << '\n';
                             if (last_safe_state.origin != player_state.origin) {
                                 player_state = last_safe_state;
+                                player_state.velocity = {};
+                                player_state.grounded = false;
+                                clear_collision_diagnostics();
+                                player_state.wish_direction = {};
+                                player_state.wish_velocity = {};
                                 noclip = false;
-                                std::cerr << "[Player] Noclip disabled; returned to last safe position\n";
+                                std::cerr << "[Player] Returned to last safe position with velocity cleared\n";
                             } else {
                                 std::cerr << "[Player] Still inside solid geometry; remaining in noclip\n";
                             }
@@ -371,12 +590,19 @@ int run_sdl_viewer(const std::string& title, const bsp::TriangleMesh& mesh,
                             noclip = false;
                             player_state.velocity = {};
                             player_state.grounded = false;
+                            clear_collision_diagnostics();
+                            player_state.wish_direction = {};
+                            player_state.wish_velocity = {};
                             std::cerr << "[Player] Noclip disabled at a collision-free position\n";
                         }
                     }
                     previous_player_state = player_state;
                 } else if (event.key.key == SDLK_F3) {
                     show_player_debug = !show_player_debug;
+                    if (show_player_debug) {
+                        last_player_diagnostic.clear();
+                        last_debug_log = Clock::time_point{};
+                    }
                     std::cerr << "[Player] Periodic diagnostics " << (show_player_debug ? "enabled" : "disabled") << '\n';
                 } else if (event.key.key == SDLK_F4) {
                     print_debug_snapshot = true;
@@ -384,6 +610,9 @@ int run_sdl_viewer(const std::string& title, const bsp::TriangleMesh& mesh,
                     player_state = spawn_player();
                     previous_player_state = player_state;
                     last_safe_state = player_state;
+                    step_camera_smoother.reset();
+                    jump_queued = false;
+                    clear_collision_diagnostics();
                     std::cerr << "[Player] Reset to recognized spawn / scene center\n";
                 } else if (event.key.key == SDLK_R) {
                     orbit_camera = initial_orbit_camera;
@@ -442,6 +671,9 @@ int run_sdl_viewer(const std::string& title, const bsp::TriangleMesh& mesh,
         minimized = pixel_width == 0 || pixel_height == 0;
         if (minimized) {
             simulation_clock.reset();
+            step_camera_smoother.reset();
+            frame_pacer.reset();
+            reset_pacing_window();
             last_tick_time = Clock::now();
             SDL_Delay(25);
             continue;
@@ -451,10 +683,13 @@ int run_sdl_viewer(const std::string& title, const bsp::TriangleMesh& mesh,
         const auto now = Clock::now();
         double elapsed = std::chrono::duration<double>(now - last_tick_time).count();
         last_tick_time = now;
-        if (!keyboard_focus) {
+        if (!keyboard_focus || elapsed > movement.max_frame_delta) {
             simulation_clock.reset();
+            step_camera_smoother.reset();
             elapsed = 0.0;
             jump_queued = false;
+        } else {
+            step_camera_smoother.advance(static_cast<float>(elapsed), step_smoothing);
         }
         if (player_mode) {
             // Event xrel is authoritative. Drain SDL's accumulated state, but never
@@ -482,7 +717,7 @@ int run_sdl_viewer(const std::string& title, const bsp::TriangleMesh& mesh,
         const bool speed_boost = pressed(SDL_SCANCODE_LSHIFT) || pressed(SDL_SCANCODE_RSHIFT);
         bool consumed_jump = false;
         const bool can_simulate_player = player_mode && (noclip || collision_map != nullptr);
-        (void)simulation_clock.advance(elapsed, [&](float dt) {
+        const auto ticks_run = simulation_clock.advance(elapsed, [&](float dt) {
             if (!can_simulate_player) return;
             player_state.yaw_degrees += turn * 100.0F * dt;
             player_pitch = std::clamp(player_pitch + look * 80.0F * dt, -85.0F, 85.0F);
@@ -500,31 +735,52 @@ int run_sdl_viewer(const std::string& title, const bsp::TriangleMesh& mesh,
                 const float length = std::sqrt(direction[0] * direction[0] + direction[1] * direction[1] + direction[2] * direction[2]);
                 if (length > 1.0F) for (auto& component : direction) component /= length;
                 const float speed = speed_boost ? 1200.0F : 400.0F;
+                player_state.wish_direction = direction;
                 for (std::size_t axis = 0; axis < 3; ++axis) {
+                    player_state.wish_velocity[axis] = direction[axis] * speed;
                     player_state.velocity[axis] = direction[axis] * speed;
                     player_state.origin[axis] += player_state.velocity[axis] * dt;
                 }
                 player_state.grounded = false;
                 player_state.surface = player::SurfaceState::airborne;
             } else {
+                const auto position_before = player_state.origin;
+                const bool grounded_before = player_state.grounded;
                 const player::Input input{move_forward, move_right, jump_this_frame && !consumed_jump};
                 player_controller.update(*collision_map, player_state, input, dt);
                 consumed_jump = consumed_jump || input.jump;
-                if (!player_state.last_collision.hit && player_state.surface != player::SurfaceState::started_solid)
+                if (grounded_before && player_state.grounded &&
+                    player_state.last_step == player::StepResult::stepped) {
+                    const float height_change = player_state.origin[2] - position_before[2];
+                    if (std::abs(height_change) > 0.05F &&
+                        std::abs(height_change) <= movement.step_height + movement.collision_epsilon)
+                        step_camera_smoother.register_step(height_change, step_smoothing);
+                }
+                if ((!player_state.blocking_collision.hit ||
+                     player_state.last_step == player::StepResult::stepped) &&
+                    player_state.surface != player::SurfaceState::started_solid)
                     last_safe_state = player_state;
             }
         });
         if (consumed_jump) jump_queued = false;
+        if (pacing_debug) pacing_simulation_ticks += ticks_run;
         frame_mouse_dx = frame_mouse_dy = 0.0F;
 
         const auto alpha = simulation_clock.interpolation_alpha();
         update_render_camera(alpha);
+        const std::string diagnostic = (show_player_debug || print_debug_snapshot)
+            ? format_player_diagnostic(player_state, noclip, move_forward, move_right) : std::string{};
         if (show_player_debug && now - last_debug_log >= std::chrono::milliseconds(200)) {
-            write_player_diagnostic(player_state, noclip);
-            last_debug_log = now;
+            const bool changed = diagnostic != last_player_diagnostic;
+            const bool heartbeat = now - last_debug_log >= std::chrono::seconds(2);
+            if (changed || heartbeat) {
+                std::cerr << diagnostic;
+                last_player_diagnostic = diagnostic;
+                last_debug_log = now;
+            }
         }
         if (print_debug_snapshot) {
-            write_player_diagnostic(player_state, noclip);
+            std::cerr << diagnostic;
             if (collision_map) {
                 const auto trace = collision_map->trace_hull(player_state.origin, player_state.origin,
                     movement.hull_mins, movement.hull_maxs, bsp::kPlayerCollisionMask, movement.collision_epsilon);
@@ -537,8 +793,16 @@ int run_sdl_viewer(const std::string& title, const bsp::TriangleMesh& mesh,
             print_debug_snapshot = false;
         }
 
-        if (renderer.draw(camera, pixel_width, pixel_height)) ++presented_frames;
+        const bool rendered = renderer.draw(camera, pixel_width, pixel_height);
+        if (rendered) ++presented_frames;
         const auto fps_now = Clock::now();
+        if (pacing_debug) {
+            if (have_previous_frame_start)
+                pacing_intervals.record(std::chrono::duration<double>(frame_loop_start - previous_frame_start).count());
+            previous_frame_start = frame_loop_start;
+            have_previous_frame_start = true;
+            if (rendered) ++pacing_rendered_frames;
+        }
         const double fps_elapsed = std::chrono::duration<double>(fps_now - fps_window_start).count();
         if (fps_title && fps_elapsed >= 0.5) {
             const double fps = static_cast<double>(presented_frames) / fps_elapsed;
@@ -553,12 +817,38 @@ int run_sdl_viewer(const std::string& title, const bsp::TriangleMesh& mesh,
             fps_window_start = fps_now;
         }
 
-        if (fps_limit > 0) {
-            const auto frame_duration = std::chrono::duration<double>(1.0 / static_cast<double>(fps_limit));
-            next_frame_deadline += std::chrono::duration_cast<Clock::duration>(frame_duration);
-            const auto current = Clock::now();
-            if (current < next_frame_deadline) std::this_thread::sleep_until(next_frame_deadline);
-            else next_frame_deadline = current;
+        if (pacing_debug && fps_now - pacing_window_start >= std::chrono::seconds(3)) {
+            const double window_seconds = std::chrono::duration<double>(fps_now - pacing_window_start).count();
+            const auto intervals = pacing_intervals.summary();
+            const double sleep_avg_ms = pacing_wait_samples == 0 ? 0.0 :
+                pacing_sleep_overshoot_sum * 1000.0 / static_cast<double>(pacing_wait_samples);
+            const double dropped = simulation_clock.dropped_seconds() - pacing_dropped_seconds_start;
+            const auto original_flags = std::cerr.flags();
+            const auto original_precision = std::cerr.precision();
+            std::cerr << std::fixed << std::setprecision(2)
+                      << "[Pacing] limit=" << fps_limit << " frames_ok=" << pacing_rendered_frames
+                      << " avg_fps=" << static_cast<double>(pacing_rendered_frames) / window_seconds
+                      << " loop_ms(mean/median/p95/p99/max)=" << intervals.mean << '/' << intervals.median
+                      << '/' << intervals.p95 << '/' << intervals.p99 << '/' << intervals.maximum
+                      << " samples=" << intervals.samples
+                      << " sleep_overshoot_ms(avg/max)=" << sleep_avg_ms << '/'
+                      << pacing_sleep_overshoot_max * 1000.0
+                      << " missed_deadlines=" << pacing_missed_deadlines
+                      << " sim_ticks=" << pacing_simulation_ticks
+                      << " dropped_sim_s=" << dropped << '\n';
+            std::cerr.flags(original_flags);
+            std::cerr.precision(original_precision);
+            reset_pacing_window();
+        }
+        const auto pace_result = frame_pacer.wait();
+        if (pacing_debug) {
+            if (fps_limit > 0) {
+                pacing_sleep_overshoot_sum += pace_result.sleep_overshoot_seconds;
+                pacing_sleep_overshoot_max = std::max(pacing_sleep_overshoot_max,
+                                                      pace_result.sleep_overshoot_seconds);
+                ++pacing_wait_samples;
+            }
+            pacing_missed_deadlines += pace_result.missed_deadlines;
         }
     }
     if (relative_mouse) (void)request_relative_mouse(window.handle, false, window_debug);

@@ -45,6 +45,10 @@ struct Motion {
     Vec3 position{};
     Vec3 velocity{};
     CollisionDebug collision{};
+    CollisionDebug ground_collision{};
+    CollisionDebug blocking_collision{};
+    std::uint32_t plane_count{};
+    std::uint32_t iterations{};
     bool blocked{};
     bool started_solid{};
 };
@@ -56,6 +60,7 @@ Motion slide_move(const bsp::Map& map, const Config& config, Vec3 position, Vec3
     std::vector<Vec3> planes;
     planes.reserve(config.slide_iterations);
     for (std::uint32_t iteration = 0; iteration < config.slide_iterations && time_left > 1.0e-6F; ++iteration) {
+        result.iterations = iteration + 1;
         const Vec3 target = add_scaled(result.position, result.velocity, time_left);
         const auto trace = map.trace_hull(result.position, target, config.hull_mins, config.hull_maxs,
                                             bsp::kPlayerCollisionMask, config.collision_epsilon);
@@ -72,18 +77,39 @@ Motion slide_move(const bsp::Map& map, const Config& config, Vec3 position, Vec3
         }
 
         result.collision = collision_debug(trace);
-        result.blocked = true;
-        result.position = trace.end_position;
-        time_left *= std::clamp(1.0F - trace.fraction, 0.0F, 1.0F);
         const Vec3 normal = normalized(trace.plane_normal);
         if (dot(normal, normal) < 0.5F) {
+            result.blocked = true;
+            result.position = trace.end_position;
             result.velocity = {};
             break;
         }
+        const float into_contact = dot(result.velocity, normal);
+        if (normal[2] >= config.walkable_normal_z)
+            result.ground_collision = collision_debug(trace);
+        else if (into_contact < -config.ground_separation_speed)
+            result.blocking_collision = collision_debug(trace);
+
+        // A zero-fraction contact is not automatically a blockage. Project away
+        // only a tiny inward component, separate by the configured trace epsilon,
+        // then trace the remaining tick again. This keeps tangent motion/reversal
+        // responsive without shrinking the hull or skipping the next obstacle.
+        if (trace.fraction <= 1.0e-6F && into_contact >= -config.ground_separation_speed) {
+            if (into_contact < 0.0F)
+                for (std::size_t axis = 0; axis < 3; ++axis)
+                    result.velocity[axis] -= normal[axis] * into_contact;
+            result.position = add_scaled(result.position, normal, config.collision_epsilon);
+            continue;
+        }
+
+        result.blocked = true;
+        result.position = trace.end_position;
+        time_left *= std::clamp(1.0F - trace.fraction, 0.0F, 1.0F);
         bool duplicate = false;
         for (const auto& plane : planes)
             if (dot(plane, normal) > 0.999F) duplicate = true;
         if (!duplicate) planes.push_back(normal);
+        result.plane_count = static_cast<std::uint32_t>(planes.size());
         if (planes.size() > config.slide_iterations) {
             result.velocity = {};
             break;
@@ -127,18 +153,21 @@ Motion slide_move(const bsp::Map& map, const Config& config, Vec3 position, Vec3
     return result;
 }
 
+void clip_to_plane(Vec3& velocity, const Vec3& normal) {
+    const float into = dot(velocity, normal);
+    for (std::size_t axis = 0; axis < 3; ++axis) velocity[axis] -= normal[axis] * into;
+}
+
 void apply_friction(Vec3& velocity, const Config& config, float dt) {
     const float speed = std::hypot(velocity[0], velocity[1]);
     if (speed < 1.0e-5F) {
-        velocity[0] = 0.0F;
-        velocity[1] = 0.0F;
+        velocity = {};
         return;
     }
     const float drop = std::max(speed, config.stop_speed) * config.ground_friction * dt;
     const float new_speed = std::max(0.0F, speed - drop);
     const float scale = new_speed / speed;
-    velocity[0] *= scale;
-    velocity[1] *= scale;
+    for (auto& component : velocity) component *= scale;
 }
 
 void accelerate(Vec3& velocity, const Vec3& wish_direction, float wish_speed,
@@ -206,6 +235,7 @@ bool try_step(const bsp::Map& map, const Config& config, const Vec3& start,
     }
     across.position = down.end_position;
     across.velocity[2] = 0.0F;
+    across.ground_collision = collision_debug(down);
     const float height_gained = across.position[2] - start[2];
     if (height_gained > config.step_height + config.collision_epsilon ||
         height_gained < -config.step_down_distance - config.collision_epsilon) {
@@ -228,6 +258,7 @@ bool try_step(const bsp::Map& map, const Config& config, const Vec3& start,
         return false;
     }
     across.collision = ordinary.collision;
+    across.blocking_collision = ordinary.blocking_collision;
     stepped = across;
     result = StepResult::stepped;
     return true;
@@ -270,11 +301,12 @@ float FixedStepAccumulator::interpolation_alpha() const noexcept {
 }
 
 Controller::Controller(Config config) : config_(config) {
-    const std::array<float, 16> values{
+    const std::array<float, 17> values{
         config_.eye_height, config_.walk_speed, config_.maximum_speed, config_.ground_acceleration,
         config_.air_acceleration, config_.ground_friction, config_.stop_speed, config_.gravity,
         config_.jump_speed, config_.ground_probe_distance, config_.step_height, config_.step_down_distance,
-        config_.walkable_normal_z, config_.collision_epsilon, config_.fixed_hz, config_.max_frame_delta};
+        config_.walkable_normal_z, config_.ground_separation_speed, config_.collision_epsilon,
+        config_.fixed_hz, config_.max_frame_delta};
     if (!finite_vector(config_.hull_mins) || !finite_vector(config_.hull_maxs) ||
         !std::all_of(values.begin(), values.end(), [](float value) { return std::isfinite(value); }) ||
         config_.eye_height <= 0.0F || config_.walk_speed <= 0.0F || config_.maximum_speed <= 0.0F ||
@@ -282,7 +314,7 @@ Controller::Controller(Config config) : config_(config) {
         config_.stop_speed < 0.0F || config_.gravity < 0.0F || config_.jump_speed <= 0.0F ||
         config_.ground_probe_distance <= 0.0F || config_.step_height < 0.0F || config_.step_down_distance < 0.0F ||
         config_.walkable_normal_z < 0.0F || config_.walkable_normal_z > 1.0F ||
-        config_.collision_epsilon <= 0.0F || config_.collision_epsilon > 0.25F ||
+        config_.ground_separation_speed < 0.0F || config_.collision_epsilon <= 0.0F || config_.collision_epsilon > 0.25F ||
         config_.fixed_hz <= 0.0F || config_.max_frame_delta <= 0.0F ||
         config_.max_catchup_ticks == 0 || config_.slide_iterations == 0 || config_.slide_iterations > 16)
         throw std::invalid_argument("player controller configuration contains invalid movement or timing parameters");
@@ -310,21 +342,35 @@ void Controller::update(const bsp::Map& map, State& state, const Input& input, f
     if (delta_seconds == 0.0F) return;
 
     state.last_collision = {};
+    state.ground_collision = {};
+    state.blocking_collision = {};
+    state.slide_plane_count = 0;
+    state.slide_iterations = 0;
     state.last_step = StepResult::not_attempted;
     const bool was_grounded = state.grounded;
-    const GroundProbe before = state.velocity[2] <= 0.0F
-        ? probe_ground(map, config_, state.origin, config_.ground_probe_distance)
-        : GroundProbe{};
-    if (before.walkable && state.velocity[2] <= 0.0F) {
+    const Vec3 previous_ground_normal = normalized(state.ground_normal);
+    // World-space Z is not a valid grounded test on a ramp: tangent velocity can
+    // have positive Z while having zero velocity away from the supporting plane.
+    const GroundProbe before = probe_ground(map, config_, state.origin, config_.ground_probe_distance);
+    const float candidate_separation = before.walkable ? dot(state.velocity, before.normal) : 0.0F;
+    const float previous_separation = was_grounded ? dot(state.velocity, previous_ground_normal) : 0.0F;
+    const bool remains_supported = was_grounded &&
+        previous_separation <= config_.ground_separation_speed;
+    if (before.walkable && (candidate_separation <= config_.ground_separation_speed || remains_supported)) {
         state.grounded = true;
         state.surface = SurfaceState::grounded;
         state.ground_normal = before.normal;
+        clip_to_plane(state.velocity, before.normal);
+        state.ground_collision = before.collision;
     } else {
         state.grounded = false;
         state.surface = before.started_solid ? SurfaceState::started_solid :
             (before.hit ? SurfaceState::steep_slope : SurfaceState::airborne);
     }
-    if (before.started_solid) state.last_collision = before.collision;
+    if (before.started_solid) {
+        state.last_collision = before.collision;
+        state.blocking_collision = before.collision;
+    }
 
     const bool jump_now = input.jump && state.grounded;
     if (jump_now) {
@@ -353,42 +399,52 @@ void Controller::update(const bsp::Map& map, State& state, const Input& input, f
         wish_direction = normalized(wish_direction);
     }
     const float wish_speed = std::min(config_.walk_speed * wish_length, config_.maximum_speed);
+    state.wish_direction = wish_direction;
+    state.wish_velocity = {wish_direction[0] * wish_speed, wish_direction[1] * wish_speed,
+                           wish_direction[2] * wish_speed};
     if (state.grounded) apply_friction(state.velocity, config_, delta_seconds);
     accelerate(state.velocity, wish_direction, wish_speed,
                state.grounded ? config_.ground_acceleration : config_.air_acceleration, delta_seconds);
     const float horizontal_speed = std::hypot(state.velocity[0], state.velocity[1]);
     if (horizontal_speed > config_.maximum_speed) {
         const float scale = config_.maximum_speed / horizontal_speed;
-        state.velocity[0] *= scale;
-        state.velocity[1] *= scale;
+        for (auto& component : state.velocity) component *= scale;
     }
 
     if (!state.grounded && !jump_now) state.velocity[2] -= config_.gravity * delta_seconds;
-    if (state.grounded && !jump_now) state.velocity[2] = 0.0F;
 
     Motion ordinary = slide_move(map, config_, state.origin, state.velocity, delta_seconds);
     Motion chosen = ordinary;
-    if (was_grounded && !jump_now && std::hypot(wish_x, wish_y) > 1.0e-4F && ordinary.blocked) {
+    const bool supported_before_move = state.grounded;
+    // Walkable contact planes support the hull; they are not step obstacles.
+    // Vertical/steep blocking planes still permit ordinary step-up attempts.
+    if (supported_before_move && !jump_now && std::hypot(wish_x, wish_y) > 1.0e-4F &&
+        ordinary.blocking_collision.hit) {
         Motion stepped;
         if (try_step(map, config_, state.origin, state.velocity, delta_seconds, ordinary, stepped, state.last_step))
             chosen = stepped;
     }
     state.origin = chosen.position;
     state.velocity = chosen.velocity;
+    state.slide_plane_count = chosen.plane_count;
+    state.slide_iterations = chosen.iterations;
     if (chosen.collision.hit) state.last_collision = chosen.collision;
+    if (chosen.ground_collision.hit) state.ground_collision = chosen.ground_collision;
+    if (chosen.blocking_collision.hit) state.blocking_collision = chosen.blocking_collision;
 
-    const float snap_distance = (was_grounded && !jump_now)
+    const float snap_distance = (supported_before_move && !jump_now)
         ? config_.step_down_distance + config_.ground_probe_distance
         : config_.ground_probe_distance;
-    if (state.velocity[2] <= 0.0F && !jump_now) {
+    if (!jump_now && (supported_before_move || state.velocity[2] <= 0.0F)) {
         const auto after = probe_ground(map, config_, state.origin, snap_distance);
-        if (after.walkable) {
+        const float separation = after.walkable ? dot(state.velocity, after.normal) : 0.0F;
+        if (after.walkable && (supported_before_move || separation <= config_.ground_separation_speed)) {
             if (after.hit) state.origin = after.end_position;
+            clip_to_plane(state.velocity, after.normal);
             state.grounded = true;
             state.surface = SurfaceState::grounded;
             state.ground_normal = after.normal;
-            state.velocity[2] = 0.0F;
-            if (state.last_step == StepResult::stepped) state.last_collision = chosen.collision;
+            state.ground_collision = after.collision;
         } else {
             state.grounded = false;
             if (after.started_solid) {
