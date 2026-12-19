@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <limits>
 #include <map>
@@ -88,20 +89,49 @@ private:
 
 class VtfTextureCache {
 public:
-    const texture::RgbaTexture* find(const std::string& path, std::uint32_t max_dimension) {
-        std::lock_guard lock(mutex_);
-        const auto found = textures_.find(cache_key(path, max_dimension));
-        return found == textures_.end() ? nullptr : &found->second;
-    }
-    void insert(const std::string& path, std::uint32_t max_dimension, const texture::RgbaTexture& image) {
-        std::lock_guard lock(mutex_);
-        constexpr std::size_t cache_budget = 32U * 1024U * 1024U;
-        if (image.pixels.size() > cache_budget - cached_bytes_) return;
+    template<class Loader>
+    std::shared_ptr<const texture::RgbaTexture> get_or_load(
+        const std::string& path, std::uint32_t max_dimension, Loader&& loader) {
+        const auto key = cache_key(path, max_dimension);
+        std::shared_future<std::shared_ptr<const texture::RgbaTexture>> future;
+        std::shared_ptr<std::promise<std::shared_ptr<const texture::RgbaTexture>>> producer;
+        {
+            std::lock_guard lock(mutex_);
+            if (const auto cached = textures_.find(key); cached != textures_.end()) return cached->second;
+            if (const auto loading = in_flight_.find(key); loading != in_flight_.end()) {
+                future = loading->second;
+            } else {
+                producer = std::make_shared<std::promise<std::shared_ptr<const texture::RgbaTexture>>>();
+                future = producer->get_future().share();
+                in_flight_.emplace(key, future);
+            }
+        }
+        if (!producer) return future.get();
+
         try {
-            auto [found, inserted] = textures_.try_emplace(cache_key(path, max_dimension), image);
-            if (inserted) cached_bytes_ += found->second.pixels.size();
-        } catch (const std::bad_alloc&) {
-            // The cache is opportunistic; inability to retain a duplicate must not fail rendering.
+            auto image = std::make_shared<const texture::RgbaTexture>(loader());
+            {
+                std::lock_guard lock(mutex_);
+                constexpr std::size_t cache_budget = 32U * 1024U * 1024U;
+                if (image->pixels.size() <= cache_budget - cached_bytes_) {
+                    try {
+                        const auto [cached, inserted] = textures_.try_emplace(key, image);
+                        if (inserted) cached_bytes_ += cached->second->pixels.size();
+                    } catch (const std::bad_alloc&) {
+                        // The cache is opportunistic; inability to retain an image must not fail rendering.
+                    }
+                }
+                in_flight_.erase(key);
+                producer->set_value(image);
+            }
+            return image;
+        } catch (...) {
+            {
+                std::lock_guard lock(mutex_);
+                in_flight_.erase(key);
+            }
+            producer->set_exception(std::current_exception());
+            throw;
         }
     }
 private:
@@ -109,7 +139,9 @@ private:
         return lower_ascii(path) + "#mip-limit=" + std::to_string(max_dimension);
     }
     std::mutex mutex_;
-    std::unordered_map<std::string, texture::RgbaTexture> textures_;
+    std::unordered_map<std::string, std::shared_ptr<const texture::RgbaTexture>> textures_;
+    std::unordered_map<std::string,
+        std::shared_future<std::shared_ptr<const texture::RgbaTexture>>> in_flight_;
     std::size_t cached_bytes_{};
 };
 
@@ -209,12 +241,12 @@ std::optional<texture::RgbaTexture> load_vtf_texture_path(
     if (lowercase.ends_with(".vtf")) base_texture.resize(base_texture.size() - 4);
     const auto vtf_path = "materials/" + base_texture + ".vtf";
     if (resolved_vtf_path) *resolved_vtf_path = vtf_path;
-    if (const auto* cached = cache.find(vtf_path, max_decoded_dimension)) return *cached;
-    const auto vtf_bytes = game_files.read(vtf_path);
-    if (!vtf_bytes) throw std::runtime_error("VTF is missing: " + vtf_path);
-    auto decoded = texture::decode_vtf(*vtf_bytes, max_decoded_dimension);
-    cache.insert(vtf_path, max_decoded_dimension, decoded);
-    return decoded;
+    const auto decoded = cache.get_or_load(vtf_path, max_decoded_dimension, [&] {
+        const auto vtf_bytes = game_files.read(vtf_path);
+        if (!vtf_bytes) throw std::runtime_error("VTF is missing: " + vtf_path);
+        return texture::decode_vtf(*vtf_bytes, max_decoded_dimension);
+    });
+    return *decoded;
 }
 
 std::optional<texture::RgbaTexture> load_vmt_base_texture(
