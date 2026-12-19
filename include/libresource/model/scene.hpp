@@ -27,12 +27,20 @@ struct PlacedModel {
     std::shared_ptr<const StaticModel> model;
 };
 
+struct StaticPropLoadStats {
+    std::size_t instances_found{};
+    std::size_t unique_requests{};
+    std::size_t unique_models_loaded{};
+    std::size_t unique_models_failed{};
+    std::size_t placed_instances{};
+};
+
 // Loads unique static-prop model/skin pairs concurrently (up to four workers) through
 // mounted loose files/VPKs/BSP pakfiles, then returns placements in source order.
 // A requested cancellation stops dispatching further model requests.
 [[nodiscard]] std::vector<PlacedModel> load_static_prop_models(
     filesystem::GameFileSystem& game_files, const std::vector<bsp::StaticPropInstance>& static_props,
-    std::stop_token cancellation = {});
+    std::stop_token cancellation = {}, StaticPropLoadStats* stats = nullptr);
 
 // Appends transformed prop meshes and their material slots to BSP-compatible geometry.
 void append_placed_models(bsp::TriangleMesh& world, const std::vector<PlacedModel>& props);
