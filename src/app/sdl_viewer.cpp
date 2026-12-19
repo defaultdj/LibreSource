@@ -161,6 +161,9 @@ int run_sdl_viewer(const std::string& title, InteractiveRender render_scene,
     if (collision_map) spawn_points = collision_map->player_spawn_points();
     player::State player_state;
     float player_pitch = 0.0F;
+    float last_player_mouse_x = 0.0F;
+    float last_player_mouse_y = 0.0F;
+    bool have_player_mouse_position = false;
     bool player_mode = false;
     bool dirty = true;
     bool dragging = false;
@@ -204,6 +207,8 @@ int run_sdl_viewer(const std::string& title, InteractiveRender render_scene,
     };
     int result = 0;
     while (result == 0) {
+        float player_mouse_dx = 0.0F;
+        float player_mouse_dy = 0.0F;
         SDL_Event event{};
         while (SDL_PollEvent(&event)) {
             if (event.type == SDL_EVENT_QUIT) result = 1;
@@ -223,9 +228,12 @@ int run_sdl_viewer(const std::string& title, InteractiveRender render_scene,
                         player_mode = true;
                         if (!SDL_SetWindowRelativeMouseMode(session.window, true))
                             throw_sdl_error("SDL_SetWindowRelativeMouseMode");
+                        SDL_GetRelativeMouseState(nullptr, nullptr);
+                        (void)SDL_GetMouseState(&last_player_mouse_x, &last_player_mouse_y);
+                        have_player_mouse_position = true;
                         update_player_camera();
                         SDL_SetWindowTitle(session.window,
-                            (title + " — WASD move | Space jump | mouse look | P return to orbit | Esc close").c_str());
+                            (title + " — WASD move | Space jump | mouse or arrows look | P orbit | Esc close").c_str());
                     } else if (!player_mode) {
                         SDL_SetWindowTitle(session.window,
                             (title + " — no recognized player spawn in this BSP").c_str());
@@ -263,11 +271,17 @@ int run_sdl_viewer(const std::string& title, InteractiveRender render_scene,
                 if (final_quality_pending) dirty = true;
                 last_camera_change = std::chrono::steady_clock::now();
             } else if (event.type == SDL_EVENT_MOUSE_MOTION && player_mode) {
-                player_state.yaw_degrees += event.motion.xrel * 0.12F;
-                player_pitch = std::clamp(player_pitch - event.motion.yrel * 0.12F, -85.0F, 85.0F);
-                update_player_camera();
-                dirty = true;
-                last_camera_change = std::chrono::steady_clock::now();
+                float dx = event.motion.xrel;
+                float dy = event.motion.yrel;
+                if (dx == 0.0F && dy == 0.0F && have_player_mouse_position) {
+                    dx = event.motion.x - last_player_mouse_x;
+                    dy = event.motion.y - last_player_mouse_y;
+                }
+                last_player_mouse_x = event.motion.x;
+                last_player_mouse_y = event.motion.y;
+                have_player_mouse_position = true;
+                player_mouse_dx += dx;
+                player_mouse_dy += dy;
             } else if (event.type == SDL_EVENT_MOUSE_MOTION && dragging) {
                 const float dx = event.motion.x - last_mouse_x;
                 const float dy = event.motion.y - last_mouse_y;
@@ -292,12 +306,42 @@ int run_sdl_viewer(const std::string& title, InteractiveRender render_scene,
         const auto tick = std::chrono::steady_clock::now();
         const float delta_seconds = std::chrono::duration<float>(tick - last_tick).count();
         last_tick = tick;
+        if (player_mode) {
+            float relative_x = 0.0F;
+            float relative_y = 0.0F;
+            (void)SDL_GetRelativeMouseState(&relative_x, &relative_y);
+            if (relative_x != 0.0F || relative_y != 0.0F) {
+                player_mouse_dx = relative_x;
+                player_mouse_dy = relative_y;
+            }
+            if (player_mouse_dx != 0.0F || player_mouse_dy != 0.0F) {
+                player_state.yaw_degrees += player_mouse_dx * 0.12F;
+                player_pitch = std::clamp(player_pitch - player_mouse_dy * 0.12F, -85.0F, 85.0F);
+                update_player_camera();
+                dirty = true;
+                final_quality_pending = true;
+                last_camera_change = tick;
+            }
+        }
         if (player_mode && collision_map) {
             int key_count = 0;
             const bool* keys = SDL_GetKeyboardState(&key_count);
             const auto pressed = [keys, key_count](SDL_Scancode scan) {
                 return static_cast<int>(scan) < key_count && keys[scan];
             };
+            const float turn = static_cast<float>(pressed(SDL_SCANCODE_RIGHT)) -
+                               static_cast<float>(pressed(SDL_SCANCODE_LEFT));
+            const float look = static_cast<float>(pressed(SDL_SCANCODE_UP)) -
+                               static_cast<float>(pressed(SDL_SCANCODE_DOWN));
+            if (turn != 0.0F || look != 0.0F) {
+                const float look_time = std::min(delta_seconds, 0.1F);
+                player_state.yaw_degrees += turn * 100.0F * look_time;
+                player_pitch = std::clamp(player_pitch + look * 80.0F * look_time, -85.0F, 85.0F);
+                update_player_camera();
+                dirty = true;
+                final_quality_pending = true;
+                last_camera_change = tick;
+            }
             const player::Input input{
                 static_cast<float>(pressed(SDL_SCANCODE_W)) - static_cast<float>(pressed(SDL_SCANCODE_S)),
                 static_cast<float>(pressed(SDL_SCANCODE_D)) - static_cast<float>(pressed(SDL_SCANCODE_A)),
