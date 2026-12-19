@@ -207,7 +207,7 @@ std::string Entity::value(const std::string& key) const {
 struct Map::CollisionIndex {
     struct Plane { std::array<float, 3> normal{}; float distance{}; };
     struct Bounds { std::array<float, 3> mins{}; std::array<float, 3> maxs{}; };
-    struct Brush { std::uint32_t contents{}; Bounds bounds; std::vector<Plane> planes; };
+    struct Brush { std::uint32_t source_index{}; std::uint32_t contents{}; Bounds bounds; std::vector<Plane> planes; };
     struct Node {
         Bounds bounds;
         std::size_t left{std::numeric_limits<std::size_t>::max()};
@@ -365,6 +365,7 @@ void Map::prepare_collision_index(std::stop_token cancellation) const {
             if ((brush_index & 255U) == 0) cancelled();
             const auto brush_offset = brush_index * 12;
             CollisionIndex::Brush brush;
+            brush.source_index = static_cast<std::uint32_t>(brush_index);
             brush.contents = u32(brushes, brush_offset + 8);
             const auto first_side = i32(brushes, brush_offset);
             const auto side_total = i32(brushes, brush_offset + 4);
@@ -484,12 +485,13 @@ void Map::prepare_collision_index(std::stop_token cancellation) const {
 
 TraceResult Map::trace_hull(const std::array<float, 3>& start, const std::array<float, 3>& end,
                             const std::array<float, 3>& mins, const std::array<float, 3>& maxs,
-                            std::uint32_t contents_mask) const {
+                            std::uint32_t contents_mask, float collision_epsilon) const {
     const auto finite_vector = [](const auto& value) {
         return std::all_of(value.begin(), value.end(), [](float component) { return std::isfinite(component); });
     };
-    if (!finite_vector(start) || !finite_vector(end) || !finite_vector(mins) || !finite_vector(maxs))
-        throw std::invalid_argument("BSP hull trace requires finite coordinates");
+    if (!finite_vector(start) || !finite_vector(end) || !finite_vector(mins) || !finite_vector(maxs) ||
+        !std::isfinite(collision_epsilon) || collision_epsilon < 0.0F)
+        throw std::invalid_argument("BSP hull trace requires finite coordinates and a non-negative epsilon");
     for (std::size_t axis = 0; axis < 3; ++axis)
         if (mins[axis] > maxs[axis]) throw std::invalid_argument("BSP hull trace mins must not exceed maxs");
 
@@ -500,7 +502,7 @@ TraceResult Map::trace_hull(const std::array<float, 3>& start, const std::array<
     const auto& index = *collision_index_;
     if (index.nodes.empty()) return result;
 
-    constexpr float epsilon = 1.0F / 32.0F;
+    const float epsilon = collision_epsilon;
     CollisionIndex::Bounds swept_bounds;
     for (std::size_t axis = 0; axis < 3; ++axis) {
         swept_bounds.mins[axis] = std::min(start[axis], end[axis]) + mins[axis] - epsilon;
@@ -568,6 +570,7 @@ TraceResult Map::trace_hull(const std::array<float, 3>& start, const std::array<
             result.fraction = 0.0F;
             result.end_position = start;
             result.contents = brush.contents;
+            result.brush_index = brush.source_index;
             return result;
         }
         if (entered && enter_fraction <= leave_fraction && enter_fraction < result.fraction) {
@@ -575,6 +578,7 @@ TraceResult Map::trace_hull(const std::array<float, 3>& start, const std::array<
             result.fraction = std::clamp(enter_fraction, 0.0F, 1.0F);
             result.plane_normal = enter_normal;
             result.contents = brush.contents;
+            result.brush_index = brush.source_index;
         }
     }
 

@@ -146,9 +146,9 @@ if(LIBRESOURCE_BUILD_TESTS)
     file(MAKE_DIRECTORY "${LIBRESOURCE_LAUNCH_FIXTURE}/hl2")
     file(WRITE "${LIBRESOURCE_LAUNCH_FIXTURE}/hl2/gameinfo.txt" "\"GameInfo\" { \"game\" \"Launch Menu Test Game\" }\n")
     add_test(NAME libresource_launch_menu_install_root
-        COMMAND libresource launch "${LIBRESOURCE_LAUNCH_FIXTURE}")
+        COMMAND libresource launch-smoke "${LIBRESOURCE_LAUNCH_FIXTURE}")
     add_test(NAME libresource_launch_menu_game_folder
-        COMMAND libresource launch "${LIBRESOURCE_LAUNCH_FIXTURE}/hl2")
+        COMMAND libresource launch-smoke "${LIBRESOURCE_LAUNCH_FIXTURE}/hl2")
     set_tests_properties(libresource_launch_menu_install_root libresource_launch_menu_game_folder PROPERTIES
-        PASS_REGULAR_EXPRESSION "Launch Menu Test Game")
+        PASS_REGULAR_EXPRESSION "Launch Menu Test Game" TIMEOUT 15)
 endif()

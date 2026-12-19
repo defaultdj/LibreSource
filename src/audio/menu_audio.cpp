@@ -19,7 +19,7 @@ struct MenuAudio::State {
     bool device_initialized{};
     bool device_started{};
     std::string error;
-    std::shared_ptr<const std::vector<float>> clip;
+    std::atomic<std::shared_ptr<const std::vector<float>>> clip;
     std::atomic<std::size_t> cursor{};
 };
 
@@ -32,7 +32,7 @@ void MenuAudio::State::audio_callback(ma_device* device, void* output, const voi
     auto* state = static_cast<State*>(device->pUserData);
     auto* samples = static_cast<float*>(output);
     std::fill_n(samples, static_cast<std::size_t>(frame_count) * 2, 0.0F);
-    const auto clip = std::atomic_load_explicit(&state->clip, std::memory_order_acquire);
+    const auto clip = state->clip.load(std::memory_order_acquire);
     if (!clip || clip->empty()) return;
     const auto cursor = state->cursor.load(std::memory_order_relaxed);
     const auto available = clip->size() > cursor ? clip->size() - cursor : 0;
@@ -139,7 +139,7 @@ bool MenuAudio::play_wave(std::span<const unsigned char> encoded_wave) noexcept 
     try {
         auto clip = std::make_shared<const std::vector<float>>(std::move(decoded));
         state_->cursor.store(0, std::memory_order_relaxed);
-        std::atomic_store_explicit(&state_->clip, std::move(clip), std::memory_order_release);
+        state_->clip.store(std::move(clip), std::memory_order_release);
         return true;
     } catch (...) {
         return false;
@@ -151,7 +151,7 @@ void MenuAudio::play_cue(MenuCue cue) noexcept {
     try {
         auto clip = std::make_shared<const std::vector<float>>(make_tone(cue));
         state_->cursor.store(0, std::memory_order_relaxed);
-        std::atomic_store_explicit(&state_->clip, std::move(clip), std::memory_order_release);
+        state_->clip.store(std::move(clip), std::memory_order_release);
     } catch (...) {
     }
 }

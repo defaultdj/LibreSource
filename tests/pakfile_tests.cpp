@@ -1,7 +1,6 @@
 #include "libresource/bsp/pakfile.hpp"
 #include "libresource/filesystem/game_filesystem.hpp"
 
-#include <cassert>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -15,6 +14,10 @@
 
 namespace {
 using Bytes = std::vector<std::uint8_t>;
+
+void require(bool condition) {
+    if (!condition) throw std::runtime_error("test requirement failed");
+}
 void put16(Bytes& bytes, std::uint16_t value) {
     bytes.push_back(static_cast<std::uint8_t>(value)); bytes.push_back(static_cast<std::uint8_t>(value >> 8U));
 }
@@ -41,9 +44,9 @@ Bytes stored_zip(const std::string& path, const Bytes& data, std::uint16_t metho
         stream.next_out = reinterpret_cast<Bytef*>(compressed.data());
         stream.avail_out = static_cast<uInt>(compressed.size());
         const int init_result = deflateInit2(&stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY);
-        assert(init_result == Z_OK);
+        require(init_result == Z_OK);
         const int compress_result = deflate(&stream, Z_FINISH);
-        assert(compress_result == Z_STREAM_END);
+        require(compress_result == Z_STREAM_END);
         compressed.resize(stream.total_out);
         deflateEnd(&stream);
     }
@@ -74,9 +77,9 @@ int main() {
     const auto archive_bytes = stored_zip("models/Test.txt", payload);
     const auto archive = libresource::bsp::PakFile::parse(archive_bytes);
     const auto read = archive.read("MODELS/test.TXT");
-    assert(read && *read == payload);
-    assert(archive.entries() == std::vector<std::string>({"models/test.txt"}));
-    assert(!archive.read("materials/missing.vmt"));
+    require(read && *read == payload);
+    require(archive.entries() == std::vector<std::string>({"models/test.txt"}));
+    require(!archive.read("materials/missing.vmt"));
     const auto root = std::filesystem::temp_directory_path() / "libresource-pakfile-test";
     std::filesystem::create_directories(root / "models");
     { std::ofstream loose(root / "models/Test.txt", std::ios::binary); loose << "loose"; }
@@ -84,27 +87,27 @@ int main() {
     game_files.mount_game_directory(root);
     game_files.mount_bsp_pakfile(archive_bytes);
     const auto mounted = game_files.read("models/test.txt");
-    assert(mounted && *mounted == payload);
+    require(mounted && *mounted == payload);
     game_files.unmount_last_bsp_pakfile();
     const auto after_unmount = game_files.read("models/test.txt");
-    assert(after_unmount && std::string(after_unmount->begin(), after_unmount->end()) == "loose");
+    require(after_unmount && std::string(after_unmount->begin(), after_unmount->end()) == "loose");
     std::filesystem::remove_all(root);
 #ifdef LIBRESOURCE_HAS_ZLIB
     const auto deflated = libresource::bsp::PakFile::parse(stored_zip("models/compressed.txt", payload, 8));
     const auto deflated_read = deflated.read("models/compressed.txt");
-    assert(deflated_read && *deflated_read == payload);
+    require(deflated_read && *deflated_read == payload);
 #endif
 
     bool traversal_rejected = false;
     try { (void)archive.read("../escape.txt"); }
     catch (const std::runtime_error&) { traversal_rejected = true; }
-    assert(traversal_rejected);
+    require(traversal_rejected);
 
     auto corrupt = archive_bytes;
     corrupt[45] ^= 1U;
     bool crc_rejected = false;
     try { (void)libresource::bsp::PakFile::parse(corrupt).read("models/test.txt"); }
     catch (const std::runtime_error&) { crc_rejected = true; }
-    assert(crc_rejected);
+    require(crc_rejected);
     std::cout << "BSP pakfile tests passed\n";
 }

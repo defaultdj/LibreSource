@@ -154,6 +154,10 @@ int main(int argc, char** argv) {
             if (argc != 3) { usage(); return 2; }
             return libresource::app::launch_menu(argv[2]);
         }
+        if (command == "launch-smoke") {
+            if (argc != 3) { usage(); return 2; }
+            return libresource::app::launch_menu_smoke(argv[2]);
+        }
         if (command == "gui") {
             if (argc != 2 && argc != 3) { usage(); return 2; }
             return libresource::app::launch_gui(argc == 3 ? std::filesystem::path(argv[2]) : std::filesystem::path{});
