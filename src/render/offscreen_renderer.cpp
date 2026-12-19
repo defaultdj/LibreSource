@@ -171,22 +171,7 @@ VkShaderModule shader_module(VkDevice device, const std::string& path) {
 
 struct ScreenPoint { double x, y, depth; };
 struct GpuVertex { std::array<float, 3> position; std::array<float, 2> uv; std::array<float, 3> light; float blend_alpha; };
-struct CameraPushConstants {
-    float sin_yaw;
-    float cos_yaw;
-    float sin_elevation;
-    float cos_elevation;
-    float center_x;
-    float center_y;
-    float pixels_per_unit;
-    float width;
-    float height;
-    float max_depth;
-    float depth_span;
-};
 struct MaterialPushConstants { float alpha_test_enabled; float alpha_test_reference; float translucent_enabled; };
-static_assert(sizeof(CameraPushConstants) == 11 * sizeof(float));
-static_assert(sizeof(MaterialPushConstants) == 3 * sizeof(float));
 } // namespace
 
 struct OffscreenRenderer::InteractiveCache {
@@ -354,12 +339,21 @@ RgbaImage OffscreenRenderer::render_impl(
     const double center_x = (min_x + max_x) * 0.5;
     const double center_y = (min_y + max_y) * 0.5;
     const double depth_span = std::max(max_depth - min_depth, 1.0);
-    const CameraPushConstants camera_push{
-        static_cast<float>(sin_yaw), static_cast<float>(cos_yaw),
-        static_cast<float>(sin_elevation), static_cast<float>(cos_elevation),
-        static_cast<float>(center_x), static_cast<float>(center_y), static_cast<float>(pixels_per_unit),
-        static_cast<float>(width), static_cast<float>(height), static_cast<float>(max_depth),
-        static_cast<float>(depth_span)};
+    thread_local std::vector<GpuVertex> gpu_vertices;
+    gpu_vertices.clear();
+    gpu_vertices.reserve(projected.size());
+    for (std::size_t i = 0; i < projected.size(); ++i) {
+        const auto& point = projected[i];
+        const float clip_x = static_cast<float>((point.x - center_x) * pixels_per_unit * 2.0 / width);
+        // Vulkan's positive-height viewport maps positive NDC Y toward the bottom.
+        // point.y is already camera-space screen-down (world Z projects negative).
+        const float clip_y = static_cast<float>((point.y - center_y) * pixels_per_unit * 2.0 / height);
+        const float clip_z = static_cast<float>(0.05 + 0.9 * (max_depth - point.depth) / depth_span);
+        const std::array<float, 3> vertex_light = apply_vertex_lighting
+            ? mesh.vertices[i].light : std::array<float, 3>{1.0F, 1.0F, 1.0F};
+        gpu_vertices.push_back({{clip_x, clip_y, clip_z}, mesh.vertices[i].uv, vertex_light,
+                                std::clamp(mesh.vertices[i].blend_alpha, 0.0F, 1.0F)});
+    }
 
     const auto device = context_.device();
     const auto physical = context_.physical_device();
@@ -412,23 +406,20 @@ RgbaImage OffscreenRenderer::render_impl(
         resources_ptr = active_slot->resources.get();
     }
     auto& resources = *resources_ptr;
-    const VkDeviceSize vertex_bytes = mesh.vertices.size() * sizeof(GpuVertex);
+    const VkDeviceSize vertex_bytes = gpu_vertices.size() * sizeof(gpu_vertices[0]);
     const VkDeviceSize index_bytes = mesh.indices.size() * sizeof(std::uint32_t);
     const VkDeviceSize image_bytes = pixel_count * 4;
     constexpr auto host_memory = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    void* mapped = nullptr;
     if (create_resources) {
         create_buffer(device, physical, vertex_bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host_memory, resources.vertex_buffer);
         create_buffer(device, physical, index_bytes, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, host_memory, resources.index_buffer);
         create_buffer(device, physical, image_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host_memory, resources.readback_buffer);
-        check(vkMapMemory(device, resources.vertex_buffer.memory, 0, vertex_bytes, 0, &mapped), "vkMapMemory(vertices)");
-        auto* gpu_vertices = static_cast<GpuVertex*>(mapped);
-        for (std::size_t i = 0; i < mesh.vertices.size(); ++i) {
-            const auto& vertex = mesh.vertices[i];
-            const auto light = apply_vertex_lighting ? vertex.light : std::array<float, 3>{1.0F, 1.0F, 1.0F};
-            gpu_vertices[i] = {vertex.position, vertex.uv, light, std::clamp(vertex.blend_alpha, 0.0F, 1.0F)};
-        }
-        vkUnmapMemory(device, resources.vertex_buffer.memory);
+    }
+    void* mapped = nullptr;
+    check(vkMapMemory(device, resources.vertex_buffer.memory, 0, vertex_bytes, 0, &mapped), "vkMapMemory(vertices)");
+    std::memcpy(mapped, gpu_vertices.data(), static_cast<std::size_t>(vertex_bytes));
+    vkUnmapMemory(device, resources.vertex_buffer.memory);
+    if (create_resources) {
         check(vkMapMemory(device, resources.index_buffer.memory, 0, index_bytes, 0, &mapped), "vkMapMemory(indices)");
         std::memcpy(mapped, mesh.indices.data(), static_cast<std::size_t>(index_bytes));
         vkUnmapMemory(device, resources.index_buffer.memory);
@@ -640,15 +631,16 @@ RgbaImage OffscreenRenderer::render_impl(
         vkUpdateDescriptorSets(device, static_cast<std::uint32_t>(descriptor_writes.size()),
                               descriptor_writes.data(), 0, nullptr);
 
-        const std::array<VkPushConstantRange, 2> push_ranges{{
-            {VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(CameraPushConstants)},
-            {VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(MaterialPushConstants)}}};
+        VkPushConstantRange material_push_range{};
+        material_push_range.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        material_push_range.offset = 0;
+        material_push_range.size = sizeof(MaterialPushConstants);
         VkPipelineLayoutCreateInfo layout_info{};
         layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
         layout_info.setLayoutCount = 1;
         layout_info.pSetLayouts = &resources.descriptor_layout;
-        layout_info.pushConstantRangeCount = static_cast<std::uint32_t>(push_ranges.size());
-        layout_info.pPushConstantRanges = push_ranges.data();
+        layout_info.pushConstantRangeCount = 1;
+        layout_info.pPushConstantRanges = &material_push_range;
         check(vkCreatePipelineLayout(device, &layout_info, nullptr, &resources.pipeline_layout), "vkCreatePipelineLayout");
         VkGraphicsPipelineCreateInfo pipeline_info{};
         pipeline_info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
@@ -800,8 +792,6 @@ RgbaImage OffscreenRenderer::render_impl(
     render_begin.clearValueCount = static_cast<std::uint32_t>(clear.size());
     render_begin.pClearValues = clear.data();
     vkCmdBeginRenderPass(command, &render_begin, VK_SUBPASS_CONTENTS_INLINE);
-    vkCmdPushConstants(command, resources.pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT, 0,
-                       sizeof(camera_push), &camera_push);
     const VkDeviceSize vertex_offset = 0;
     vkCmdBindVertexBuffers(command, 0, 1, &resources.vertex_buffer.handle, &vertex_offset);
     vkCmdBindIndexBuffer(command, resources.index_buffer.handle, 0, VK_INDEX_TYPE_UINT32);
