@@ -29,7 +29,13 @@ struct State {
     bool grounded{};
     SurfaceState surface{SurfaceState::airborne};
     std::array<float, 3> ground_normal{0.0F, 0.0F, 1.0F};
-    CollisionDebug last_collision{};
+    CollisionDebug last_collision{}; // Most recent trace contact, whether ground or obstruction.
+    CollisionDebug ground_collision{};
+    CollisionDebug blocking_collision{};
+    std::array<float, 3> wish_direction{};
+    std::array<float, 3> wish_velocity{};
+    std::uint32_t slide_plane_count{};
+    std::uint32_t slide_iterations{};
     StepResult last_step{StepResult::not_attempted};
 };
 
@@ -55,6 +61,8 @@ struct Config {
     float step_height{18.0F};
     float step_down_distance{18.0F};
     float walkable_normal_z{0.7F};
+    // Small normal velocity tolerance for classifying near-tangent contacts as supported.
+    float ground_separation_speed{2.0F};
     float collision_epsilon{0.03125F};
     float fixed_hz{120.0F};
     float max_frame_delta{0.25F};

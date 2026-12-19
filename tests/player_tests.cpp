@@ -1,4 +1,5 @@
 #include "libresource/player/controller.hpp"
+#include "libresource/render/camera.hpp"
 
 #include <algorithm>
 #include <array>
@@ -102,14 +103,28 @@ libresource::bsp::Map make_map(const std::vector<Box>& boxes) {
     return make_plane_map(brush_planes, contents);
 }
 
-libresource::bsp::Map make_slope_map(float rise_per_run) {
+libresource::bsp::Map make_slope_map(float rise_per_run, float half_extent = 100.0F) {
     const float normalization = std::sqrt(1.0F + rise_per_run * rise_per_run);
     const std::vector<std::pair<Vec3, float>> planes{
-        {{1, 0, 0}, 100}, {{-1, 0, 0}, 100}, {{0, 1, 0}, 100},
-        {{0, -1, 0}, 100}, {{0, 0, -1}, 100},
+        {{1, 0, 0}, half_extent}, {{-1, 0, 0}, half_extent},
+        {{0, 1, 0}, half_extent}, {{0, -1, 0}, half_extent},
+        {{0, 0, -1}, 32768},
         {{-rise_per_run / normalization, 0, 1.0F / normalization}, 0.0F}
     };
     return make_plane_map({planes});
+}
+
+libresource::bsp::Map make_flat_ramp_transition(float rise_per_run) {
+    using Plane = std::pair<Vec3, float>;
+    const std::vector<Plane> flat{
+        {{1, 0, 0}, 0}, {{-1, 0, 0}, 100}, {{0, 1, 0}, 100},
+        {{0, -1, 0}, 100}, {{0, 0, 1}, 0}, {{0, 0, -1}, 64}};
+    const float normalization = std::sqrt(1.0F + rise_per_run * rise_per_run);
+    const std::vector<Plane> ramp{
+        {{1, 0, 0}, 100}, {{-1, 0, 0}, 0}, {{0, 1, 0}, 100},
+        {{0, -1, 0}, 100}, {{0, 0, -1}, 64},
+        {{-rise_per_run / normalization, 0, 1.0F / normalization}, 0}};
+    return make_plane_map({flat, ramp});
 }
 
 std::vector<Box> flat_world() {
@@ -203,6 +218,17 @@ void test_steps_high_steps_and_low_ceiling() {
     }
     require(state.origin[0] > 60.0F && highest_step_origin >= 15.0F && state.grounded,
             "player could not climb and leave an ordinary step within step_height");
+
+    boxes = {{{-100, -100, -64}, {20, 100, 16}},
+             {{20, -100, -64}, {40, 100, 8}},
+             {{40, -100, -64}, {1000, 100, 0}}};
+    map = make_map(boxes);
+    state = controller.spawn_at({{0, 0, 16}, 0, "info_player_start"});
+    simulate(controller, map, state, {}, 2);
+    for (int i = 0; i < 100; ++i)
+        controller.update(map, state, {1, 0, false}, 1.0F / controller.config().fixed_hz);
+    require(state.origin[0] > 60.0F && state.grounded && std::abs(state.origin[2]) < 0.1F,
+            "player could not descend multiple consecutive stairs");
 
     boxes = flat_world();
     boxes.push_back({{20, -100, 0}, {40, 100, 22}});
@@ -337,6 +363,239 @@ void test_collision_contents_filter_and_validation() {
     catch (const std::invalid_argument&) { rejected_bad_time = true; }
     require(rejected_bad_time, "player controller accepted negative simulation time");
 }
+
+
+void test_ramp_grounding_reversal_transitions_and_jumps() {
+    using namespace libresource::player;
+    Controller controller;
+    constexpr float rise_20 = 0.375F; // normal (-0.351123, 0, 0.936329)
+    constexpr float rise_26 = 0.5F;   // normal (-0.447214, 0, 0.894427)
+    const auto ramp20 = make_slope_map(rise_20, 1000.0F);
+    const auto ramp26 = make_slope_map(rise_26, 1000.0F);
+
+    auto state = controller.spawn_at({{-50, 0, rise_20 * -34.0F}, 0, "info_player_start"});
+    for (int i = 0; i < 36; ++i) {
+        controller.update(ramp20, state, {1, 0, false}, 1.0F / controller.config().fixed_hz);
+        require(state.grounded, "20.56-degree ramp lost support while moving uphill");
+        require(state.velocity[2] > 0.0F,
+                "uphill fixture did not exercise positive world-Z tangent velocity");
+        require(std::isfinite(state.origin[2]) && std::isfinite(state.velocity[2]),
+                "uphill ramp movement produced a non-finite state");
+        require(state.last_step != StepResult::stepped,
+                "continuous walkable ramp was incorrectly handled as a staircase");
+    }
+    for (int i = 0; i < 36; ++i) {
+        controller.update(ramp20, state, {-1, 0, false}, 1.0F / controller.config().fixed_hz);
+        require(state.grounded, "20.56-degree ramp lost support during direction reversal");
+    }
+
+    state = controller.spawn_at({{50, 0, rise_20 * 66.0F}, 0, "info_player_start"});
+    for (int i = 0; i < 40; ++i) {
+        controller.update(ramp20, state, {-1, 0, false}, 1.0F / controller.config().fixed_hz);
+        require(state.grounded, "20.56-degree ramp lost support while moving downhill");
+    }
+    state = controller.spawn_at({{0, -50, rise_20 * 16.0F}, 0, "info_player_start"});
+    for (int i = 0; i < 40; ++i) {
+        controller.update(ramp20, state, {0, 1, false}, 1.0F / controller.config().fixed_hz);
+        require(state.grounded, "sideways movement across a ramp lost ground contact");
+    }
+
+    state = controller.spawn_at({{-50, 0, rise_26 * -34.0F}, 0, "info_player_start"});
+    for (int i = 0; i < 80; ++i) {
+        const float forward = (i / 4) % 2 == 0 ? 1.0F : -1.0F;
+        controller.update(ramp26, state, {forward, 0, false}, 1.0F / controller.config().fixed_hz);
+        require(state.grounded, "26.57-degree ramp lost support during rapid direction changes");
+        require(state.last_step != StepResult::stepped,
+                "continuous 26.57-degree ramp was repeatedly step-up traversed");
+        require(std::hypot(state.velocity[0], state.velocity[1]) <=
+                    controller.config().maximum_speed + 0.1F,
+                "slope projection generated excess horizontal speed");
+    }
+
+    const auto transition = make_flat_ramp_transition(rise_20);
+    state = controller.spawn_at({{-20, 0, 0}, 0, "info_player_start"});
+    simulate(controller, transition, state, {}, 1);
+    for (int i = 0; i < 40; ++i) {
+        controller.update(transition, state, {1, 0, false}, 1.0F / controller.config().fixed_hz);
+        require(state.grounded, "flat-to-ramp transition lost continuous support");
+    }
+    require(state.origin[2] > 1.0F, "flat-to-ramp transition did not climb the ramp");
+    state = controller.spawn_at({{20, 0, 36.0F * rise_20}, 0, "info_player_start"});
+    simulate(controller, transition, state, {}, 1);
+    for (int i = 0; i < 70; ++i) {
+        controller.update(transition, state, {-1, 0, false}, 1.0F / controller.config().fixed_hz);
+        require(state.grounded, "ramp-to-flat transition lost continuous support");
+    }
+    require(std::abs(state.origin[2]) < 1.0F,
+            "ramp-to-flat transition did not settle at the flat floor height");
+
+    state = controller.spawn_at({{-20, 0, rise_20 * -4.0F}, 0, "info_player_start"});
+    simulate(controller, ramp20, state, {}, 1);
+    require(state.grounded, "player did not ground before jumping from a ramp");
+    controller.update(ramp20, state, {1, 0, true}, 1.0F / controller.config().fixed_hz);
+    require(!state.grounded && state.velocity[2] > 200.0F,
+            "jump from a walkable ramp was suppressed by ground categorization");
+    for (int i = 0; i < 120; ++i)
+        controller.update(ramp20, state, {}, 1.0F / controller.config().fixed_hz);
+    require(state.grounded && state.ground_normal[2] >= controller.config().walkable_normal_z,
+            "player did not land and remain grounded on a walkable ramp");
+
+    state = controller.spawn_at({{0, 0, 100}, 0, "info_player_start"});
+    for (int i = 0; i < 240 && !state.grounded; ++i)
+        controller.update(ramp26, state, {}, 1.0F / controller.config().fixed_hz);
+    require(state.grounded && std::abs(state.origin[2] - 8.0F) < 2.0F,
+            "falling player did not land on the 26.57-degree ramp near the origin");
+
+    const float normalized = std::sqrt(1.0F + rise_20 * rise_20);
+    const Vec3 slope_normal{-rise_20 / normalized, 0.0F, 1.0F / normalized};
+    const Vec3 tangent{1.0F / normalized, 0.0F, rise_20 / normalized};
+    require(std::abs(slope_normal[0] - -0.351123F) < 1.0e-4F &&
+            std::abs(slope_normal[2] - 0.936329F) < 1.0e-4F &&
+            std::abs(tangent[0] * slope_normal[0] + tangent[2] * slope_normal[2]) < 1.0e-5F,
+            "synthetic ramp does not match the measured walkable plane");
+}
+
+void test_slope_grounding_is_render_rate_independent() {
+    using namespace libresource::player;
+    constexpr std::array<int, 6> rates{30, 60, 75, 144, 150, 240};
+    Controller controller;
+    const auto map = make_slope_map(0.375F, 1000.0F);
+    std::array<State, rates.size()> states{};
+    for (std::size_t i = 0; i < rates.size(); ++i) {
+        states[i] = controller.spawn_at({{-100, static_cast<float>(i) * 100.0F, -31.5F}, 0,
+                                          "info_player_start"});
+        FixedStepAccumulator accumulator(controller.config());
+        std::uint32_t ticks = 0;
+        for (int frame = 0; frame < rates[i] * 2; ++frame)
+            (void)accumulator.advance(1.0 / rates[i], [&](float dt) {
+                controller.update(map, states[i], {1, 0, false}, dt);
+                ++ticks;
+                require(states[i].grounded, "ramp support changed with render/simulation batching");
+            });
+        require(ticks == 240, "slope test did not run an identical two seconds of simulation");
+        require(accumulator.dropped_seconds() < 1.0e-6,
+                "normal render cadence dropped time in the slope test");
+    }
+    for (std::size_t i = 1; i < states.size(); ++i) {
+        require(std::abs(states[i].origin[0] - states[0].origin[0]) < 0.02F,
+                "slope displacement changed with render FPS");
+        require(std::abs(states[i].origin[2] - states[0].origin[2]) < 0.02F,
+                "slope elevation changed with render FPS");
+    }
+}
+
+void test_corner_contacts_escape_and_jump() {
+    using namespace libresource::player;
+    auto boxes = flat_world();
+    boxes.push_back({{40, -100, 0}, {50, 100, 120}});
+    boxes.push_back({{-100, 40, 0}, {100, 50, 120}});
+    const auto map = make_map(boxes);
+    Controller controller;
+    auto state = controller.spawn_at({{0, 0, 0}, 0, "info_player_start"});
+    simulate(controller, map, state, {1, 1, false}, 45);
+    require(state.origin[0] < 25 && state.origin[1] < 25,
+            "player passed through the two perpendicular corner walls");
+    const auto corner = state.origin;
+    for (int i = 0; i < 20; ++i) {
+        controller.update(map, state, {-1, -1, false}, 1.0F / controller.config().fixed_hz);
+        require(std::all_of(state.origin.begin(), state.origin.end(),
+                            [](float v) { return std::isfinite(v); }),
+                "corner escape produced a non-finite position");
+    }
+    require(state.origin[0] < corner[0] - 1.0F && state.origin[1] < corner[1] - 1.0F,
+            "player could not move away from a zero-fraction corner contact");
+
+    auto wall_map = make_map({flat_world().front(), {{40, -100, 0}, {50, 100, 120}}});
+    state = controller.spawn_at({{18, -30, 0}, 0, "info_player_start"});
+    controller.update(wall_map, state, {}, 1.0F / controller.config().fixed_hz);
+    controller.update(wall_map, state, {1, 0, true}, 1.0F / controller.config().fixed_hz);
+    for (int i = 0; i < 25; ++i)
+        controller.update(wall_map, state, {1, 0, false}, 1.0F / controller.config().fixed_hz);
+    require(state.velocity[2] > 100.0F && state.origin[0] < 25.0F,
+            "wall contact removed a legitimate jump or allowed wall penetration");
+    const float wall_x = state.origin[0];
+    for (int i = 0; i < 12; ++i)
+        controller.update(wall_map, state, {-1, 0, false}, 1.0F / controller.config().fixed_hz);
+    require(state.origin[0] < wall_x - 1.0F, "player could not move away from a wall while airborne");
+
+    state = controller.spawn_at({{18, 18, 0}, 0, "info_player_start"});
+    controller.update(map, state, {}, 1.0F / controller.config().fixed_hz);
+    controller.update(map, state, {1, 1, true}, 1.0F / controller.config().fixed_hz);
+    for (int i = 0; i < 25; ++i)
+        controller.update(map, state, {1, 1, false}, 1.0F / controller.config().fixed_hz);
+    require(state.velocity[2] > 100.0F && state.origin[0] < 25 && state.origin[1] < 25,
+            "jumping into a wall corner either passed through or lost legitimate upward motion");
+    const auto airborne_corner = state.origin;
+    for (int i = 0; i < 12; ++i)
+        controller.update(map, state, {-1, -1, false}, 1.0F / controller.config().fixed_hz);
+    require(state.origin[0] < airborne_corner[0] && state.origin[1] < airborne_corner[1],
+            "player could not escape the corner after jumping into it");
+}
+
+void test_playerclip_water_and_finite_motion() {
+    using namespace libresource::player;
+    constexpr std::uint32_t contents_water = 0x00000020U;
+    auto boxes = flat_world();
+    boxes.push_back({{40, -100, 0}, {44, 100, 120}, libresource::bsp::kContentsPlayerClip});
+    auto map = make_map(boxes);
+    Controller controller;
+    auto state = controller.spawn_at({{0, 0, 0}, 0, "info_player_start"});
+    simulate(controller, map, state, {1, 0, false}, 40);
+    require(state.origin[0] < 25 && state.blocking_collision.hit &&
+                state.blocking_collision.contents == libresource::bsp::kContentsPlayerClip &&
+                state.ground_collision.hit,
+            "PLAYERCLIP wall or separate ground-contact diagnostics were not reported");
+    simulate(controller, map, state, {-1, 0, false}, 12);
+    require(!state.blocking_collision.hit,
+            "blocking-contact diagnostics remained stale after moving away from a wall");
+
+    boxes = flat_world();
+    boxes.push_back({{40, -100, 0}, {44, 100, 120}, contents_water});
+    map = make_map(boxes);
+    state = controller.spawn_at({{0, 0, 0}, 0, "info_player_start"});
+    simulate(controller, map, state, {1, 0, false}, 40);
+    require(state.origin[0] > 40, "WATER-only brush blocked the walking controller");
+
+    const auto flat = make_map(flat_world());
+    state = controller.spawn_at({{0, 0, 0}, 0, "info_player_start"});
+    for (int i = 0; i < 1800; ++i) {
+        const float forward = (i % 3 == 0) ? -1.0F : 1.0F;
+        const float right = (i % 3 == 1) ? -1.0F : 1.0F;
+        controller.update(flat, state, {forward, right, false}, 1.0F / controller.config().fixed_hz);
+        require(std::all_of(state.origin.begin(), state.origin.end(),
+                            [](float v) { return std::isfinite(v); }) &&
+                std::all_of(state.velocity.begin(), state.velocity.end(),
+                            [](float v) { return std::isfinite(v); }),
+                "rapid direction changes generated NaN or infinite movement state");
+        require(std::hypot(state.velocity[0], state.velocity[1]) <=
+                    controller.config().maximum_speed + 0.1F,
+                "rapid direction changes caused unbounded horizontal velocity");
+    }
+}
+
+void test_step_camera_smoother() {
+    using namespace libresource::render;
+    StepSmoothingConfig config;
+    StepCameraSmoother smoother;
+    smoother.register_step(16.0F, config);
+    require(std::abs(smoother.vertical_offset() + 16.0F) < 0.01F,
+            "step-up camera offset did not initially cancel the physical height change");
+    smoother.advance(0.11F, config);
+    require(smoother.vertical_offset() > -7.0F && smoother.vertical_offset() < -5.0F,
+            "time-based step smoothing did not decay exponentially");
+    smoother.register_step(16.0F, config);
+    require(std::abs(smoother.vertical_offset()) <= config.maximum_vertical_offset,
+            "consecutive step-up camera offsets accumulated without a bound");
+    smoother.reset();
+    smoother.register_step(-16.0F, config);
+    require(smoother.vertical_offset() > 0.0F,
+            "step-down did not create an upward visual compensation");
+    smoother.reset();
+    require(smoother.vertical_offset() == 0.0F, "step camera smoothing reset failed");
+    config.enabled = false;
+    smoother.register_step(16.0F, config);
+    require(smoother.vertical_offset() == 0.0F, "disabled step smoothing retained a stale offset");
+}
 }
 
 int main() {
@@ -348,5 +607,10 @@ int main() {
     test_fixed_step_is_independent_of_render_rate();
     test_walkable_and_steep_slopes();
     test_collision_contents_filter_and_validation();
+    test_ramp_grounding_reversal_transitions_and_jumps();
+    test_slope_grounding_is_render_rate_independent();
+    test_corner_contacts_escape_and_jump();
+    test_playerclip_water_and_finite_motion();
+    test_step_camera_smoother();
     return 0;
 }
