@@ -18,16 +18,16 @@
 #include <utility>
 #include <vector>
 
-#ifdef LIBRESOURCE_HAS_SDL3_VIEWER
+#ifdef LIBRESOURCE_HAS_SDL3
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_dialog.h>
 #endif
 
 namespace libresource::app {
-#ifndef LIBRESOURCE_HAS_SDL3_VIEWER
+#ifndef LIBRESOURCE_HAS_SDL3
 int launch_gui(const std::filesystem::path& game_path) {
     (void)game_path;
-    throw std::runtime_error("graphical launcher requires a build with Vulkan, glslc, and SDL3");
+    throw std::runtime_error("graphical launcher requires SDL3 development files at build time");
 }
 #else
 namespace {
@@ -493,26 +493,40 @@ int launch_gui(const std::filesystem::path& requested_path) {
         }
 
         for (;;) {
+            SdlSession ui;
+            const auto selection = browse_maps(ui, maps, game_directory->string());
+            if (selection.quit || !selection.preview_map) return 0;
+#ifndef LIBRESOURCE_HAS_SDL3_VIEWER
+            draw_center_message(ui, "Interactive preview is unavailable",
+                                "This build has SDL3 but no Vulkan renderer.",
+                                "Install the Vulkan SDK and glslc, rebuild, then press any key to return.");
+            bool done = false;
+            while (!done) {
+                SDL_Event event{};
+                while (SDL_PollEvent(&event)) {
+                    if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)
+                        return 0;
+                    if (event.type == SDL_EVENT_KEY_DOWN) done = true;
+                }
+                SDL_Delay(16);
+            }
+#else
             std::optional<PreparedMapPreview> selected_scene;
-            {
-                SdlSession ui;
-                const auto selection = browse_maps(ui, maps, game_directory->string());
-                if (selection.quit || !selection.preview_map) return 0;
-                try {
-                    selected_scene = prepare_with_progress(ui, *files, *selection.preview_map);
-                } catch (const std::exception& error) {
-                    draw_center_message(ui, "Could not prepare map", error.what(), "Press Esc to return.");
-                    bool done = false;
-                    while (!done) {
-                        SDL_Event event{};
-                        while (SDL_PollEvent(&event))
-                            if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED ||
-                                (event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_ESCAPE)) done = true;
-                        SDL_Delay(16);
-                    }
+            try {
+                selected_scene = prepare_with_progress(ui, *files, *selection.preview_map);
+            } catch (const std::exception& error) {
+                draw_center_message(ui, "Could not prepare map", error.what(), "Press Esc to return.");
+                bool done = false;
+                while (!done) {
+                    SDL_Event event{};
+                    while (SDL_PollEvent(&event))
+                        if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED ||
+                            (event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_ESCAPE)) done = true;
+                    SDL_Delay(16);
                 }
             }
             if (selected_scene) (void)open_map_preview(std::move(*selected_scene));
+#endif
         }
     }
 }
