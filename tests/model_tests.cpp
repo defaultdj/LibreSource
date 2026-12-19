@@ -116,6 +116,19 @@ int main() {
     const libresource::bsp::StaticPropInstance source_prop{"tiny.mdl", {10, 20, 30}, {0, 90, 0}, 0};
     const auto loaded_props = libresource::model::load_static_prop_models(game_files, {source_prop});
     assert(loaded_props.size() == 1 && loaded_props[0].model->triangles == 1);
+    auto second_skin_prop = source_prop;
+    second_skin_prop.skin = 1;
+    second_skin_prop.origin[0] = 42.0F;
+    const std::vector<libresource::bsp::StaticPropInstance> repeated_props{
+        source_prop, second_skin_prop, source_prop, source_prop};
+    const auto parallel_props = libresource::model::load_static_prop_models(game_files, repeated_props);
+    assert(parallel_props.size() == repeated_props.size());
+    assert(parallel_props[0].model == parallel_props[2].model &&
+           parallel_props[0].model == parallel_props[3].model);
+    assert(parallel_props[0].model != parallel_props[1].model);
+    assert(parallel_props[0].model->meshes[0].material_name == "red" &&
+           parallel_props[1].model->meshes[0].material_name == "blue");
+    assert(parallel_props[1].origin[0] == 42.0F);
     const auto obj = dir / "tiny.obj";
     libresource::model::write_obj(model, obj);
     std::ifstream output(obj);
@@ -163,12 +176,35 @@ int main() {
     write(dir / "materials/models/test/blue.vtf", blue_vtf);
     { std::ofstream vmt(dir / "materials/models/test/transition.vmt");
       vmt << R"(WorldVertexTransition { "$basetexture" "models/test/red" "$basetexture2" "models/test/blue" })"; }
+    { std::ofstream vmt(dir / "materials/models/test/alpha_test.vmt");
+      vmt << R"(Patch { "include" "materials/models/test/red.vmt" "replace" { "$alphatest" "1" "$alphatestreference" "0.3" } })"; }
+    { std::ofstream vmt(dir / "materials/models/test/alpha_test_unlit.vmt");
+      vmt << R"(UnlitGeneric { "$basetexture" "models/test/red" "$alphatest" "1" })"; }
+    { std::ofstream vmt(dir / "materials/models/test/alpha_test_lightmapped.vmt");
+      vmt << R"(LightmappedGeneric { "$basetexture" "models/test/red" "$alphatest" "1" })"; }
+    { std::ofstream vmt(dir / "materials/models/test/translucent.vmt");
+      vmt << R"(LightmappedGeneric { "$basetexture" "models/test/red" "$translucent" "1" })"; }
     auto render_mesh = empty_world;
     libresource::model::append_placed_models(render_mesh, {placed});
     const auto render_textures = libresource::model::load_scene_material_textures(render_mesh, game_files);
     assert(render_textures.size() == 1 && render_textures[0].width == 1 && render_textures[0].height == 1);
     assert(render_textures[0].pixels[0] == 255 && render_textures[0].pixels[1] == 0 &&
            render_textures[0].pixels[2] == 0 && render_textures[0].pixels[3] == 255);
+    libresource::bsp::TriangleMesh parallel_material_mesh;
+    for (unsigned i = 0; i < 8; ++i)
+        parallel_material_mesh.materials.push_back({"red_" + std::to_string(i), "materials/models/test/red.vmt"});
+    std::vector<std::size_t> material_progress;
+    const auto parallel_textures = libresource::model::load_scene_material_texture_sets(
+        parallel_material_mesh, game_files, [&](std::size_t completed, std::size_t total) {
+            assert(total == 8);
+            material_progress.push_back(completed);
+        });
+    assert(parallel_textures.base.size() == 8 && material_progress.size() == 10 &&
+           material_progress.front() == 0 && material_progress.back() == 8);
+    for (std::size_t i = 1; i < material_progress.size(); ++i)
+        assert(material_progress[i] >= material_progress[i - 1]);
+    for (const auto& image : parallel_textures.base)
+        assert(image.pixels == std::vector<std::uint8_t>({255, 0, 0, 255}));
     libresource::bsp::TriangleMesh transition_mesh;
     transition_mesh.materials.push_back({"transition", "materials/models/test/transition.vmt"});
     const auto transition_textures = libresource::model::load_scene_material_texture_sets(transition_mesh, game_files);
@@ -176,6 +212,28 @@ int main() {
            transition_textures.secondary[0].has_value());
     assert(transition_textures.base[0].pixels[0] == 255 && transition_textures.base[0].pixels[2] == 0 &&
            transition_textures.secondary[0]->pixels[0] == 0 && transition_textures.secondary[0]->pixels[2] == 255);
+    libresource::bsp::TriangleMesh alpha_test_mesh;
+    alpha_test_mesh.materials.push_back({"alpha_test", "materials/models/test/alpha_test.vmt"});
+    const auto alpha_test_textures = libresource::model::load_scene_material_texture_sets(alpha_test_mesh, game_files);
+    assert(alpha_test_textures.alpha_test == std::vector<std::uint8_t>{1} &&
+           alpha_test_textures.alpha_test_reference == std::vector<float>{0.3F});
+    libresource::bsp::TriangleMesh alpha_test_unlit_mesh;
+    alpha_test_unlit_mesh.materials.push_back({"alpha_test_unlit", "materials/models/test/alpha_test_unlit.vmt"});
+    const auto alpha_test_unlit_textures =
+        libresource::model::load_scene_material_texture_sets(alpha_test_unlit_mesh, game_files);
+    assert(alpha_test_unlit_textures.alpha_test == std::vector<std::uint8_t>{1} &&
+           alpha_test_unlit_textures.alpha_test_reference == std::vector<float>{0.7F});
+    libresource::bsp::TriangleMesh alpha_test_lightmapped_mesh;
+    alpha_test_lightmapped_mesh.materials.push_back(
+        {"alpha_test_lightmapped", "materials/models/test/alpha_test_lightmapped.vmt"});
+    const auto alpha_test_lightmapped_textures =
+        libresource::model::load_scene_material_texture_sets(alpha_test_lightmapped_mesh, game_files);
+    assert(alpha_test_lightmapped_textures.alpha_test == std::vector<std::uint8_t>{1} &&
+           alpha_test_lightmapped_textures.alpha_test_reference == std::vector<float>{0.0F});
+    libresource::bsp::TriangleMesh translucent_mesh;
+    translucent_mesh.materials.push_back({"translucent", "materials/models/test/translucent.vmt"});
+    const auto translucent_textures = libresource::model::load_scene_material_texture_sets(translucent_mesh, game_files);
+    assert(translucent_textures.translucent == std::vector<std::uint8_t>{1});
     { std::ofstream vmt(dir / "materials/models/test/no_diffuse.vmt");
       vmt << R"(LightmappedGeneric { "$surfaceprop" "concrete" })"; }
     { std::ofstream vmt(dir / "materials/models/test/render_target.vmt");

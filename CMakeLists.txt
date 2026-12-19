@@ -3,6 +3,7 @@ project(LibreSource VERSION 0.1.0 LANGUAGES CXX)
 
 option(LIBRESOURCE_BUILD_TESTS "Build LibreSource tests" ON)
 option(LIBRESOURCE_ENABLE_VULKAN "Build the Vulkan device bootstrap when the SDK is available" ON)
+option(LIBRESOURCE_ENABLE_SDL_VIEWER "Build the SDL3 graphical map browser and interactive BSP viewer when SDL3 is available" ON)
 option(LIBRESOURCE_ENABLE_LZMA "Decode Source LZMA-compressed BSP lumps when liblzma is available" ON)
 option(LIBRESOURCE_ENABLE_ZLIB "Decode deflated BSP pakfile entries when zlib is available" ON)
 
@@ -17,6 +18,8 @@ add_library(libresource_core
     src/libresource/bsp_pakfile.cpp
     src/libresource/studio_model.cpp
     src/libresource/model_scene.cpp
+    src/libresource/player_controller.cpp
+    src/render/realtime_scene.cpp
 )
 target_include_directories(libresource_core PUBLIC include)
 target_compile_features(libresource_core PUBLIC cxx_std_20)
@@ -47,6 +50,7 @@ if(LIBRESOURCE_ENABLE_ZLIB)
     endif()
 endif()
 
+set(LIBRESOURCE_VULKAN_RENDERER_AVAILABLE OFF)
 if(LIBRESOURCE_ENABLE_VULKAN)
     find_package(Vulkan QUIET)
     if(Vulkan_FOUND)
@@ -57,7 +61,7 @@ if(LIBRESOURCE_ENABLE_VULKAN)
         if(LIBRESOURCE_GLSLC)
             set(LIBRESOURCE_SHADER_OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders")
             file(MAKE_DIRECTORY "${LIBRESOURCE_SHADER_OUTPUT_DIR}")
-            foreach(shader IN ITEMS map.vert map.frag)
+            foreach(shader IN ITEMS map.vert map.frag realtime.vert realtime.frag)
                 add_custom_command(
                     OUTPUT "${LIBRESOURCE_SHADER_OUTPUT_DIR}/${shader}.spv"
                     COMMAND "${LIBRESOURCE_GLSLC}" --target-env=vulkan1.0
@@ -75,6 +79,7 @@ if(LIBRESOURCE_ENABLE_VULKAN)
                 PUBLIC LIBRESOURCE_HAS_VULKAN_RENDERER=1
                 PRIVATE LIBRESOURCE_SHADER_DIR="${LIBRESOURCE_SHADER_OUTPUT_DIR}"
             )
+            set(LIBRESOURCE_VULKAN_RENDERER_AVAILABLE ON)
         else()
             message(STATUS "glslc not found; Vulkan device bootstrap enabled, BSP Vulkan rendering disabled")
         endif()
@@ -101,16 +106,42 @@ else()
     set_source_files_properties(src/audio/miniaudio_impl.cpp PROPERTIES COMPILE_OPTIONS "-w")
 endif()
 
-add_executable(libresource src/main.cpp src/app/launch_menu.cpp)
-target_link_libraries(libresource PRIVATE libresource_core libresource_audio)
+add_executable(libresource src/main.cpp src/app/launch_menu.cpp src/app/map_preview.cpp src/app/gui_launcher.cpp)
+target_link_libraries(libresource PRIVATE libresource_core libresource_audio Threads::Threads)
+
+if(LIBRESOURCE_ENABLE_SDL_VIEWER)
+    find_package(SDL3 CONFIG QUIET)
+    if(TARGET SDL3::SDL3)
+        target_link_libraries(libresource PRIVATE SDL3::SDL3)
+        target_compile_definitions(libresource PRIVATE LIBRESOURCE_HAS_SDL3=1)
+        if(LIBRESOURCE_VULKAN_RENDERER_AVAILABLE)
+            target_sources(libresource PRIVATE src/app/sdl_viewer.cpp src/render/realtime_renderer.cpp)
+            target_compile_definitions(libresource PRIVATE
+                LIBRESOURCE_HAS_SDL3_VIEWER=1
+                LIBRESOURCE_SHADER_DIR="${LIBRESOURCE_SHADER_OUTPUT_DIR}"
+            )
+            message(STATUS "SDL3 and Vulkan renderer found; interactive BSP preview enabled")
+        else()
+            message(STATUS "SDL3 found; graphical map browser enabled, interactive preview needs Vulkan and glslc")
+        endif()
+    else()
+        message(STATUS "SDL3 not found; graphical map browser and interactive preview disabled")
+    endif()
+endif()
 
 if(LIBRESOURCE_BUILD_TESTS)
     enable_testing()
-    foreach(test_name IN ITEMS vpk filesystem bsp pakfile material vtf visibility model)
+    foreach(test_name IN ITEMS vpk filesystem bsp player pakfile material vtf visibility model)
         add_executable(libresource_${test_name}_tests tests/${test_name}_tests.cpp)
         target_link_libraries(libresource_${test_name}_tests PRIVATE libresource_core)
         add_test(NAME libresource_${test_name}_tests COMMAND libresource_${test_name}_tests)
     endforeach()
+    add_executable(libresource_realtime_scene_tests tests/realtime_scene_tests.cpp)
+    target_link_libraries(libresource_realtime_scene_tests PRIVATE libresource_core)
+    add_test(NAME libresource_realtime_scene_tests COMMAND libresource_realtime_scene_tests)
+    add_executable(libresource_map_preview_tests tests/map_preview_tests.cpp src/app/map_preview.cpp)
+    target_link_libraries(libresource_map_preview_tests PRIVATE libresource_core)
+    add_test(NAME libresource_map_preview_tests COMMAND libresource_map_preview_tests)
     set(LIBRESOURCE_LAUNCH_FIXTURE "${CMAKE_CURRENT_BINARY_DIR}/launch-menu-fixture")
     file(MAKE_DIRECTORY "${LIBRESOURCE_LAUNCH_FIXTURE}/hl2")
     file(WRITE "${LIBRESOURCE_LAUNCH_FIXTURE}/hl2/gameinfo.txt" "\"GameInfo\" { \"game\" \"Launch Menu Test Game\" }\n")

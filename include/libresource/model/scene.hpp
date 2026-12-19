@@ -8,8 +8,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -25,9 +27,20 @@ struct PlacedModel {
     std::shared_ptr<const StaticModel> model;
 };
 
-// Loads available static-prop model companions through mounted loose files/VPKs/BSP pakfiles.
+struct StaticPropLoadStats {
+    std::size_t instances_found{};
+    std::size_t unique_requests{};
+    std::size_t unique_models_loaded{};
+    std::size_t unique_models_failed{};
+    std::size_t placed_instances{};
+};
+
+// Loads unique static-prop model/skin pairs concurrently (up to four workers) through
+// mounted loose files/VPKs/BSP pakfiles, then returns placements in source order.
+// A requested cancellation stops dispatching further model requests.
 [[nodiscard]] std::vector<PlacedModel> load_static_prop_models(
-    filesystem::GameFileSystem& game_files, const std::vector<bsp::StaticPropInstance>& static_props);
+    filesystem::GameFileSystem& game_files, const std::vector<bsp::StaticPropInstance>& static_props,
+    std::stop_token cancellation = {}, StaticPropLoadStats* stats = nullptr);
 
 // Appends transformed prop meshes and their material slots to BSP-compatible geometry.
 void append_placed_models(bsp::TriangleMesh& world, const std::vector<PlacedModel>& props);
@@ -40,11 +53,17 @@ void write_scene_obj(const bsp::TriangleMesh& world, const std::vector<PlacedMod
 struct SceneMaterialTextures {
     std::vector<texture::RgbaTexture> base;
     std::vector<std::optional<texture::RgbaTexture>> secondary;
+    std::vector<std::uint8_t> alpha_test;
+    std::vector<float> alpha_test_reference;
+    std::vector<std::uint8_t> translucent;
 };
 
-// Loads diffuse maps and optional $basetexture2 maps for WorldVertexTransition materials.
+// Loads diffuse maps, optional $basetexture2 maps, and basic VMT alpha-test settings.
+// Progress is reported from material-loading workers; callback invocations are serialized.
+using SceneMaterialProgress = std::function<void(std::size_t completed, std::size_t total)>;
 [[nodiscard]] SceneMaterialTextures load_scene_material_texture_sets(
-    const bsp::TriangleMesh& scene, filesystem::GameFileSystem& game_files);
+    const bsp::TriangleMesh& scene, filesystem::GameFileSystem& game_files,
+    const SceneMaterialProgress& progress = {});
 // Convenience loader for clients that only need a single diffuse image per material.
 [[nodiscard]] std::vector<texture::RgbaTexture> load_scene_material_textures(
     const bsp::TriangleMesh& scene, filesystem::GameFileSystem& game_files);

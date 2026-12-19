@@ -1,8 +1,7 @@
 @echo off
 setlocal
-if "%~1"=="" (
-  echo Usage: run.bat ^<path-to-source-game-or-game-folder^>
-  echo Example: run.bat "C:\Program Files (x86)\Steam\steamapps\common\Half-Life 2"
+if not "%~2"=="" (
+  echo Usage: run.bat [path-to-source-game-or-game-folder]
   exit /b 2
 )
 set "ROOT=%~dp0"
@@ -12,8 +11,13 @@ if errorlevel 1 exit /b %errorlevel%
 cmake --build "%BUILD_DIR%" --config Release --parallel
 if errorlevel 1 exit /b %errorlevel%
 if exist "%BUILD_DIR%\Release\libresource.exe" (
-  "%BUILD_DIR%\Release\libresource.exe" launch "%~1"
+  set "APP=%BUILD_DIR%\Release\libresource.exe"
 ) else (
-  "%BUILD_DIR%\libresource.exe" launch "%~1"
+  set "APP=%BUILD_DIR%\libresource.exe"
+)
+if "%~1"=="" (
+  "%APP%" gui
+) else (
+  "%APP%" launch "%~1"
 )
 exit /b %errorlevel%

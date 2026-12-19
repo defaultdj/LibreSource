@@ -1,4 +1,5 @@
 #include "libresource/app/launch_menu.hpp"
+#include "libresource/app/gui_launcher.hpp"
 #include "libresource/bsp/map.hpp"
 #include "libresource/bsp/pakfile.hpp"
 #include "libresource/bsp/geometry.hpp"
@@ -15,8 +16,13 @@
 #ifdef LIBRESOURCE_HAS_VULKAN_RENDERER
 #include "libresource/render/offscreen_renderer.hpp"
 #endif
+#ifdef LIBRESOURCE_HAS_SDL3_VIEWER
+#include "libresource/app/sdl_viewer.hpp"
+#endif
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cctype>
 #include <cstdint>
 #include <filesystem>
@@ -31,15 +37,52 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace {
+class ProgressIndicator {
+public:
+    explicit ProgressIndicator(std::string label) : label_(std::move(label)), worker_([this] { run(); }) {}
+    ~ProgressIndicator() {
+        running_.store(false, std::memory_order_relaxed);
+        if (worker_.joinable()) worker_.join();
+        std::cout << '\r' << label_ << (complete_ ? " complete" : " stopped") << "                 \n" << std::flush;
+    }
+    void update(std::size_t current, std::size_t total) noexcept {
+        current_.store(current, std::memory_order_relaxed);
+        total_.store(total, std::memory_order_relaxed);
+    }
+    void mark_complete() noexcept { complete_ = true; }
+
+private:
+    void run() {
+        constexpr char frames[] = {'|', '/', '-', '\\'};
+        std::size_t frame = 0;
+        while (running_.load(std::memory_order_relaxed)) {
+            std::cout << '\r' << label_ << ' ' << frames[frame++ % 4] << ' '
+                      << current_.load(std::memory_order_relaxed) << '/'
+                      << total_.load(std::memory_order_relaxed) << "     " << std::flush;
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    }
+
+    std::string label_;
+    std::atomic<bool> running_{true};
+    std::atomic<std::size_t> current_{};
+    std::atomic<std::size_t> total_{};
+    bool complete_{};
+    std::thread worker_;
+};
+
 void usage() {
     std::cerr << "LibreSource developer tools\n"
               << "Usage:\n"
               << "  libresource launch <game-directory-or-install-root>\n"
+              << "  libresource gui [game-directory-or-install-root]\n"
               << "  libresource scan <game-directory>\n"
               << "  libresource asset-cat <game-directory> <game-relative-path>\n"
               << "  libresource vpk-info <*_dir.vpk>\n"
@@ -57,6 +100,7 @@ void usage() {
               << "  libresource bsp-scene-obj <game-directory> <map.bsp> <output.obj> [--cluster id]\n"
               << "  libresource bsp-render <game-directory> <map.bsp> <output.ppm> [width height] [--cluster id]\n"
               << "  libresource bsp-render-scene <game-directory> <map.bsp> <output.ppm> [width height] [--cluster id]\n"
+              << "  libresource bsp-view <game-directory> <map.bsp>\n"
               << "  libresource vulkan-info\n";
 }
 
@@ -109,6 +153,10 @@ int main(int argc, char** argv) {
         if (command == "launch") {
             if (argc != 3) { usage(); return 2; }
             return libresource::app::launch_menu(argv[2]);
+        }
+        if (command == "gui") {
+            if (argc != 2 && argc != 3) { usage(); return 2; }
+            return libresource::app::launch_gui(argc == 3 ? std::filesystem::path(argv[2]) : std::filesystem::path{});
         }
         if (command == "vulkan-info") {
             if (argc != 2) { usage(); return 2; }
@@ -172,6 +220,14 @@ int main(int argc, char** argv) {
                 std::cout << "World: " << world.value("classname");
                 if (!world.value("message").empty()) std::cout << " — " << world.value("message");
                 std::cout << '\n';
+            }
+            const auto spawn_points = map.player_spawn_points();
+            std::cout << "Player spawn points: " << spawn_points.size() << '\n';
+            for (std::size_t i = 0; i < spawn_points.size(); ++i) {
+                const auto& spawn = spawn_points[i];
+                std::cout << "  " << (i + 1) << ' ' << spawn.classname << " at ("
+                          << spawn.origin[0] << ", " << spawn.origin[1] << ", " << spawn.origin[2]
+                          << "), yaw " << spawn.yaw_degrees << " degrees\n";
             }
             return 0;
         }
@@ -280,7 +336,9 @@ int main(int argc, char** argv) {
             const auto texture_images = libresource::model::load_scene_material_texture_sets(mesh, filesystem);
             const libresource::render::VulkanContext context;
             const libresource::render::OffscreenRenderer renderer(context);
-            const auto image = renderer.render(mesh, texture_images.base, texture_images.secondary, width, height);
+            const auto image = renderer.render(mesh, texture_images.base, texture_images.secondary,
+                                                texture_images.alpha_test, texture_images.alpha_test_reference,
+                                                texture_images.translucent, width, height);
             write_ppm(argv[4], image.width, image.height, image.pixels);
             std::cout << "Rendered " << mesh.stats.triangles << " BSP triangles to " << argv[4] << '\n';
             return 0;
@@ -323,11 +381,57 @@ int main(int argc, char** argv) {
             const auto texture_images = libresource::model::load_scene_material_texture_sets(mesh, game_files);
             const libresource::render::VulkanContext context;
             const libresource::render::OffscreenRenderer renderer(context);
-            const auto image = renderer.render(mesh, texture_images.base, texture_images.secondary, width, height);
+            const auto image = renderer.render(mesh, texture_images.base, texture_images.secondary,
+                                                texture_images.alpha_test, texture_images.alpha_test_reference,
+                                                texture_images.translucent, width, height);
             write_ppm(argv[4], image.width, image.height, image.pixels);
             std::cout << "Rendered scene: " << mesh.stats.triangles << " triangles including "
                       << placed_models.size() << " static prop instances to " << argv[4] << '\n';
             return 0;
+#endif
+        }
+        if (command == "bsp-view") {
+            if (argc != 4) { usage(); return 2; }
+#if !defined(LIBRESOURCE_HAS_VULKAN_RENDERER)
+            std::cerr << "Interactive BSP viewing requires the Vulkan SDK and glslc at configure time.\n";
+            return 2;
+#elif !defined(LIBRESOURCE_HAS_SDL3_VIEWER)
+            std::cerr << "Interactive BSP viewing requires SDL3 development files at configure time.\\n";
+            return 2;
+#else
+            std::cout << "[1/5] Mounting game files...\n" << std::flush;
+            libresource::filesystem::GameFileSystem game_files;
+            game_files.mount_game_directory(argv[2]);
+            std::cout << "[2/5] Reading BSP map...\n" << std::flush;
+            auto map = std::make_shared<libresource::bsp::Map>(libresource::bsp::Map::open(argv[3]));
+            const auto map_pakfile = map->lump_bytes(40);
+            if (!map_pakfile.empty()) game_files.mount_bsp_pakfile(map_pakfile);
+            std::cout << "[3/5] Building world geometry and loading models...\n" << std::flush;
+            auto mesh = libresource::bsp::build_triangle_mesh(*map);
+            const auto triangles_before_props = mesh.stats.triangles;
+            const auto static_props = map->static_props();
+            libresource::model::StaticPropLoadStats model_stats;
+            const auto placed_models = libresource::model::load_static_prop_models(
+                game_files, static_props, {}, &model_stats);
+            libresource::model::append_placed_models(mesh, placed_models);
+            std::cerr << "[Models] World triangles before props: " << triangles_before_props << '\n'
+                      << "[Models] World triangles after props: " << mesh.stats.triangles << '\n'
+                      << "[Models] Added prop triangles: " << (mesh.stats.triangles - triangles_before_props) << '\n';
+            std::cout << "[4/5] Loading material textures...\n" << std::flush;
+            libresource::model::SceneMaterialTextures texture_images;
+            {
+                ProgressIndicator progress("Decoding material textures");
+                texture_images = libresource::model::load_scene_material_texture_sets(
+                    mesh, game_files, [&progress](std::size_t current, std::size_t total) {
+                        progress.update(current, total);
+                    });
+                progress.mark_complete();
+            }
+            std::cout << "[5/5] Initializing Vulkan realtime renderer...\n"
+                      << "Controls: drag to orbit, wheel to zoom, P player mode, WASD move, Space jump, R reset, Esc closes.\n"
+                      << std::flush;
+            const auto title = std::filesystem::path(argv[3]).filename().string() + " — LibreSource viewer";
+            return libresource::app::run_sdl_viewer(title, mesh, texture_images, std::move(map));
 #endif
         }
         if (command == "bsp-obj") {

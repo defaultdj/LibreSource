@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -89,7 +90,10 @@ int main() {
     const auto compressed_path = std::filesystem::temp_directory_path() / "libresource-map-compressed.bsp";
 #endif
     try {
-        const std::string entity_text = "{\n\"classname\" \"worldspawn\"\n\"message\" \"Test \\\"Map\\\"\"\n}\n{\"classname\" \"light\" \"_light\" \"255 200 100 200\"}\n";
+        const std::string entity_text = "{\n\"classname\" \"worldspawn\"\n\"message\" \"Test \\\"Map\\\"\"\n}\n"
+            "{\"classname\" \"light\" \"_light\" \"255 200 100 200\"}\n"
+            "{\"classname\" \"info_player_start\" \"origin\" \"12.5 -34 56\" \"angles\" \"0 90 0\"}\n"
+            "{\"classname\" \"INFO_PLAYER_DEATHMATCH\" \"origin\" \"1 2 3\" \"angle\" \"-45\"}\n";
         auto bytes = make_header();
         std::vector<std::uint8_t> entities(entity_text.begin(), entity_text.end()); entities.push_back(0);
         append_lump(bytes, 0, entities);
@@ -212,10 +216,82 @@ int main() {
         require(map.visible_faces(0) == std::vector<std::uint32_t>({0}), "PVS leaf-to-face mapping failed");
         require(map.version() == 20, "wrong BSP version");
         require(map.revision() == 7, "wrong BSP revision");
-        require(map.entities().size() == 2, "wrong entity count");
+        require(map.entities().size() == 4, "wrong entity count");
         require(map.entities()[0].value("classname") == "worldspawn", "worldspawn was not parsed");
         require(map.entities()[0].value("message") == "Test \"Map\"", "quoted entity value was not unescaped");
         require(map.entities()[1].value("classname") == "light", "second entity was not parsed");
+        const auto spawn_points = map.player_spawn_points();
+        require(spawn_points.size() == 2, "player spawn entities were not collected");
+        require(spawn_points[0].origin == std::array<float, 3>{12.5F, -34.0F, 56.0F} &&
+                spawn_points[0].yaw_degrees == 90.0F && spawn_points[0].classname == "info_player_start",
+                "info_player_start transform was parsed incorrectly");
+        require(spawn_points[1].origin == std::array<float, 3>{1.0F, 2.0F, 3.0F} &&
+                spawn_points[1].yaw_degrees == -45.0F && spawn_points[1].classname == "info_player_deathmatch",
+                "case-insensitive deathmatch spawn with singular angle was parsed incorrectly");
+
+        auto collision_bytes = make_header();
+        std::vector<std::uint8_t> collision_planes;
+        const std::array<std::pair<std::array<float, 3>, float>, 12> cube_planes{{
+            {{{1, 0, 0}}, 64}, {{{-1, 0, 0}}, 64}, {{{0, 1, 0}}, 64},
+            {{{0, -1, 0}}, 64}, {{{0, 0, 1}}, 128}, {{{0, 0, -1}}, 0},
+            {{{1, 0, 0}}, 192}, {{{-1, 0, 0}}, -128}, {{{0, 1, 0}}, 64},
+            {{{0, -1, 0}}, 64}, {{{0, 0, 1}}, 128}, {{{0, 0, -1}}, 0}
+        }};
+        for (const auto& [normal, distance] : cube_planes) {
+            for (const auto component : normal) add_float(collision_planes, component);
+            add_float(collision_planes, distance);
+            put32(collision_planes, 0);
+        }
+        append_lump(collision_bytes, 1, collision_planes);
+        std::vector<std::uint8_t> collision_brushes;
+        put32(collision_brushes, 0); put32(collision_brushes, 6);
+        put32(collision_brushes, libresource::bsp::kContentsSolid);
+        put32(collision_brushes, 6); put32(collision_brushes, 6);
+        put32(collision_brushes, libresource::bsp::kContentsSolid);
+        append_lump(collision_bytes, 18, collision_brushes);
+        std::vector<std::uint8_t> collision_sides;
+        for (std::uint16_t plane = 0; plane < 12; ++plane) {
+            put16(collision_sides, plane); put16(collision_sides, 0xFFFFU);
+            put16(collision_sides, 0xFFFFU); collision_sides.push_back(0); collision_sides.push_back(0);
+        }
+        append_lump(collision_bytes, 19, collision_sides);
+        std::vector<std::uint8_t> world_model;
+        for (int i = 0; i < 9; ++i) add_float(world_model, 0.0F);
+        put32(world_model, 0); put32(world_model, 0); put32(world_model, 0);
+        append_lump(collision_bytes, 14, world_model);
+        std::vector<std::uint8_t> world_nodes;
+        put32(world_nodes, 0); put32(world_nodes, 0xFFFFFFFFU); put32(world_nodes, 0xFFFFFFFFU);
+        for (int i = 0; i < 6; ++i) put16(world_nodes, 0);
+        put16(world_nodes, 0); put16(world_nodes, 0); put16(world_nodes, 0); put16(world_nodes, 0);
+        append_lump(collision_bytes, 5, world_nodes);
+        std::vector<std::uint8_t> world_leaves;
+        put32(world_leaves, 0); put16(world_leaves, 0); put16(world_leaves, 0);
+        for (int i = 0; i < 6; ++i) put16(world_leaves, 0);
+        put16(world_leaves, 0); put16(world_leaves, 0); put16(world_leaves, 0); put16(world_leaves, 1);
+        put16(world_leaves, 0); put16(world_leaves, 0);
+        append_lump(collision_bytes, 10, world_leaves);
+        std::vector<std::uint8_t> world_leaf_brushes;
+        put16(world_leaf_brushes, 0);
+        append_lump(collision_bytes, 17, world_leaf_brushes);
+        const auto collision_map = libresource::bsp::Map::from_bytes(std::move(collision_bytes), "collision_fixture.bsp");
+        const auto point_trace = collision_map.trace_hull({100, 0, 10}, {0, 0, 10}, {0, 0, 0}, {0, 0, 0});
+        require(point_trace.hit && !point_trace.start_solid && point_trace.plane_normal == std::array<float, 3>{1, 0, 0} &&
+                std::abs(point_trace.end_position[0] - 64.0F) < 0.1F,
+                "point trace did not stop at the first solid brush plane");
+        const auto player_trace = collision_map.trace_hull({100, 0, 0}, {0, 0, 0},
+            {-16, -16, 0}, {16, 16, 72});
+        require(player_trace.hit && std::abs(player_trace.end_position[0] - 80.0F) < 0.1F,
+                "player hull trace did not account for its width");
+        const auto embedded_trace = collision_map.trace_hull({0, 0, 10}, {100, 0, 10}, {0, 0, 0}, {0, 0, 0});
+        require(embedded_trace.hit && embedded_trace.start_solid && embedded_trace.fraction == 0.0F,
+                "trace starting inside a solid brush was not reported");
+        const auto clear_trace = collision_map.trace_hull({100, 100, 10}, {200, 100, 10}, {0, 0, 0}, {0, 0, 0});
+        require(!clear_trace.hit && clear_trace.fraction == 1.0F && clear_trace.end_position == std::array<float, 3>{200, 100, 10},
+                "clear collision trace was incorrectly blocked");
+        const auto submodel_trace = collision_map.trace_hull({300, 0, 10}, {150, 0, 10}, {0, 0, 0}, {0, 0, 0});
+        require(!submodel_trace.hit,
+                "brush-model collision was incorrectly treated as worldspawn geometry");
+
         require(map.lumps()[3].name == "Vertices", "lump table name mismatch");
         const auto props = map.static_props();
         require(props.size() == 2 && props[0].model_path == "models/test_prop.mdl", "static-prop dictionary was not parsed");
@@ -237,6 +313,25 @@ int main() {
         require(mesh.faces[0].material_index == 1, "face material index was not assigned");
         require(mesh.vertices[2].uv[0] == 1.0F && mesh.vertices[2].uv[1] == 1.0F,
                 "BSP texinfo did not produce expected normalized UVs");
+        auto entity_model_bytes = bytes;
+        const auto original_faces_offset = get32(entity_model_bytes, 8 + 7 * 16);
+        std::vector<std::uint8_t> world_and_entity_faces(
+            entity_model_bytes.begin() + original_faces_offset,
+            entity_model_bytes.begin() + original_faces_offset + 56);
+        world_and_entity_faces.insert(world_and_entity_faces.end(),
+            entity_model_bytes.begin() + original_faces_offset,
+            entity_model_bytes.begin() + original_faces_offset + 56);
+        append_lump(entity_model_bytes, 7, world_and_entity_faces);
+        std::vector<std::uint8_t> models(2 * 48, 0);
+        patch32(models, 40, 0); patch32(models, 44, 1); // world model owns face zero
+        patch32(models, 48 + 40, 1); patch32(models, 48 + 44, 1); // brush entity owns face one
+        append_lump(entity_model_bytes, 14, models);
+        const auto entity_model_map = libresource::bsp::Map::from_bytes(
+            std::move(entity_model_bytes), "maps/entity_model_test.bsp");
+        const auto world_only_mesh = libresource::bsp::build_triangle_mesh(entity_model_map);
+        require(world_only_mesh.stats.source_faces == 2 && world_only_mesh.stats.rendered_faces == 1 &&
+                world_only_mesh.stats.skipped_faces == 1 && world_only_mesh.stats.triangles == 2,
+                "brush-entity model faces leaked into the world-only BSP preview");
         require(mesh.vertices[0].light[0] == 0.0F && mesh.vertices[1].light[0] > 0.99F &&
                 mesh.vertices[2].light[2] > 0.99F && mesh.vertices[3].light[1] > 0.99F,
                 "RGBExp32 per-vertex lightmap sampling was not decoded");

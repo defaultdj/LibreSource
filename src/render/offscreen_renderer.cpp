@@ -33,6 +33,7 @@ struct Resources {
     ~Resources() {
         if (framebuffer) vkDestroyFramebuffer(device, framebuffer, nullptr);
         if (pipeline) vkDestroyPipeline(device, pipeline, nullptr);
+        if (translucent_pipeline) vkDestroyPipeline(device, translucent_pipeline, nullptr);
         if (pipeline_layout) vkDestroyPipelineLayout(device, pipeline_layout, nullptr);
         if (descriptor_pool) vkDestroyDescriptorPool(device, descriptor_pool, nullptr);
         if (descriptor_layout) vkDestroyDescriptorSetLayout(device, descriptor_layout, nullptr);
@@ -65,6 +66,7 @@ struct Resources {
     VkRenderPass render_pass{VK_NULL_HANDLE};
     VkPipelineLayout pipeline_layout{VK_NULL_HANDLE};
     VkPipeline pipeline{VK_NULL_HANDLE};
+    VkPipeline translucent_pipeline{VK_NULL_HANDLE};
     VkFramebuffer framebuffer{VK_NULL_HANDLE};
     VkCommandPool command_pool{VK_NULL_HANDLE};
     VkDescriptorSetLayout descriptor_layout{VK_NULL_HANDLE};
@@ -165,23 +167,49 @@ VkShaderModule shader_module(VkDevice device, const std::string& path) {
 }
 
 struct ScreenPoint { double x, y, depth; };
-struct GpuVertex { std::array<float, 3> position; std::array<float, 2> uv; std::array<float, 3> light; float blend_alpha; };
+struct GpuVertex { std::array<float, 4> position; std::array<float, 2> uv; std::array<float, 3> light; float blend_alpha; };
+struct MaterialPushConstants { float alpha_test_enabled; float alpha_test_reference; float translucent_enabled; };
 } // namespace
+
+OffscreenRenderer::~OffscreenRenderer() {
+    if (pipeline_cache_ != VK_NULL_HANDLE)
+        vkDestroyPipelineCache(context_.device(), pipeline_cache_, nullptr);
+}
 
 RgbaImage OffscreenRenderer::render(const bsp::TriangleMesh& mesh, std::span<const texture::RgbaTexture> textures,
                                     std::uint32_t width, std::uint32_t height,
                                     bool apply_vertex_lighting, float view_yaw_degrees) const {
-    return render(mesh, textures, {}, width, height, apply_vertex_lighting, view_yaw_degrees);
+    return render(mesh, textures, {}, {}, {}, {}, width, height, apply_vertex_lighting, view_yaw_degrees);
 }
 
 RgbaImage OffscreenRenderer::render(
     const bsp::TriangleMesh& mesh, std::span<const texture::RgbaTexture> textures,
     std::span<const std::optional<texture::RgbaTexture>> secondary_textures,
-    std::uint32_t width, std::uint32_t height, bool apply_vertex_lighting,
-    float view_yaw_degrees) const {
+    std::span<const std::uint8_t> alpha_test, std::span<const float> alpha_test_reference,
+    std::span<const std::uint8_t> translucent, std::uint32_t width, std::uint32_t height,
+    bool apply_vertex_lighting, float view_yaw_degrees) const {
+    return render(mesh, textures, secondary_textures, alpha_test, alpha_test_reference, translucent,
+                  width, height, apply_vertex_lighting, OrbitCamera{view_yaw_degrees, 35.26439F, 1.0F});
+}
+
+RgbaImage OffscreenRenderer::render(
+    const bsp::TriangleMesh& mesh, std::span<const texture::RgbaTexture> textures,
+    std::span<const std::optional<texture::RgbaTexture>> secondary_textures,
+    std::span<const std::uint8_t> alpha_test, std::span<const float> alpha_test_reference,
+    std::span<const std::uint8_t> translucent, std::uint32_t width, std::uint32_t height,
+    bool apply_vertex_lighting, const OrbitCamera& camera) const {
     if (width == 0 || height == 0 || width > 4096 || height > 4096)
         throw std::runtime_error("render dimensions must be between 1 and 4096 pixels");
-    if (!std::isfinite(view_yaw_degrees)) throw std::runtime_error("camera yaw must be finite");
+    if (!std::isfinite(camera.yaw_degrees)) throw std::runtime_error("camera yaw must be finite");
+    if (!std::isfinite(camera.elevation_degrees) ||
+        (camera.first_person ? (camera.elevation_degrees < -89.0F || camera.elevation_degrees > 89.0F)
+                             : (camera.elevation_degrees < 1.0F || camera.elevation_degrees > 89.0F)))
+        throw std::runtime_error("camera elevation is outside its supported range");
+    if (camera.first_person && !std::all_of(camera.position.begin(), camera.position.end(),
+            [](float component) { return std::isfinite(component); }))
+        throw std::runtime_error("first-person camera position must be finite");
+    if (!std::isfinite(camera.zoom) || camera.zoom < 0.05F || camera.zoom > 32.0F)
+        throw std::runtime_error("camera zoom must be between 0.05 and 32");
     if (mesh.indices.size() > std::numeric_limits<std::uint32_t>::max())
         throw std::runtime_error("mesh has too many indices for Vulkan drawIndexed");
     const auto pixel_count = static_cast<std::uint64_t>(width) * height;
@@ -201,6 +229,15 @@ RgbaImage OffscreenRenderer::render(
         throw std::runtime_error("one decoded texture is required for each BSP material slot");
     if (!secondary_textures.empty() && secondary_textures.size() != active_textures.size())
         throw std::runtime_error("secondary material textures must match the base-texture slot count");
+    if (!alpha_test.empty() && alpha_test.size() != active_textures.size())
+        throw std::runtime_error("alpha-test settings must match the base-texture slot count");
+    if (!alpha_test_reference.empty() && alpha_test_reference.size() != active_textures.size())
+        throw std::runtime_error("alpha-test references must match the base-texture slot count");
+    if (!translucent.empty() && translucent.size() != active_textures.size())
+        throw std::runtime_error("translucency settings must match the base-texture slot count");
+    for (const float reference : alpha_test_reference)
+        if (!std::isfinite(reference) || reference < 0.0F || reference > 1.0F)
+            throw std::runtime_error("alpha-test reference must be a finite value between 0 and 1");
     for (const auto& texture_image : active_textures) {
         if (texture_image.width == 0 || texture_image.height == 0 || texture_image.width > 16384 || texture_image.height > 16384 ||
             static_cast<std::uint64_t>(texture_image.width) * texture_image.height * 4 != texture_image.pixels.size())
@@ -215,23 +252,37 @@ RgbaImage OffscreenRenderer::render(
     }
 
     // Orbit the fixed-elevation isometric camera around the BSP world and fit each view.
-    std::vector<ScreenPoint> projected;
+    // Reuse CPU transform scratch on the render worker between camera frames.
+    thread_local std::vector<ScreenPoint> projected;
+    projected.clear();
     projected.reserve(mesh.vertices.size());
     double min_x = std::numeric_limits<double>::infinity(), max_x = -min_x;
     double min_y = min_x, max_y = -min_x, min_depth = min_x, max_depth = -min_x;
     constexpr double pi = 3.14159265358979323846;
-    constexpr double sin_elevation = 0.5773502691896258;
-    constexpr double cos_elevation = 0.8164965809277260;
-    const double yaw = static_cast<double>(view_yaw_degrees) * pi / 180.0;
+    const double elevation = static_cast<double>(camera.elevation_degrees) * pi / 180.0;
+    const double sin_elevation = std::sin(elevation);
+    const double cos_elevation = std::cos(elevation);
+    const double yaw = static_cast<double>(camera.yaw_degrees) * pi / 180.0;
     const double sin_yaw = std::sin(yaw);
     const double cos_yaw = std::cos(yaw);
     for (const auto& vertex : mesh.vertices) {
         const double x = vertex.position[0], y = vertex.position[1], z = vertex.position[2];
         if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) throw std::runtime_error("mesh has non-finite coordinates");
-        const double horizontal_depth = cos_yaw * x + sin_yaw * y;
-        const double px = sin_yaw * x - cos_yaw * y;
-        const double py = sin_elevation * horizontal_depth - cos_elevation * z;
-        const double depth = cos_elevation * horizontal_depth + sin_elevation * z;
+        double px{}, py{}, depth{};
+        if (camera.first_person) {
+            const double dx = x - camera.position[0];
+            const double dy = y - camera.position[1];
+            const double dz = z - camera.position[2];
+            const double horizontal = cos_yaw * dx + sin_yaw * dy;
+            px = -sin_yaw * dx + cos_yaw * dy;
+            py = -sin_elevation * horizontal + cos_elevation * dz;
+            depth = cos_elevation * horizontal + sin_elevation * dz;
+        } else {
+            const double horizontal_depth = cos_yaw * x + sin_yaw * y;
+            px = sin_yaw * x - cos_yaw * y;
+            py = sin_elevation * horizontal_depth - cos_elevation * z;
+            depth = cos_elevation * horizontal_depth + sin_elevation * z;
+        }
         projected.push_back({px, py, depth});
         min_x = std::min(min_x, px); max_x = std::max(max_x, px);
         min_y = std::min(min_y, py); max_y = std::max(max_y, py);
@@ -240,20 +291,36 @@ RgbaImage OffscreenRenderer::render(
     const double world_width = std::max(max_x - min_x, 1.0);
     const double world_height = std::max(max_y - min_y, 1.0);
     const double pixels_per_unit = std::min(static_cast<double>(width) * 0.8 / world_width,
-                                            static_cast<double>(height) * 0.8 / world_height);
+                                            static_cast<double>(height) * 0.8 / world_height) * camera.zoom;
     const double center_x = (min_x + max_x) * 0.5;
     const double center_y = (min_y + max_y) * 0.5;
     const double depth_span = std::max(max_depth - min_depth, 1.0);
-    std::vector<GpuVertex> gpu_vertices;
+    thread_local std::vector<GpuVertex> gpu_vertices;
+    gpu_vertices.clear();
     gpu_vertices.reserve(projected.size());
     for (std::size_t i = 0; i < projected.size(); ++i) {
         const auto& point = projected[i];
-        const float clip_x = static_cast<float>((point.x - center_x) * pixels_per_unit * 2.0 / width);
-        const float clip_y = static_cast<float>(-(point.y - center_y) * pixels_per_unit * 2.0 / height);
-        const float clip_z = static_cast<float>(0.05 + 0.9 * (max_depth - point.depth) / depth_span);
+        float clip_x{}, clip_y{}, clip_z{}, clip_w{1.0F};
+        if (camera.first_person) {
+            constexpr double near_plane = 2.0;
+            constexpr double far_plane = 32768.0;
+            constexpr double vertical_fov = 75.0 * pi / 180.0;
+            const double focal = 1.0 / std::tan(vertical_fov * 0.5);
+            clip_w = static_cast<float>(point.depth);
+            clip_x = static_cast<float>(point.x * focal * height / width);
+            // Vulkan's positive-height viewport maps positive NDC Y toward the bottom.
+            clip_y = static_cast<float>(-point.y * focal);
+            clip_z = static_cast<float>((far_plane / (far_plane - near_plane)) * point.depth -
+                                        (near_plane * far_plane) / (far_plane - near_plane));
+        } else {
+            clip_x = static_cast<float>((point.x - center_x) * pixels_per_unit * 2.0 / width);
+            // point.y is already camera-space screen-down (world Z projects negative).
+            clip_y = static_cast<float>((point.y - center_y) * pixels_per_unit * 2.0 / height);
+            clip_z = static_cast<float>(0.05 + 0.9 * (max_depth - point.depth) / depth_span);
+        }
         const std::array<float, 3> vertex_light = apply_vertex_lighting
             ? mesh.vertices[i].light : std::array<float, 3>{1.0F, 1.0F, 1.0F};
-        gpu_vertices.push_back({{clip_x, clip_y, clip_z}, mesh.vertices[i].uv, vertex_light,
+        gpu_vertices.push_back({{clip_x, clip_y, clip_z, clip_w}, mesh.vertices[i].uv, vertex_light,
                                 std::clamp(mesh.vertices[i].blend_alpha, 0.0F, 1.0F)});
     }
 
@@ -393,7 +460,7 @@ RgbaImage OffscreenRenderer::render(
     binding.stride = sizeof(GpuVertex);
     binding.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
     const std::array<VkVertexInputAttributeDescription, 4> attributes{{
-        {0, 0, VK_FORMAT_R32G32B32_SFLOAT, static_cast<std::uint32_t>(offsetof(GpuVertex, position))},
+        {0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, static_cast<std::uint32_t>(offsetof(GpuVertex, position))},
         {1, 0, VK_FORMAT_R32G32_SFLOAT, static_cast<std::uint32_t>(offsetof(GpuVertex, uv))},
         {2, 0, VK_FORMAT_R32G32B32_SFLOAT, static_cast<std::uint32_t>(offsetof(GpuVertex, light))},
         {3, 0, VK_FORMAT_R32_SFLOAT, static_cast<std::uint32_t>(offsetof(GpuVertex, blend_alpha))}
@@ -490,10 +557,16 @@ RgbaImage OffscreenRenderer::render(
     vkUpdateDescriptorSets(device, static_cast<std::uint32_t>(descriptor_writes.size()),
                           descriptor_writes.data(), 0, nullptr);
 
+    VkPushConstantRange material_push_range{};
+    material_push_range.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    material_push_range.offset = 0;
+    material_push_range.size = sizeof(MaterialPushConstants);
     VkPipelineLayoutCreateInfo layout_info{};
     layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
     layout_info.setLayoutCount = 1;
     layout_info.pSetLayouts = &resources.descriptor_layout;
+    layout_info.pushConstantRangeCount = 1;
+    layout_info.pPushConstantRanges = &material_push_range;
     check(vkCreatePipelineLayout(device, &layout_info, nullptr, &resources.pipeline_layout), "vkCreatePipelineLayout");
     VkGraphicsPipelineCreateInfo pipeline_info{};
     pipeline_info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
@@ -509,10 +582,35 @@ RgbaImage OffscreenRenderer::render(
     pipeline_info.layout = resources.pipeline_layout;
     pipeline_info.renderPass = resources.render_pass;
     pipeline_info.subpass = 0;
-    const auto pipeline_result = vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipeline_info, nullptr, &resources.pipeline);
+    VkResult pipeline_result = VK_SUCCESS;
+    VkResult translucent_pipeline_result = VK_SUCCESS;
+    {
+        // Keep driver pipeline compilation data across preview frames. Vulkan requires
+        // external synchronization when the same cache is used by multiple calls.
+        std::lock_guard cache_lock(pipeline_cache_mutex_);
+        if (pipeline_cache_ == VK_NULL_HANDLE) {
+            VkPipelineCacheCreateInfo cache_info{};
+            cache_info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+            check(vkCreatePipelineCache(device, &cache_info, nullptr, &pipeline_cache_),
+                  "vkCreatePipelineCache");
+        }
+        pipeline_result = vkCreateGraphicsPipelines(
+            device, pipeline_cache_, 1, &pipeline_info, nullptr, &resources.pipeline);
+        depth_state.depthWriteEnable = VK_FALSE;
+        blend_attachment.blendEnable = VK_TRUE;
+        blend_attachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        blend_attachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        blend_attachment.colorBlendOp = VK_BLEND_OP_ADD;
+        blend_attachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        blend_attachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        blend_attachment.alphaBlendOp = VK_BLEND_OP_ADD;
+        translucent_pipeline_result = vkCreateGraphicsPipelines(
+            device, pipeline_cache_, 1, &pipeline_info, nullptr, &resources.translucent_pipeline);
+    }
     vkDestroyShaderModule(device, vertex_shader, nullptr);
     vkDestroyShaderModule(device, fragment_shader, nullptr);
-    check(pipeline_result, "vkCreateGraphicsPipelines");
+    check(pipeline_result, "vkCreateGraphicsPipelines(opaque)");
+    check(translucent_pipeline_result, "vkCreateGraphicsPipelines(translucent)");
 
     const std::array<VkImageView, 2> views{resources.color.view, resources.depth.view};
     VkFramebufferCreateInfo framebuffer_info{};
@@ -615,16 +713,58 @@ RgbaImage OffscreenRenderer::render(
     render_begin.clearValueCount = static_cast<std::uint32_t>(clear.size());
     render_begin.pClearValues = clear.data();
     vkCmdBeginRenderPass(command, &render_begin, VK_SUBPASS_CONTENTS_INLINE);
-    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, resources.pipeline);
     const VkDeviceSize vertex_offset = 0;
     vkCmdBindVertexBuffers(command, 0, 1, &resources.vertex_buffer.handle, &vertex_offset);
     vkCmdBindIndexBuffer(command, resources.index_buffer.handle, 0, VK_INDEX_TYPE_UINT32);
-    for (const auto& face : mesh.faces) {
-        if (face.index_count == 0) continue;
-        const auto material_index = face.material_index < resources.descriptor_sets.size() ? face.material_index : 0U;
+    const auto material_for_face = [&](const bsp::FaceRange& face) {
+        return face.material_index < resources.descriptor_sets.size() ? face.material_index : 0U;
+    };
+    const auto face_is_translucent = [&](const bsp::FaceRange& face) {
+        const auto material_index = material_for_face(face);
+        return !translucent.empty() && translucent[material_index] != 0 &&
+               (alpha_test.empty() || alpha_test[material_index] == 0);
+    };
+    const auto draw_face = [&](const bsp::FaceRange& face, bool is_translucent) {
+        const auto material_index = material_for_face(face);
         vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, resources.pipeline_layout,
                                 0, 1, &resources.descriptor_sets[material_index], 0, nullptr);
+        const float alpha_test_enabled = !alpha_test.empty() && alpha_test[material_index] != 0 ? 1.0F : 0.0F;
+        const float alpha_reference = alpha_test_reference.empty() ? 0.0F : alpha_test_reference[material_index];
+        const MaterialPushConstants material_settings{alpha_test_enabled, alpha_reference,
+                                                       is_translucent ? 1.0F : 0.0F};
+        vkCmdPushConstants(command, resources.pipeline_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                           sizeof(material_settings), &material_settings);
         vkCmdDrawIndexed(command, face.index_count, 1, face.first_index, 0, 0);
+    };
+    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, resources.pipeline);
+    for (const auto& face : mesh.faces) {
+        if (face.index_count == 0 || face_is_translucent(face)) continue;
+        if (static_cast<std::uint64_t>(face.first_index) + face.index_count > mesh.indices.size())
+            throw std::runtime_error("face draw range exceeds mesh index buffer");
+        draw_face(face, false);
+    }
+    std::vector<std::pair<double, std::size_t>> translucent_faces;
+    for (std::size_t face_index = 0; face_index < mesh.faces.size(); ++face_index) {
+        const auto& face = mesh.faces[face_index];
+        if (face.index_count == 0 || !face_is_translucent(face)) continue;
+        if (static_cast<std::uint64_t>(face.first_index) + face.index_count > mesh.indices.size())
+            throw std::runtime_error("translucent face draw range exceeds mesh index buffer");
+        double center_depth = 0.0;
+        for (std::uint32_t index = 0; index < face.index_count; ++index) {
+            const auto vertex_index = mesh.indices[face.first_index + index];
+            center_depth += projected[vertex_index].depth;
+        }
+        center_depth /= static_cast<double>(face.index_count);
+        translucent_faces.emplace_back(center_depth, face_index);
+    }
+    std::stable_sort(translucent_faces.begin(), translucent_faces.end(),
+                     [](const auto& lhs, const auto& rhs) { return lhs.first < rhs.first; });
+    if (!translucent_faces.empty()) {
+        vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, resources.translucent_pipeline);
+        for (const auto& [depth, face_index] : translucent_faces) {
+            (void)depth;
+            draw_face(mesh.faces[face_index], true);
+        }
     }
     vkCmdEndRenderPass(command);
     VkBufferImageCopy copy{};

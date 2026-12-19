@@ -1,4 +1,5 @@
 #include "libresource/app/launch_menu.hpp"
+#include "libresource/app/map_preview.hpp"
 
 #include "libresource/audio/menu_audio.hpp"
 #include "libresource/bsp/geometry.hpp"
@@ -41,7 +42,7 @@
 
 namespace libresource::app {
 namespace {
-enum class Key { up, down, enter, back, quit, export_obj, preview, other, option1, option2, option3, option4, option5 };
+enum class Key { up, down, page_up, page_down, home, end, enter, back, quit, export_obj, preview, interactive_preview, other, option1, option2, option3, option4, option5 };
 
 bool input_is_terminal() {
 #ifdef _WIN32
@@ -111,6 +112,10 @@ Key read_key() {
             const int arrow = _getch();
             if (arrow == 72) return Key::up;
             if (arrow == 80) return Key::down;
+            if (arrow == 73) return Key::page_up;
+            if (arrow == 81) return Key::page_down;
+            if (arrow == 71) return Key::home;
+            if (arrow == 79) return Key::end;
             return Key::other;
         }
         if (first == '\r') return Key::enter;
@@ -118,6 +123,7 @@ Key read_key() {
         if (first == 'q' || first == 'Q') return Key::quit;
         if (first == 'e' || first == 'E') return Key::export_obj;
         if (first == 'r' || first == 'R') return Key::preview;
+        if (first == 'v' || first == 'V') return Key::interactive_preview;
         if (first == 'w' || first == 'W') return Key::up;
         if (first == 's' || first == 'S') return Key::down;
         if (first == '1') return Key::option1;
@@ -138,11 +144,17 @@ Key read_key() {
             pollfd descriptor{STDIN_FILENO, POLLIN, 0};
             if (poll(&descriptor, 1, 35) <= 0) return Key::back;
             const int second = read_byte();
-            if (second == '[') {
+            if (second == '[' || second == 'O') {
                 if (poll(&descriptor, 1, 35) <= 0) return Key::back;
-                const int arrow = read_byte();
-                if (arrow == 'A') return Key::up;
-                if (arrow == 'B') return Key::down;
+                const int code = read_byte();
+                if (code == 'A') return Key::up;
+                if (code == 'B') return Key::down;
+                if (code == 'H') return Key::home;
+                if (code == 'F') return Key::end;
+                if (second == '[' && (code == '5' || code == '6')) {
+                    if (poll(&descriptor, 1, 35) <= 0) return Key::other;
+                    if (read_byte() == '~') return code == '5' ? Key::page_up : Key::page_down;
+                }
             }
             return Key::back;
         }
@@ -150,6 +162,7 @@ Key read_key() {
         if (first == 'q' || first == 'Q') return Key::quit;
         if (first == 'e' || first == 'E') return Key::export_obj;
         if (first == 'r' || first == 'R') return Key::preview;
+        if (first == 'v' || first == 'V') return Key::interactive_preview;
         if (first == 'w' || first == 'W') return Key::up;
         if (first == 's' || first == 'S') return Key::down;
         if (first == '1') return Key::option1;
@@ -166,6 +179,11 @@ Key read_key() {
     if (line == "q" || line == "Q") return Key::quit;
     if (line == "e" || line == "E") return Key::export_obj;
     if (line == "r" || line == "R") return Key::preview;
+    if (line == "v" || line == "V") return Key::interactive_preview;
+    if (line == "pageup" || line == "PageUp") return Key::page_up;
+    if (line == "pagedown" || line == "PageDown") return Key::page_down;
+    if (line == "home" || line == "Home") return Key::home;
+    if (line == "end" || line == "End") return Key::end;
     if (line == "w" || line == "W") return Key::up;
     if (line == "s" || line == "S") return Key::down;
     if (line == "1") return Key::option1;
@@ -296,6 +314,7 @@ void render_map_preview(const libresource::bsp::Map& map,
 #else
     constexpr std::uint32_t width = 960;
     constexpr std::uint32_t height = 540;
+    std::cout << "\nПодготавливаю геометрию и ресурсы карты...\n" << std::flush;
     const auto map_pakfile = map.lump_bytes(40);
     ScopedBspPakfileMount pakfile_mount(files);
     pakfile_mount.mount(map_pakfile);
@@ -307,13 +326,19 @@ void render_map_preview(const libresource::bsp::Map& map,
         std::cerr << "warning: static props omitted from preview: " << static_props_error << '\n';
     libresource::model::append_placed_models(mesh, placed_models);
     const auto textures = libresource::model::load_scene_material_texture_sets(mesh, files);
+    std::cout << "Ресурсы готовы; создаю Vulkan renderer...\n" << std::flush;
     const libresource::render::VulkanContext context;
     const libresource::render::OffscreenRenderer renderer(context);
     constexpr std::array<float, 4> yaws{45.0F, 135.0F, 225.0F, 315.0F};
     std::array<libresource::render::RgbaImage, 4> views;
-    for (std::size_t i = 0; i < views.size(); ++i)
-        views[i] = renderer.render(mesh, textures.base, textures.secondary, width, height, true, yaws[i]);
-    const auto albedo_image = renderer.render(mesh, textures.base, textures.secondary, width, height, false, yaws[0]);
+    for (std::size_t i = 0; i < views.size(); ++i) {
+        std::cout << "[" << i + 1 << "/5] Рендер ракурса " << i + 1 << "/4...\n" << std::flush;
+        views[i] = renderer.render(mesh, textures.base, textures.secondary, textures.alpha_test,
+                                   textures.alpha_test_reference, textures.translucent, width, height, true, yaws[i]);
+    }
+    std::cout << "[5/5] Рендер albedo-диагностики...\n" << std::flush;
+    const auto albedo_image = renderer.render(mesh, textures.base, textures.secondary, textures.alpha_test,
+                                               textures.alpha_test_reference, textures.translucent, width, height, false, yaws[0]);
     const auto view_sheet = compose_four_views(views);
     auto albedo_path = output_path;
     albedo_path.replace_filename(output_path.stem().string() + "_albedo" + output_path.extension().string());
@@ -425,6 +450,7 @@ void inspect_map(libresource::filesystem::GameFileSystem& files, const std::stri
                 return;
             }
             if (key == Key::preview) {
+                std::cout << "\nR нажата — запрос принят, запускаю генерацию предпросмотра.\n" << std::flush;
                 const auto preview_directory = std::filesystem::current_path() / "libresource-previews";
                 const auto preview_path = preview_directory /
                     (std::filesystem::path(game_path).stem().string() + "_preview.ppm");
@@ -478,7 +504,7 @@ void inspect_map(libresource::filesystem::GameFileSystem& files, const std::stri
 void show_map_browser(libresource::filesystem::GameFileSystem& files,
                       libresource::audio::MenuAudio& audio,
                       const std::array<std::optional<std::vector<std::uint8_t>>, 3>& sounds) {
-    const auto maps = files.find_files("maps", ".bsp", 512);
+    const auto maps = files.find_files("maps", ".bsp", std::numeric_limits<std::size_t>::max());
     if (maps.empty()) {
         clear_screen();
         std::cout << "КАРТЫ\n\nВ смонтированной игре не найдено файлов maps/*.bsp.\n"
@@ -496,7 +522,8 @@ void show_map_browser(libresource::filesystem::GameFileSystem& files,
             const auto name = std::filesystem::path(maps[i]).filename().string();
             std::cout << (i == selected ? "  > " : "    ") << name << '\n';
         }
-        std::cout << "\n↑/↓ — выбор   Enter — сведения о карте   Q/Esc — назад\n" << std::flush;
+        std::cout << "\n↑/↓ — выбор   PgUp/PgDn — листать   Home/End — начало/конец\n"
+                  << "V — предпросмотр   Enter — сведения   Q/Esc — назад\n" << std::flush;
         const auto key = read_key();
         if (key == Key::quit || key == Key::back) {
             play_back_sound(sounds, audio);
@@ -510,6 +537,40 @@ void show_map_browser(libresource::filesystem::GameFileSystem& files,
             selected++;
             if (sounds[0] && audio.play_wave(*sounds[0])) {}
             else audio.play_cue(libresource::audio::MenuCue::navigate);
+        } else if (key == Key::page_up || key == Key::page_down || key == Key::home || key == Key::end) {
+            if (key == Key::page_up) selected = selected > 15 ? selected - 15 : 0;
+            else if (key == Key::page_down)
+                selected += maps.size() - selected > 15 ? 15 : maps.size() - selected - 1;
+            else selected = key == Key::home ? 0 : maps.size() - 1;
+            if (sounds[0] && audio.play_wave(*sounds[0])) {}
+            else audio.play_cue(libresource::audio::MenuCue::navigate);
+        } else if (key == Key::interactive_preview) {
+            if (sounds[1] && audio.play_wave(*sounds[1])) {}
+            else audio.play_cue(libresource::audio::MenuCue::confirm);
+            try {
+                (void)open_map_preview(files, maps[selected], [](const MapPreviewProgress& progress) {
+                    const char* phase = "Подготовка карты";
+                    switch (progress.stage) {
+                    case MapPreviewLoadStage::reading_map: phase = "Чтение BSP"; break;
+                    case MapPreviewLoadStage::preparing_collision: phase = "Подготовка столкновений"; break;
+                    case MapPreviewLoadStage::building_geometry: phase = "Построение геометрии"; break;
+                    case MapPreviewLoadStage::loading_static_props: phase = "Загрузка static props"; break;
+                    case MapPreviewLoadStage::loading_materials: phase = "Загрузка материалов"; break;
+                    case MapPreviewLoadStage::ready: phase = "Сцена готова"; break;
+                    }
+                    std::cout << '\r' << phase;
+                    if (progress.total != 0)
+                        std::cout << " " << progress.completed << '/' << progress.total;
+                    std::cout << "                         " << std::flush;
+                });
+                std::cout << '\n';
+                play_back_sound(sounds, audio);
+            } catch (const std::exception& error) {
+                clear_screen();
+                std::cout << "Не удалось открыть предпросмотр карты " << maps[selected] << ":\n"
+                          << error.what() << '\n';
+                pause_for_key();
+            }
         } else if (key == Key::enter) {
             if (sounds[1] && audio.play_wave(*sounds[1])) {}
             else audio.play_cue(libresource::audio::MenuCue::confirm);
