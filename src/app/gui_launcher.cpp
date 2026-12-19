@@ -330,6 +330,11 @@ struct BrowserResult {
     bool change_game_folder{};
 };
 
+struct BrowserState {
+    std::string filter;
+    std::size_t selected{};
+};
+
 void draw_browser(SdlSession& ui, const std::vector<std::string>& maps,
                   const std::vector<std::size_t>& visible, std::size_t selected,
                   const std::string& filter, const std::string& game_directory,
@@ -411,10 +416,10 @@ std::vector<std::size_t> filtered_indices(const std::vector<std::string>& maps, 
 }
 
 BrowserResult browse_maps(SdlSession& ui, const std::vector<std::string>& maps,
-                          const std::string& game_directory) {
-    std::string filter;
+                          const std::string& game_directory, BrowserState& state) {
+    auto& filter = state.filter;
+    auto& selected = state.selected;
     std::string message;
-    std::size_t selected = 0;
     (void)SDL_StartTextInput(ui.window);
     for (;;) {
         auto visible = filtered_indices(maps, filter);
@@ -603,13 +608,14 @@ int launch_gui(const std::filesystem::path& requested_path) {
             continue;
         }
         save_game_path(*game_directory);
+        BrowserState browser_state;
 
         for (;;) {
             bool change_game_folder = false;
             std::optional<PreparedMapPreview> selected_scene;
             {
                 SdlSession ui;
-                const auto selection = browse_maps(ui, maps, game_directory->string());
+                const auto selection = browse_maps(ui, maps, game_directory->string(), browser_state);
                 if (selection.quit) return 0;
                 if (selection.change_game_folder) {
                     const auto selected = enter_game_folder(ui, "Enter the new game folder path and press Enter.");
