@@ -618,7 +618,7 @@ int launch_gui(const std::filesystem::path& requested_path) {
                 const auto selection = browse_maps(ui, maps, game_directory->string(), browser_state);
                 if (selection.quit) return 0;
                 if (selection.change_game_folder) {
-                    const auto selected = enter_game_folder(ui, "Enter the new game folder path and press Enter.");
+                    const auto selected = choose_game_folder(ui);
                     if (selected) {
                         game_path = *selected;
                         change_game_folder = true;
