@@ -247,7 +247,9 @@ RgbaImage OffscreenRenderer::render(
     }
 
     // Orbit the fixed-elevation isometric camera around the BSP world and fit each view.
-    std::vector<ScreenPoint> projected;
+    // Reuse CPU transform scratch on the render worker between camera frames.
+    thread_local std::vector<ScreenPoint> projected;
+    projected.clear();
     projected.reserve(mesh.vertices.size());
     double min_x = std::numeric_limits<double>::infinity(), max_x = -min_x;
     double min_y = min_x, max_y = -min_x, min_depth = min_x, max_depth = -min_x;
@@ -277,7 +279,8 @@ RgbaImage OffscreenRenderer::render(
     const double center_x = (min_x + max_x) * 0.5;
     const double center_y = (min_y + max_y) * 0.5;
     const double depth_span = std::max(max_depth - min_depth, 1.0);
-    std::vector<GpuVertex> gpu_vertices;
+    thread_local std::vector<GpuVertex> gpu_vertices;
+    gpu_vertices.clear();
     gpu_vertices.reserve(projected.size());
     for (std::size_t i = 0; i < projected.size(); ++i) {
         const auto& point = projected[i];
