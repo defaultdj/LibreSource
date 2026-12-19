@@ -82,16 +82,6 @@ void SDLCALL folder_dialog_callback(void* userdata, const char* const* filelist,
     result.done = true;
 }
 
-bool poll_quit(SDL_Window* window) {
-    SDL_Event event{};
-    while (SDL_PollEvent(&event)) {
-        if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) return true;
-        if (event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_ESCAPE) return true;
-    }
-    (void)window;
-    return false;
-}
-
 void color(SDL_Renderer* renderer, Uint8 r, Uint8 g, Uint8 b, Uint8 a = 255) {
     (void)SDL_SetRenderDrawColor(renderer, r, g, b, a);
 }
@@ -186,10 +176,12 @@ std::optional<std::filesystem::path> choose_game_folder(SdlSession& ui) {
         if (done) {
             if (quit_requested) return std::nullopt;
             if (failed) return enter_game_folder(ui, "System folder picker failed: " + error);
-            if (folder.empty()) return std::nullopt;
+            if (folder.empty()) return enter_game_folder(ui, "No folder was selected. Type or paste a game-folder path instead.");
             return std::filesystem::path(folder);
         }
-        quit_requested = poll_quit(ui.window) || quit_requested;
+        SDL_Event event{};
+        while (SDL_PollEvent(&event))
+            if (event.type == SDL_EVENT_QUIT) quit_requested = true;
         draw_center_message(ui, "Choose a Source game folder",
                             "Select the game folder that contains gameinfo.txt (for example, hl2).",
                             "The native folder picker will open automatically.");
