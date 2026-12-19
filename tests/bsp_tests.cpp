@@ -89,7 +89,10 @@ int main() {
     const auto compressed_path = std::filesystem::temp_directory_path() / "libresource-map-compressed.bsp";
 #endif
     try {
-        const std::string entity_text = "{\n\"classname\" \"worldspawn\"\n\"message\" \"Test \\\"Map\\\"\"\n}\n{\"classname\" \"light\" \"_light\" \"255 200 100 200\"}\n";
+        const std::string entity_text = "{\n\"classname\" \"worldspawn\"\n\"message\" \"Test \\\"Map\\\"\"\n}\n"
+            "{\"classname\" \"light\" \"_light\" \"255 200 100 200\"}\n"
+            "{\"classname\" \"info_player_start\" \"origin\" \"12.5 -34 56\" \"angles\" \"0 90 0\"}\n"
+            "{\"classname\" \"INFO_PLAYER_DEATHMATCH\" \"origin\" \"1 2 3\" \"angle\" \"-45\"}\n";
         auto bytes = make_header();
         std::vector<std::uint8_t> entities(entity_text.begin(), entity_text.end()); entities.push_back(0);
         append_lump(bytes, 0, entities);
@@ -212,10 +215,18 @@ int main() {
         require(map.visible_faces(0) == std::vector<std::uint32_t>({0}), "PVS leaf-to-face mapping failed");
         require(map.version() == 20, "wrong BSP version");
         require(map.revision() == 7, "wrong BSP revision");
-        require(map.entities().size() == 2, "wrong entity count");
+        require(map.entities().size() == 4, "wrong entity count");
         require(map.entities()[0].value("classname") == "worldspawn", "worldspawn was not parsed");
         require(map.entities()[0].value("message") == "Test \"Map\"", "quoted entity value was not unescaped");
         require(map.entities()[1].value("classname") == "light", "second entity was not parsed");
+        const auto spawn_points = map.player_spawn_points();
+        require(spawn_points.size() == 2, "player spawn entities were not collected");
+        require(spawn_points[0].origin == std::array<float, 3>{12.5F, -34.0F, 56.0F} &&
+                spawn_points[0].yaw_degrees == 90.0F && spawn_points[0].classname == "info_player_start",
+                "info_player_start transform was parsed incorrectly");
+        require(spawn_points[1].origin == std::array<float, 3>{1.0F, 2.0F, 3.0F} &&
+                spawn_points[1].yaw_degrees == -45.0F && spawn_points[1].classname == "info_player_deathmatch",
+                "case-insensitive deathmatch spawn with singular angle was parsed incorrectly");
         require(map.lumps()[3].name == "Vertices", "lump table name mismatch");
         const auto props = map.static_props();
         require(props.size() == 2 && props[0].model_path == "models/test_prop.mdl", "static-prop dictionary was not parsed");

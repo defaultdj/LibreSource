@@ -7,6 +7,7 @@
 #include <cmath>
 #include <fstream>
 #include <limits>
+#include <locale>
 #include <map>
 #include <sstream>
 #include <stdexcept>
@@ -199,6 +200,49 @@ std::vector<Entity> parse_entities(std::string_view text) {
 std::string Entity::value(const std::string& key) const {
     const auto found = properties.find(key);
     return found == properties.end() ? std::string{} : found->second;
+}
+
+std::vector<PlayerSpawnPoint> Map::player_spawn_points() const {
+    constexpr std::array<std::string_view, 8> supported_classnames{
+        "info_player_start", "info_player_deathmatch", "info_player_teamspawn",
+        "info_player_combine", "info_player_rebel", "info_player_coop",
+        "info_player_terrorist", "info_player_counterterrorist"
+    };
+    std::vector<PlayerSpawnPoint> result;
+    for (const auto& entity : entities_) {
+        auto classname = entity.value("classname");
+        std::transform(classname.begin(), classname.end(), classname.begin(),
+                       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        if (std::find(supported_classnames.begin(), supported_classnames.end(), classname) ==
+            supported_classnames.end()) continue;
+
+        std::array<float, 3> origin{};
+        std::istringstream origin_stream(entity.value("origin"));
+        origin_stream.imbue(std::locale::classic());
+        if (!(origin_stream >> origin[0] >> origin[1] >> origin[2]) ||
+            !std::all_of(origin.begin(), origin.end(), [](float value) { return std::isfinite(value); }))
+            continue;
+
+        float yaw = 0.0F;
+        const auto angles = entity.value("angles");
+        if (!angles.empty()) {
+            std::array<float, 3> parsed_angles{};
+            std::istringstream angles_stream(angles);
+            angles_stream.imbue(std::locale::classic());
+            if (!(angles_stream >> parsed_angles[0] >> parsed_angles[1] >> parsed_angles[2])) continue;
+            yaw = parsed_angles[1];
+        } else {
+            const auto angle = entity.value("angle");
+            if (!angle.empty()) {
+                std::istringstream angle_stream(angle);
+                angle_stream.imbue(std::locale::classic());
+                if (!(angle_stream >> yaw)) continue;
+            }
+        }
+        if (!std::isfinite(yaw)) continue;
+        result.push_back({origin, yaw, std::move(classname)});
+    }
+    return result;
 }
 
 std::span<const std::uint8_t> Map::lump_bytes(std::size_t index) const {

@@ -221,6 +221,14 @@ int main(int argc, char** argv) {
                 if (!world.value("message").empty()) std::cout << " — " << world.value("message");
                 std::cout << '\n';
             }
+            const auto spawn_points = map.player_spawn_points();
+            std::cout << "Player spawn points: " << spawn_points.size() << '\n';
+            for (std::size_t i = 0; i < spawn_points.size(); ++i) {
+                const auto& spawn = spawn_points[i];
+                std::cout << "  " << (i + 1) << ' ' << spawn.classname << " at ("
+                          << spawn.origin[0] << ", " << spawn.origin[1] << ", " << spawn.origin[2]
+                          << "), yaw " << spawn.yaw_degrees << " degrees\n";
+            }
             return 0;
         }
         if (command == "bsp-vis") {

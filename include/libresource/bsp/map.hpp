@@ -49,6 +49,12 @@ struct StaticPropInstance {
     std::int32_t skin{};
 };
 
+struct PlayerSpawnPoint {
+    std::array<float, 3> origin{};
+    float yaw_degrees{};
+    std::string classname;
+};
+
 // Read-only parser for Valve Source BSP files (VBSP). Source LZMA-compressed
 // lumps are decoded when built with liblzma; other lump data remains read-only.
 class Map {
@@ -66,6 +72,8 @@ public:
     [[nodiscard]] std::vector<std::string> face_materials() const;
     [[nodiscard]] std::vector<MaterialReference> materials() const;
     [[nodiscard]] std::vector<StaticPropInstance> static_props(std::optional<std::uint32_t> visibility_cluster = std::nullopt) const;
+    // Returns recognized Source player start entities with parsed origin and yaw.
+    [[nodiscard]] std::vector<PlayerSpawnPoint> player_spawn_points() const;
     [[nodiscard]] std::vector<std::uint32_t> visible_faces(std::uint32_t cluster) const;
     [[nodiscard]] const std::filesystem::path& file_path() const noexcept { return file_path_; }
 
