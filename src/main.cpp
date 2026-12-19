@@ -419,9 +419,9 @@ int main(int argc, char** argv) {
             return libresource::app::run_sdl_viewer(title,
                 [&renderer, &mesh, &texture_images](std::uint32_t width, std::uint32_t height,
                                                     const libresource::render::OrbitCamera& camera) {
-                    return renderer.render_interactive(mesh, texture_images.base, texture_images.secondary,
-                                                       texture_images.alpha_test, texture_images.alpha_test_reference,
-                                                       texture_images.translucent, width, height, true, camera);
+                    return renderer.render(mesh, texture_images.base, texture_images.secondary,
+                                           texture_images.alpha_test, texture_images.alpha_test_reference,
+                                           texture_images.translucent, width, height, true, camera);
                 });
 #endif
         }
