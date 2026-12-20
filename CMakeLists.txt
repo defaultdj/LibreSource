@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(LibreSource VERSION 0.1.0 LANGUAGES CXX)
+project(LibreSource VERSION 0.3.0 LANGUAGES CXX)
 
 option(LIBRESOURCE_BUILD_TESTS "Build LibreSource tests" ON)
 option(LIBRESOURCE_ENABLE_VULKAN "Build the Vulkan device bootstrap when the SDK is available" ON)
