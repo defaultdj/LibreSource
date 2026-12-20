@@ -510,7 +510,18 @@ int main(int argc, char** argv) {
             libresource::model::StaticPropLoadStats stats;
             const auto placed = libresource::model::load_static_prop_models(
                 game_files, static_props, {}, &stats);
+            const auto before_vertices = mesh.vertices.size();
+            const auto before_indices = mesh.indices.size();
+            const auto before_materials = mesh.materials.size();
+            const auto before_faces = mesh.faces.size();
             libresource::model::append_placed_models(mesh, placed);
+            std::cout << "[ModelScene] World vertices=" << before_vertices << " indices=" << before_indices
+                      << " triangles=" << before_indices / 3 << " materials=" << before_materials
+                      << "\n[ModelScene] Added meshes=" << mesh.faces.size() - before_faces
+                      << " vertices=" << mesh.vertices.size() - before_vertices
+                      << " indices=" << mesh.indices.size() - before_indices
+                      << " triangles=" << (mesh.indices.size() - before_indices) / 3
+                      << " materials=" << mesh.materials.size() - before_materials << '\n';
             std::set<std::string> material_paths;
             for (const auto& slot : mesh.materials)
                 if (!slot.vmt_path.empty()) material_paths.insert(slot.vmt_path);

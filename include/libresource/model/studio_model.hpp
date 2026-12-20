@@ -36,6 +36,7 @@ struct Mesh {
     std::string material_vmt_path;
     std::vector<Vertex> vertices;
     std::vector<std::uint32_t> indices;
+    std::vector<std::string> alternate_vmt_paths;
 };
 
 struct StaticModel {
@@ -43,13 +44,14 @@ struct StaticModel {
     std::uint32_t body_parts{};
     std::uint32_t source_meshes{};
     std::uint32_t triangles{};
+    std::uint32_t skin_family_count{};
 };
 
-// Loads Source SDK 2013 studio models (MDL v48, VVD v4, VTX v7), LOD 0,
+// Loads studio models (MDL v44/v48, VVD v4, VTX v7), LOD 0,
 // using model zero of each body part — the default bodygroup selection;
 // mutually exclusive bodygroup alternatives are never rendered together.
 // Material slots are resolved through the MDL skin family table; an
-// out-of-range skin request wraps deterministically to an existing family.
+// out-of-range skin request selects family zero.
 // This is a bind-pose static preview: bone transforms, flexes and animation
 // are intentionally omitted. Failures throw LoadError with a stable category
 // ("unsupported-mdl-version", "checksum-mismatch", "invalid-fixup", ...).

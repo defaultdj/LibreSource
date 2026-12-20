@@ -429,9 +429,18 @@ std::vector<PlacedModel> load_static_prop_models(
                     vtx_candidates.emplace_back(stem_string + suffix);
                 std::size_t vtx_candidate = 0;
                 const auto vtx_bytes = read_first(vtx_candidates, "missing-vtx", "VTX", &vtx_candidate);
-                loaded_models[index] = std::make_shared<const StaticModel>(
-                    load_static_model(*mdl_bytes, *vvd_bytes, *vtx_bytes,
-                                      static_cast<std::uint32_t>(request.skin)));
+                auto model = load_static_model(*mdl_bytes, *vvd_bytes, *vtx_bytes,
+                                               static_cast<std::uint32_t>(request.skin));
+                for (auto& mesh : model.meshes) {
+                    if (mesh.alternate_vmt_paths.empty() || game_files.read(mesh.material_vmt_path)) continue;
+                    for (const auto& path : mesh.alternate_vmt_paths) {
+                        if (game_files.read(path)) {
+                            mesh.material_vmt_path = path;
+                            break;
+                        }
+                    }
+                }
+                loaded_models[index] = std::make_shared<const StaticModel>(std::move(model));
                 loaded_notes[index] = "via " + mdl_candidates[mdl_candidate] + ", " +
                     vvd_candidates[vvd_candidate] + ", " + vtx_candidates[vtx_candidate];
             } catch (const LoadError& error) {
@@ -469,6 +478,16 @@ std::vector<PlacedModel> load_static_prop_models(
     for (std::size_t i = 0; i < requests.size(); ++i) {
         if (loaded_models[i]) {
             ++loaded_unique;
+            const auto& model = *loaded_models[i];
+            if (requests[i].skin > 0 && static_cast<std::uint32_t>(requests[i].skin) >= model.skin_family_count)
+                std::cerr << "[Models] " << requests[i].path << " requested skin " << requests[i].skin
+                          << " outside " << model.skin_family_count << " families, using family 0\n";
+            if (verbose) {
+                std::size_t vertices = 0;
+                for (const auto& mesh : model.meshes) vertices += mesh.vertices.size();
+                std::cerr << "[Models] Geometry " << requests[i].path << " meshes=" << model.meshes.size()
+                          << " vertices=" << vertices << " triangles=" << model.triangles << '\n';
+            }
             if (verbose)
                 std::cerr << "[Models] Loaded " << requests[i].path << " (skin " << requests[i].skin
                           << "): " << loaded_notes[i] << '\n';

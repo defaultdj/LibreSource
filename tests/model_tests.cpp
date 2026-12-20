@@ -238,6 +238,87 @@ void test_multi_mesh_decode(const std::filesystem::path& dir) {
             "skin family 1 must swap material slots");
 }
 
+void test_mdl44(const std::filesystem::path& dir) {
+    // Independent MDL: body at 408, model at 424, mesh at 572, textures at 688.
+    Bytes mdl(900, 0);
+    put_u32(mdl, 0, 0x54534449); put_u32(mdl, 4, 44);
+    put_u32(mdl, 8, 0x12345678); put_u32(mdl, 76, 900);
+    put_u32(mdl, 204, 2); put_u32(mdl, 208, 688);
+    put_u32(mdl, 212, 2); put_u32(mdl, 216, 816);
+    put_u32(mdl, 220, 1); put_u32(mdl, 224, 2); put_u32(mdl, 228, 824);
+    put_u32(mdl, 232, 1); put_u32(mdl, 236, 408);
+    put_u32(mdl, 412, 1); put_u32(mdl, 420, 16);
+    put_u32(mdl, 496, 1); put_u32(mdl, 500, 148); put_u32(mdl, 504, 3);
+    put_u32(mdl, 576, 0xffffff6cU); put_u32(mdl, 580, 3);
+    put_u32(mdl, 688, 140); put_u32(mdl, 752, 80);
+    put_u32(mdl, 816, 865); put_u32(mdl, 820, 874);
+    put_u16(mdl, 826, 1);
+    std::copy_n("red", 4, mdl.begin() + 828);
+    const std::string qualified = "materials/models/test/blue.VMT";
+    std::copy(qualified.begin(), qualified.end(), mdl.begin() + 832);
+    std::copy_n("missing", 8, mdl.begin() + 865);
+    std::copy_n("models/test", 12, mdl.begin() + 874);
+    auto read = [&](const char* name) {
+        std::ifstream in(dir / name, std::ios::binary);
+        return Bytes(std::istreambuf_iterator<char>(in), {});
+    };
+    auto vvd = read("tiny.vvd");
+    auto vtx = read("tiny.dx90.vtx");
+    auto decode = [&](unsigned skin = 0) {
+        return libresource::model::load_static_model(mdl, vvd, vtx, skin);
+    };
+    require(decode().triangles == 1, "MDL 44 geometry");
+    require(decode(1).meshes.front().material_vmt_path == "materials/models/test/blue.vmt");
+    require(decode(3).meshes.front().material_name == "red", "invalid skin must default to zero");
+    write(dir / "legacy.mdl", mdl);
+    write(dir / "legacy.vvd", vvd);
+    write(dir / "legacy.dx90.vtx", vtx);
+    libresource::filesystem::GameFileSystem files;
+    files.mount_game_directory(dir);
+    const auto placed = libresource::model::load_static_prop_models(files, {{"legacy.mdl", {}, {}, 0}});
+    require(placed.size() == 1 && placed.front().model->meshes.front().material_vmt_path ==
+            "materials/models/test/red.vmt", "second cdtexture directory");
+    auto reject = [&](Bytes& data, unsigned offset, unsigned value, const char* category) {
+        const auto saved = data;
+        put_u32(data, offset, value);
+        expect_load_error([&] { (void)decode(); }, category);
+        data = saved;
+    };
+    reject(mdl, 412, 0xffffffffU, "invalid-mdl");
+    reject(mdl, 76, 600, "invalid-mdl"); // mesh extends past declared length
+    reject(vtx, 48, 0, "invalid-offset");
+    reject(mdl, 0, 0, "invalid-mdl-signature");
+    reject(mdl, 4, 45, "unsupported-mdl-version");
+    reject(mdl, 76, 901, "invalid-mdl");
+    reject(mdl, 824, 7, "invalid-material");
+    reject(mdl, 500, 0xffffffffU, "invalid-offset");
+    reject(vvd, 0, 0, "invalid-vvd-signature");
+    reject(vvd, 64, 1, "invalid-fixup");
+    reject(vtx, 16, 0, "checksum-mismatch");
+    reject(vtx, 44, 0, "invalid-vtx");
+    reject(vtx, 44, 2, "invalid-vtx");
+    put_u32(vtx, 20, 2); // global maximum may exceed the local count
+    require(decode().triangles == 1);
+    vtx[149] = 2;
+    require(decode().meshes.front().indices == std::vector<std::uint32_t>({0, 1, 2}));
+    vtx[149] = 3;
+    expect_load_error([&] { (void)decode(); }, "invalid-strip");
+
+    // Relocate the strip, append a fourth index, then test alternating
+    // winding and degenerate connector suppression with a nonzero model base.
+    vtx.insert(vtx.begin() + 131, 2, 0);
+    put_u32(vtx, 81, 4); put_u32(vtx, 93, 60);
+    put_u32(vtx, 133, 4); vtx[151] = 2;
+    vvd.insert(vvd.begin() + 76, 48, 0);
+    put_u32(vvd, 16, 4); put_u32(vvd, 72, 4);
+    put_u32(mdl, 508, 48);
+    const auto strip = decode();
+    require(strip.meshes.front().vertices[1].position[0] == 1.0F);
+    require(strip.meshes.front().indices == std::vector<std::uint32_t>({0, 1, 2, 2, 1, 0}));
+    put_u16(vtx, 131, 2);
+    require(decode().triangles == 1);
+}
+
 void test_negative_model_cases(const std::filesystem::path& dir) {
     const auto mdl_bytes = std::filesystem::path(dir / "mesh2.mdl");
     const auto vvd_bytes = std::filesystem::path(dir / "mesh2.vvd");
@@ -377,9 +458,25 @@ void test_vvd_fixup_cases(const std::filesystem::path& dir) {
     // Fixup records concatenate in table order: LOD0 vertex 0 comes from raw
     // vertex 2, vertices 1..2 from raw vertices 0..1. Uses the 3-vertex tiny
     // model so the model vertex budget stays satisfied.
-    const auto vvd = make_fixup_vvd(checksum, 3,
+    auto vvd = make_fixup_vvd(checksum, 3,
         {{0, 2, 1}, {1, 0, 2}},
         {{{0, 0, 0}}, {{1, 0, 0}}, {{2, 0, 0}}});
+    put_u32(vvd, 12, 2); // the second fixup references LOD 1
+    put_u32(vvd, 20, 2);
+    auto bad_lod = vvd;
+    put_u32(bad_lod, 20, 1);
+    write(dir / "bad_lod.vvd", bad_lod);
+    expect_load_error([&] {
+        (void)libresource::model::load_static_model(dir / "tiny.mdl", dir / "bad_lod.vvd",
+                                                    dir / "tiny.dx90.vtx");
+    }, "invalid-fixup");
+    auto overlap = vvd;
+    put_u32(overlap, 68, 1); // source 1 repeated, source 2 missing
+    write(dir / "overlap.vvd", overlap);
+    expect_load_error([&] {
+        (void)libresource::model::load_static_model(dir / "tiny.mdl", dir / "overlap.vvd",
+                                                    dir / "tiny.dx90.vtx");
+    }, "invalid-fixup");
     const auto path = dir / "fixup.vvd";
     write(path, vvd);
     const auto model = libresource::model::load_static_model(
@@ -803,6 +900,7 @@ int main() {
 
     make_multi_mesh_files(dir);
     test_multi_mesh_decode(dir);
+    test_mdl44(dir);
     test_negative_model_cases(dir);
     test_vvd_fixup_cases(dir);
     test_append_transforms();
