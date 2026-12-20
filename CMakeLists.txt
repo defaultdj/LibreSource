@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(LibreSource VERSION 0.1.0 LANGUAGES CXX)
+project(LibreSource VERSION 0.3.0 LANGUAGES CXX)
 
 option(LIBRESOURCE_BUILD_TESTS "Build LibreSource tests" ON)
 option(LIBRESOURCE_ENABLE_VULKAN "Build the Vulkan device bootstrap when the SDK is available" ON)
@@ -131,7 +131,7 @@ endif()
 
 if(LIBRESOURCE_BUILD_TESTS)
     enable_testing()
-    foreach(test_name IN ITEMS vpk filesystem bsp player pakfile material vtf visibility model)
+    foreach(test_name IN ITEMS vpk filesystem bsp player pakfile material vtf visibility model static_props)
         add_executable(libresource_${test_name}_tests tests/${test_name}_tests.cpp)
         target_link_libraries(libresource_${test_name}_tests PRIVATE libresource_core)
         add_test(NAME libresource_${test_name}_tests COMMAND libresource_${test_name}_tests)
@@ -142,6 +142,17 @@ if(LIBRESOURCE_BUILD_TESTS)
     add_executable(libresource_map_preview_tests tests/map_preview_tests.cpp src/app/map_preview.cpp)
     target_link_libraries(libresource_map_preview_tests PRIVATE libresource_core)
     add_test(NAME libresource_map_preview_tests COMMAND libresource_map_preview_tests)
+    if(LIBRESOURCE_ENABLE_SDL_VIEWER AND TARGET SDL3::SDL3)
+        add_executable(libresource_gui_lifecycle_tests tests/gui_lifecycle_tests.cpp
+            src/app/gui_launcher.cpp src/app/map_preview.cpp)
+        target_compile_definitions(libresource_gui_lifecycle_tests PRIVATE
+            LIBRESOURCE_HAS_SDL3=1 LIBRESOURCE_HAS_SDL3_VIEWER=1)
+        target_link_libraries(libresource_gui_lifecycle_tests PRIVATE libresource_core SDL3::SDL3 Threads::Threads)
+        set(gui_fixture "${CMAKE_CURRENT_BINARY_DIR}/gui-lifecycle-fixture")
+        add_test(NAME libresource_gui_lifecycle_tests COMMAND libresource_gui_lifecycle_tests "${gui_fixture}")
+        set_tests_properties(libresource_gui_lifecycle_tests PROPERTIES TIMEOUT 15
+            ENVIRONMENT "SDL_VIDEO_DRIVER=dummy;SDL_RENDER_DRIVER=software;XDG_CONFIG_HOME=${gui_fixture};APPDATA=${gui_fixture}")
+    endif()
     set(LIBRESOURCE_LAUNCH_FIXTURE "${CMAKE_CURRENT_BINARY_DIR}/launch-menu-fixture")
     file(MAKE_DIRECTORY "${LIBRESOURCE_LAUNCH_FIXTURE}/hl2")
     file(WRITE "${LIBRESOURCE_LAUNCH_FIXTURE}/hl2/gameinfo.txt" "\"GameInfo\" { \"game\" \"Launch Menu Test Game\" }\n")

@@ -282,6 +282,7 @@ int run_sdl_viewer(const std::string& title, const bsp::TriangleMesh& mesh,
     const bool pacing_debug = env_enabled("LIBRESOURCE_DEBUG_PACING");
     const std::uint32_t fps_limit = max_fps_limit();
     SdlWindow window;
+    // Hold our own video reference for standalone bsp-view and nested GUI previews.
     if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) throw_sdl_error("SDL_InitSubSystem(SDL_INIT_VIDEO)");
     window.video_initialized = true;
     if (window_debug) {
@@ -469,11 +470,12 @@ int run_sdl_viewer(const std::string& title, const bsp::TriangleMesh& mesh,
         SDL_Event event{};
         bool saw_resize_event = false;
         while (SDL_PollEvent(&event)) {
-            if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
+            const auto window_id = SDL_GetWindowID(window.handle);
+            if (event.type == SDL_EVENT_QUIT ||
+                (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && event.window.windowID == window_id)) {
                 running = false;
                 continue;
             }
-            const auto window_id = SDL_GetWindowID(window.handle);
             const bool is_window_event = event.type >= SDL_EVENT_WINDOW_FIRST &&
                 event.type <= SDL_EVENT_WINDOW_LAST && event.window.windowID == window_id;
             if (is_window_event) {
@@ -542,7 +544,7 @@ int run_sdl_viewer(const std::string& title, const bsp::TriangleMesh& mesh,
                 }
             }
 
-            if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat && keyboard_focus) {
+            if (event.type == SDL_EVENT_KEY_DOWN && event.key.windowID == window_id && !event.key.repeat && keyboard_focus) {
                 if (event.key.key == SDLK_ESCAPE || event.key.key == SDLK_Q) {
                     running = false;
                 } else if (event.key.key == SDLK_P) {
@@ -659,7 +661,7 @@ int run_sdl_viewer(const std::string& title, const bsp::TriangleMesh& mesh,
                     last_orbit_y = event.motion.y;
                     camera = orbit_camera;
                 }
-            } else if (event.type == SDL_EVENT_MOUSE_WHEEL && !player_mode) {
+            } else if (event.type == SDL_EVENT_MOUSE_WHEEL && event.wheel.windowID == window_id && !player_mode) {
                 orbit_camera.zoom = std::clamp(orbit_camera.zoom * std::exp(event.wheel.y * 0.12F), 0.1F, 12.0F);
                 camera = orbit_camera;
             }

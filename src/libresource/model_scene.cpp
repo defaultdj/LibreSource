@@ -9,6 +9,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <future>
 #include <iostream>
@@ -20,6 +21,7 @@
 #include <optional>
 #include <set>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -339,9 +341,13 @@ std::vector<PlacedModel> load_static_prop_models(
     for (const auto& prop : static_props) {
         if ((requests.size() & 0xFFU) == 0 && cancellation.stop_requested())
             throw std::runtime_error("static-prop model loading cancelled");
-        auto key = prop.model_path + "#skin=" + std::to_string(prop.skin);
+        // Normalize separators before deduplication so the same asset requested
+        // with either separator style maps onto one request.
+        std::string normalized = prop.model_path;
+        std::replace(normalized.begin(), normalized.end(), '\\', '/');
+        auto key = normalized + "#skin=" + std::to_string(prop.skin);
         if (request_indices.emplace(key, requests.size()).second)
-            requests.push_back({prop.model_path, prop.skin});
+            requests.push_back({std::move(normalized), prop.skin});
     }
     if (stats) {
         stats->instances_found = static_props.size();
@@ -349,9 +355,14 @@ std::vector<PlacedModel> load_static_prop_models(
     }
     std::cerr << "[Models] Static prop instances found: " << static_props.size() << '\n'
               << "[Models] Unique model/skin requests: " << requests.size() << '\n';
+    const bool verbose = [] {
+        const char* value = std::getenv("LIBRESOURCE_DEBUG_MODELS");
+        return value != nullptr && std::string_view(value) == "1";
+    }();
 
     std::vector<std::shared_ptr<const StaticModel>> loaded_models(requests.size());
     std::vector<std::string> load_errors(requests.size());
+    std::vector<std::string> loaded_notes(requests.size());
     std::atomic<std::size_t> next_request{};
     std::exception_ptr worker_exception;
     std::mutex exception_mutex;
@@ -362,25 +373,80 @@ std::vector<PlacedModel> load_static_prop_models(
             if (index >= requests.size()) return;
             const auto& request = requests[index];
             try {
-                const std::filesystem::path model_file(request.path);
-                std::string extension = model_file.extension().string();
-                std::transform(extension.begin(), extension.end(), extension.begin(),
-                               [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-                if (extension != ".mdl") throw std::runtime_error("static-prop model path does not end in .mdl");
-                if (request.skin < 0) throw std::runtime_error("static-prop has a negative skin family");
-                const auto stem = model_file.parent_path() / model_file.stem();
-                auto vvd_path = stem; vvd_path += ".vvd";
-                auto vtx_path = stem; vtx_path += ".dx90.vtx";
-                const auto mdl_bytes = game_files.read(request.path);
-                const auto vvd_bytes = game_files.read(vvd_path.generic_string());
-                const auto vtx_bytes = game_files.read(vtx_path.generic_string());
-                if (!mdl_bytes || !vvd_bytes || !vtx_bytes)
-                    throw std::runtime_error("one or more MDL/VVD/VTX assets are missing from mounted game files");
-                loaded_models[index] = std::make_shared<const StaticModel>(
-                    load_static_model(*mdl_bytes, *vvd_bytes, *vtx_bytes,
-                                      static_cast<std::uint32_t>(request.skin)));
+                if (request.skin < 0)
+                    throw LoadError("invalid-skin", "static-prop has a negative skin family");
+                const auto lower_ascii_of = [](std::string value) {
+                    std::transform(value.begin(), value.end(), value.begin(),
+                                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+                    return value;
+                };
+                std::string mdl_path = request.path;
+                const auto lower_path = lower_ascii_of(mdl_path);
+                if (lower_path.ends_with(".mdl.mdl"))
+                    throw LoadError("invalid-model-path",
+                                    "static-prop model path has a repeated .mdl extension: " + request.path);
+                const std::string extension = std::filesystem::path(mdl_path).extension().string();
+                if (extension.empty()) {
+                    // A dictionary entry without a suffix names the .mdl asset.
+                    mdl_path += ".mdl";
+                } else if (!lower_path.ends_with(".mdl")) {
+                    throw LoadError("invalid-model-path",
+                                    "static-prop model path does not end in .mdl: " + request.path);
+                }
+                const auto read_first = [&](const std::vector<std::string>& candidates,
+                                            const char* missing_category, const char* label,
+                                            std::size_t* matched_index) {
+                    std::string tried;
+                    for (std::size_t candidate = 0; candidate < candidates.size(); ++candidate) {
+                        if (!tried.empty()) tried += ", ";
+                        tried += candidates[candidate];
+                        if (auto bytes = game_files.read(candidates[candidate])) {
+                            *matched_index = candidate;
+                            return bytes;
+                        }
+                    }
+                    throw LoadError(missing_category,
+                                    std::string(label) + " is missing (tried: " + tried + ")");
+                };
+                // Some dictionaries omit the leading "models/" prefix; retry
+                // with it instead of manufacturing other paths.
+                std::vector<std::string> mdl_candidates{mdl_path};
+                if (lower_ascii_of(mdl_path).rfind("models/", 0) != 0)
+                    mdl_candidates.push_back("models/" + mdl_path);
+                std::size_t mdl_candidate = 0;
+                const auto mdl_bytes = read_first(mdl_candidates, "missing-mdl", "MDL", &mdl_candidate);
+                const std::filesystem::path resolved_model(mdl_candidates[mdl_candidate]);
+                const auto stem = resolved_model.parent_path() / resolved_model.stem();
+                const auto stem_string = stem.generic_string();
+                std::vector<std::string> vvd_candidates{stem_string + ".vvd"};
+                std::size_t vvd_candidate = 0;
+                const auto vvd_bytes = read_first(vvd_candidates, "missing-vvd", "VVD", &vvd_candidate);
+                // VTX companion naming varies by toolchain; try the common
+                // suffixes before failing.
+                std::vector<std::string> vtx_candidates;
+                vtx_candidates.reserve(5);
+                for (const char* suffix : {".dx90.vtx", ".dx80.vtx", ".dx70.vtx", ".sw.vtx", ".vtx"})
+                    vtx_candidates.emplace_back(stem_string + suffix);
+                std::size_t vtx_candidate = 0;
+                const auto vtx_bytes = read_first(vtx_candidates, "missing-vtx", "VTX", &vtx_candidate);
+                auto model = load_static_model(*mdl_bytes, *vvd_bytes, *vtx_bytes,
+                                               static_cast<std::uint32_t>(request.skin));
+                for (auto& mesh : model.meshes) {
+                    if (mesh.alternate_vmt_paths.empty() || game_files.read(mesh.material_vmt_path)) continue;
+                    for (const auto& path : mesh.alternate_vmt_paths) {
+                        if (game_files.read(path)) {
+                            mesh.material_vmt_path = path;
+                            break;
+                        }
+                    }
+                }
+                loaded_models[index] = std::make_shared<const StaticModel>(std::move(model));
+                loaded_notes[index] = "via " + mdl_candidates[mdl_candidate] + ", " +
+                    vvd_candidates[vvd_candidate] + ", " + vtx_candidates[vtx_candidate];
+            } catch (const LoadError& error) {
+                load_errors[index] = "[" + error.category() + "] " + error.what();
             } catch (const std::exception& error) {
-                load_errors[index] = error.what();
+                load_errors[index] = std::string("[error] ") + error.what();
             } catch (...) {
                 std::lock_guard lock(exception_mutex);
                 if (!worker_exception) worker_exception = std::current_exception();
@@ -410,17 +476,33 @@ std::vector<PlacedModel> load_static_prop_models(
     std::size_t failed_unique = 0;
     std::size_t reported_errors = 0;
     for (std::size_t i = 0; i < requests.size(); ++i) {
-        if (loaded_models[i]) ++loaded_unique;
+        if (loaded_models[i]) {
+            ++loaded_unique;
+            const auto& model = *loaded_models[i];
+            if (requests[i].skin > 0 && static_cast<std::uint32_t>(requests[i].skin) >= model.skin_family_count)
+                std::cerr << "[Models] " << requests[i].path << " requested skin " << requests[i].skin
+                          << " outside " << model.skin_family_count << " families, using family 0\n";
+            if (verbose) {
+                std::size_t vertices = 0;
+                for (const auto& mesh : model.meshes) vertices += mesh.vertices.size();
+                std::cerr << "[Models] Geometry " << requests[i].path << " meshes=" << model.meshes.size()
+                          << " vertices=" << vertices << " triangles=" << model.triangles << '\n';
+            }
+            if (verbose)
+                std::cerr << "[Models] Loaded " << requests[i].path << " (skin " << requests[i].skin
+                          << "): " << loaded_notes[i] << '\n';
+        }
         if (load_errors[i].empty()) continue;
         ++failed_unique;
-        if (reported_errors < 5) {
-            std::cerr << "[Models] Failed " << requests[i].path << " (skin " << requests[i].skin << "): "
-                      << load_errors[i] << '\n';
+        if (verbose || reported_errors < 5) {
+            std::cerr << "[Models] Failed " << requests[i].path << " (skin " << requests[i].skin
+                      << "): " << load_errors[i] << '\n';
             ++reported_errors;
         }
     }
     if (failed_unique > reported_errors)
-        std::cerr << "[Models] Additional unique failures suppressed: " << (failed_unique - reported_errors) << '\n';
+        std::cerr << "[Models] Additional unique failures suppressed (set LIBRESOURCE_DEBUG_MODELS=1 for all): "
+                  << (failed_unique - reported_errors) << '\n';
     if (stats) {
         stats->unique_models_loaded = loaded_unique;
         stats->unique_models_failed = failed_unique;
@@ -433,14 +515,20 @@ std::vector<PlacedModel> load_static_prop_models(
     for (const auto& prop : static_props) {
         if ((placed_models.size() & 0xFFU) == 0 && cancellation.stop_requested())
             throw std::runtime_error("static-prop placement cancelled");
-        const auto model_key = prop.model_path + "#skin=" + std::to_string(prop.skin);
+        std::string normalized = prop.model_path;
+        std::replace(normalized.begin(), normalized.end(), '\\', '/');
+        const auto model_key = normalized + "#skin=" + std::to_string(prop.skin);
         const auto found = request_indices.find(model_key);
         if (found == request_indices.end() || !loaded_models[found->second]) continue;
-        placed_models.push_back({std::filesystem::path(prop.model_path).stem().string(),
+        placed_models.push_back({std::filesystem::path(normalized).stem().string(),
                                  prop.origin, prop.angles, loaded_models[found->second]});
     }
-    if (stats) stats->placed_instances = placed_models.size();
-    std::cerr << "[Models] Placed instances: " << placed_models.size() << '\n';
+    if (stats) {
+        stats->placed_instances = placed_models.size();
+        stats->skipped_instances = static_props.size() - placed_models.size();
+    }
+    std::cerr << "[Models] Placed instances: " << placed_models.size() << '\n'
+              << "[Models] Skipped instances: " << (static_props.size() - placed_models.size()) << '\n';
     return placed_models;
 }
 
@@ -732,12 +820,12 @@ SceneMaterialTextures load_scene_material_texture_sets(
         if (material.secondary) ++secondary_texture_count;
         if (material.textured_detail) textured_details.push_back(std::move(*material.textured_detail));
         for (const auto& warning : material.warnings)
-            std::cerr << "warning: " << warning << '\n';
+            std::cerr << "[ModelMaterials] warning: " << warning << '\n';
         images.push_back(std::move(material.base));
         result.secondary.push_back(std::move(material.secondary));
     }
     if (progress) progress(scene.materials.size(), scene.materials.size());
-    std::cerr << "info: decoded " << textured_count << '/' << scene.materials.size()
+    std::cerr << "[ModelMaterials] decoded " << textured_count << '/' << scene.materials.size()
               << " VMT diffuse textures (material slots, not surface coverage); " << untextured_count << " materials have none"
               << " (white/vertex-light fallback), " << decode_fallback_count
               << " used magenta fallback; " << secondary_texture_count
@@ -748,12 +836,12 @@ SceneMaterialTextures load_scene_material_texture_sets(
                      [](const auto& lhs, const auto& rhs) { return lhs.first > rhs.first; });
     constexpr std::size_t max_texture_details = 12;
     for (std::size_t i = 0; i < std::min(textured_details.size(), max_texture_details); ++i)
-        std::cerr << "info: textured material: " << textured_details[i].second << '\n';
+        std::cerr << "[ModelMaterials] textured material: " << textured_details[i].second << '\n';
     constexpr std::size_t max_untextured_details = 12;
     for (std::size_t i = 0; i < std::min(untextured_details.size(), max_untextured_details); ++i)
-        std::cerr << "info: untextured material: " << untextured_details[i] << '\n';
+        std::cerr << "[ModelMaterials] untextured material: " << untextured_details[i] << '\n';
     if (untextured_details.size() > max_untextured_details)
-        std::cerr << "info: ... and " << untextured_details.size() - max_untextured_details
+        std::cerr << "[ModelMaterials] ... and " << untextured_details.size() - max_untextured_details
                   << " more untextured materials\n";
     return result;
 }

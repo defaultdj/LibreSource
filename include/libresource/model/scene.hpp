@@ -33,11 +33,19 @@ struct StaticPropLoadStats {
     std::size_t unique_models_loaded{};
     std::size_t unique_models_failed{};
     std::size_t placed_instances{};
+    // instances_found - placed_instances: instances skipped because their
+    // model/skin request failed to decode or was cancelled.
+    std::size_t skipped_instances{};
 };
 
 // Loads unique static-prop model/skin pairs concurrently (up to four workers) through
 // mounted loose files/VPKs/BSP pakfiles, then returns placements in source order.
-// A requested cancellation stops dispatching further model requests.
+// Model paths are separator-normalized; a missing .mdl suffix is appended, a
+// missing leading "models/" prefix is retried, and VTX companions are probed
+// (.dx90/.dx80/.dx70/.sw/plain). Failures are reported per unique request with
+// a categorized [Models] diagnostic (see model::LoadError). Per-resource verbose
+// logging is enabled with LIBRESOURCE_DEBUG_MODELS=1. A requested cancellation
+// stops dispatching further model requests.
 [[nodiscard]] std::vector<PlacedModel> load_static_prop_models(
     filesystem::GameFileSystem& game_files, const std::vector<bsp::StaticPropInstance>& static_props,
     std::stop_token cancellation = {}, StaticPropLoadStats* stats = nullptr);

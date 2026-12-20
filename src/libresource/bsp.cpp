@@ -676,99 +676,281 @@ std::vector<MaterialReference> Map::materials() const {
     return result;
 }
 
-std::vector<StaticPropInstance> Map::static_props(std::optional<std::uint32_t> visibility_cluster) const {
-    const auto directory = lump_bytes(35);
-    if (directory.empty()) return {};
-    const auto read_u16 = [](std::span<const std::uint8_t> bytes, std::size_t offset, const char* context) {
-        if (offset > bytes.size() || bytes.size() - offset < 2) throw std::runtime_error(std::string("truncated ") + context);
-        return static_cast<std::uint16_t>(bytes[offset] | (static_cast<std::uint16_t>(bytes[offset + 1]) << 8U));
+const char* static_prop_status_name(StaticPropStatus status) noexcept {
+    switch (status) {
+    case StaticPropStatus::parsed: return "parsed";
+    case StaticPropStatus::no_game_lump: return "no_game_lump";
+    case StaticPropStatus::no_static_props_entry: return "no_static_props_entry";
+    case StaticPropStatus::empty_static_props: return "empty_static_props";
+    case StaticPropStatus::unsupported_version: return "unsupported_version";
+    case StaticPropStatus::unsupported_compression: return "unsupported_compression";
+    case StaticPropStatus::unsupported_record_layout: return "unsupported_record_layout";
+    case StaticPropStatus::invalid_directory: return "invalid_directory";
+    case StaticPropStatus::invalid_dictionary: return "invalid_dictionary";
+    case StaticPropStatus::invalid_leaf_data: return "invalid_leaf_data";
+    case StaticPropStatus::invalid_records: return "invalid_records";
+    case StaticPropStatus::invalid_model_references: return "invalid_model_references";
+    case StaticPropStatus::decode_failure: break;
+    }
+    return "decode_failure";
+}
+
+namespace {
+std::string hex_value(std::uint64_t value, int nibble_width) {
+    static constexpr char kDigits[] = "0123456789abcdef";
+    std::string text = "0x";
+    for (int nibble = nibble_width - 1; nibble >= 0; --nibble)
+        text.push_back(kDigits[(value >> (nibble * 4)) & 0xFU]);
+    return text;
+}
+
+// Game-lump IDs are stored as little-endian integers whose value equals the
+// conventional multi-character fourCC, e.g. GCC/MSVC 'sprp' == 0x73707270
+// (physical file bytes 70 72 70 73).
+std::string game_lump_logical_id(std::uint32_t numeric_id) {
+    std::string id;
+    for (unsigned shift : {24U, 16U, 8U, 0U}) {
+        const auto ch = static_cast<char>((numeric_id >> shift) & 0xFFU);
+        id.push_back(std::isprint(static_cast<unsigned char>(ch)) ? ch : '.');
+    }
+    return id;
+}
+
+// Thrown for structural static-prop failures; the inspection status and message
+// are recorded before the exception leaves the parser.
+struct StaticPropParseError : std::runtime_error {
+    StaticPropStatus status;
+    StaticPropParseError(StaticPropStatus status_in, const std::string& message)
+        : std::runtime_error(message), status(status_in) {}
+};
+} // namespace
+
+std::string StaticPropInspection::describe() const {
+    std::ostringstream out;
+    out << "[BSP] Game lump entries: " << game_lump_entry_count << '\n';
+    for (const auto& entry : game_lump_entries) {
+        out << "[GameLump] id=" << entry.logical_id
+            << " numeric=" << hex_value(entry.numeric_id, 8)
+            << " flags=" << hex_value(entry.flags, 4)
+            << " version=" << entry.version
+            << " offset=" << entry.file_offset
+            << " length=" << entry.file_length;
+        if (!entry.offset_in_bounds) out << " [offset out of file bounds]";
+        out << '\n';
+    }
+    out << "[StaticProps] Status: " << static_prop_status_name(status) << '\n';
+    if (!message.empty()) out << "[StaticProps] Detail: " << message << '\n';
+    if (static_props_entry_found) {
+        out << "[StaticProps] Flags: " << hex_value(static_props_flags, 4) << '\n'
+            << "[StaticProps] Version: " << static_props_version << '\n'
+            << "[StaticProps] Record stride: " << record_stride << '\n'
+            << "[StaticProps] Dictionary entries: " << dictionary_entries << '\n'
+            << "[StaticProps] Leaf references: " << leaf_references << '\n'
+            << "[StaticProps] Declared instances: " << declared_instances << '\n'
+            << "[StaticProps] Parsed instances: " << parsed_instances << '\n'
+            << "[StaticProps] Rejected instances: " << rejected_instances << '\n';
+    }
+    return out.str();
+}
+
+std::vector<StaticPropInstance> Map::static_props(std::optional<std::uint32_t> visibility_cluster,
+                                                  StaticPropInspection* inspection) const {
+    StaticPropInspection scratch;
+    StaticPropInspection& info = inspection ? *inspection : scratch;
+    info = StaticPropInspection{};
+    bool status_recorded = false;
+    const auto fail = [&](StaticPropStatus status, const std::string& message) {
+        info.status = status;
+        info.message = message;
+        status_recorded = true;
+        return StaticPropParseError(status, message);
     };
-    const auto read_u32 = [](std::span<const std::uint8_t> bytes, std::size_t offset, const char* context) {
-        if (offset > bytes.size() || bytes.size() - offset < 4) throw std::runtime_error(std::string("truncated ") + context);
-        return static_cast<std::uint32_t>(bytes[offset]) |
-            (static_cast<std::uint32_t>(bytes[offset + 1]) << 8U) |
-            (static_cast<std::uint32_t>(bytes[offset + 2]) << 16U) |
-            (static_cast<std::uint32_t>(bytes[offset + 3]) << 24U);
-    };
-    const auto read_float = [&](std::span<const std::uint8_t> bytes, std::size_t offset, const char* context) {
-        const auto bits = read_u32(bytes, offset, context);
-        const auto value = std::bit_cast<float>(bits);
-        if (!std::isfinite(value)) throw std::runtime_error(std::string("non-finite value in ") + context);
-        return value;
-    };
-    if (directory.size() < 4) throw std::runtime_error("truncated BSP game-lump directory");
-    const auto game_lump_count = read_u32(directory, 0, "BSP game-lump count");
-    if (game_lump_count > (directory.size() - 4) / 16) throw std::runtime_error("BSP game-lump directory exceeds its lump bounds");
-    constexpr std::uint32_t kStaticPropsId = static_cast<std::uint32_t>('s') |
-        (static_cast<std::uint32_t>('p') << 8U) | (static_cast<std::uint32_t>('r') << 16U) | (static_cast<std::uint32_t>('p') << 24U);
     std::vector<StaticPropInstance> result;
-    for (std::uint32_t lump_index = 0; lump_index < game_lump_count; ++lump_index) {
-        const auto entry = 4 + static_cast<std::size_t>(lump_index) * 16;
-        const auto id = read_u32(directory, entry, "BSP game-lump entry");
-        const auto flags = read_u16(directory, entry + 4, "BSP game-lump entry");
-        const auto version = read_u16(directory, entry + 6, "BSP game-lump entry");
-        const auto file_offset = read_u32(directory, entry + 8, "BSP game-lump entry");
-        const auto file_length = read_u32(directory, entry + 12, "BSP game-lump entry");
-        if (static_cast<std::uint64_t>(file_offset) + file_length > file_bytes_.size())
-            throw std::runtime_error("BSP game-lump payload exceeds file bounds");
-        if (id != kStaticPropsId) continue;
-        if (flags != 0) throw std::runtime_error("compressed or flagged static-prop game lump is unsupported");
-        const auto data = std::span<const std::uint8_t>(file_bytes_).subspan(file_offset, file_length);
-        const auto record_size = version == 4 ? 56U : version == 5 ? 60U : version == 6 ? 64U : version == 10 ? 72U : 0U;
-        if (record_size == 0) throw std::runtime_error("unsupported static-prop game-lump version " + std::to_string(version));
+    try {
+        const auto directory = lump_bytes(35);
+        if (directory.empty()) {
+            info.status = StaticPropStatus::no_game_lump;
+            info.message = "BSP contains no Game Lump";
+            status_recorded = true;
+            return {};
+        }
+        info.game_lump_present = true;
+        const auto read_u16 = [](std::span<const std::uint8_t> bytes, std::size_t offset, const char* context) {
+            if (offset > bytes.size() || bytes.size() - offset < 2) throw std::runtime_error(std::string("truncated ") + context);
+            return static_cast<std::uint16_t>(bytes[offset] | (static_cast<std::uint16_t>(bytes[offset + 1]) << 8U));
+        };
+        const auto read_u32 = [](std::span<const std::uint8_t> bytes, std::size_t offset, const char* context) {
+            if (offset > bytes.size() || bytes.size() - offset < 4) throw std::runtime_error(std::string("truncated ") + context);
+            return static_cast<std::uint32_t>(bytes[offset]) |
+                (static_cast<std::uint32_t>(bytes[offset + 1]) << 8U) |
+                (static_cast<std::uint32_t>(bytes[offset + 2]) << 16U) |
+                (static_cast<std::uint32_t>(bytes[offset + 3]) << 24U);
+        };
+        const auto read_float = [](std::span<const std::uint8_t> bytes, std::size_t offset, const char* context) {
+            if (offset > bytes.size() || bytes.size() - offset < 4) throw std::runtime_error(std::string("truncated ") + context);
+            const auto bits = static_cast<std::uint32_t>(bytes[offset]) |
+                (static_cast<std::uint32_t>(bytes[offset + 1]) << 8U) |
+                (static_cast<std::uint32_t>(bytes[offset + 2]) << 16U) |
+                (static_cast<std::uint32_t>(bytes[offset + 3]) << 24U);
+            return std::bit_cast<float>(bits);
+        };
+        // 'sprp' as the conventional multi-character fourCC value.
+        constexpr std::uint32_t kStaticPropsId =
+            (static_cast<std::uint32_t>('s') << 24U) | (static_cast<std::uint32_t>('p') << 16U) |
+            (static_cast<std::uint32_t>('r') << 8U) | static_cast<std::uint32_t>('p');
+        if (directory.size() < 4)
+            throw fail(StaticPropStatus::invalid_directory, "truncated BSP game-lump directory");
+        const auto game_lump_count = read_u32(directory, 0, "BSP game-lump count");
+        if (game_lump_count > (directory.size() - 4) / 16)
+            throw fail(StaticPropStatus::invalid_directory, "BSP game-lump directory exceeds its lump bounds");
+        info.game_lump_entry_count = game_lump_count;
+        std::optional<std::size_t> sprp_entry_index;
+        for (std::uint32_t lump_index = 0; lump_index < game_lump_count; ++lump_index) {
+            const auto entry = 4 + static_cast<std::size_t>(lump_index) * 16;
+            const auto id = read_u32(directory, entry, "BSP game-lump entry");
+            GameLumpEntryInfo entry_info;
+            entry_info.logical_id = game_lump_logical_id(id);
+            entry_info.numeric_id = id;
+            entry_info.flags = read_u16(directory, entry + 4, "BSP game-lump entry");
+            entry_info.version = read_u16(directory, entry + 6, "BSP game-lump entry");
+            entry_info.file_offset = read_u32(directory, entry + 8, "BSP game-lump entry");
+            entry_info.file_length = read_u32(directory, entry + 12, "BSP game-lump entry");
+            entry_info.offset_in_bounds =
+                static_cast<std::uint64_t>(entry_info.file_offset) + entry_info.file_length <= file_bytes_.size();
+            info.game_lump_entries.push_back(entry_info);
+            if (id == kStaticPropsId && !sprp_entry_index) sprp_entry_index = info.game_lump_entries.size() - 1;
+        }
+        if (!sprp_entry_index) {
+            info.status = StaticPropStatus::no_static_props_entry;
+            info.message = "Game Lump contains no sprp static-prop entry (" +
+                std::to_string(game_lump_count) + " entr" + (game_lump_count == 1 ? "y" : "ies") + " found)";
+            status_recorded = true;
+            return {};
+        }
+        const auto& sprp = info.game_lump_entries[*sprp_entry_index];
+        info.static_props_entry_found = true;
+        info.static_props_flags = sprp.flags;
+        info.static_props_version = sprp.version;
+        if (sprp.flags != 0)
+            throw fail(StaticPropStatus::unsupported_compression,
+                       "compressed or flagged static-prop game lump is unsupported (flags=" +
+                           hex_value(sprp.flags, 4) + ")");
+        if (!sprp.offset_in_bounds)
+            throw fail(StaticPropStatus::invalid_directory,
+                       "static-prop payload (offset " + std::to_string(sprp.file_offset) + ", length " +
+                           std::to_string(sprp.file_length) + ") exceeds file bounds");
+        const auto data = std::span<const std::uint8_t>(file_bytes_).subspan(sprp.file_offset, sprp.file_length);
+        std::uint32_t record_size = 0;
+        switch (sprp.version) {
+        case 4: record_size = 56; break;
+        case 5: record_size = 60; break;
+        case 6: record_size = 64; break;
+        case 10: record_size = 72; break;
+        default: break;
+        }
+        if (record_size == 0)
+            throw fail(StaticPropStatus::unsupported_version,
+                       "unsupported static-prop game-lump version " + std::to_string(sprp.version) +
+                           " (supported: 4, 5, 6, 10)");
+        info.record_stride = record_size;
         std::size_t cursor = 0;
-        const auto read_count = [&](const char* name) {
+        const auto read_count = [&](const char* name, StaticPropStatus status) {
+            if (cursor > data.size() || data.size() - cursor < 4)
+                throw fail(status, std::string("truncated static-prop count in ") + name);
             const auto value = static_cast<std::int32_t>(read_u32(data, cursor, name));
             cursor += 4;
-            if (value < 0 || value > 1'000'000) throw std::runtime_error(std::string("invalid count in ") + name);
+            if (value < 0 || value > 1'000'000)
+                throw fail(status, std::string("invalid count in ") + name);
             return static_cast<std::uint32_t>(value);
         };
-        const auto dictionary_count = read_count("static-prop model dictionary");
-        if (dictionary_count > (data.size() - cursor) / 128) throw std::runtime_error("static-prop model dictionary exceeds lump bounds");
+        const auto dictionary_count =
+            read_count("static-prop model dictionary", StaticPropStatus::invalid_dictionary);
+        if (dictionary_count > (data.size() - cursor) / 128)
+            throw fail(StaticPropStatus::invalid_dictionary, "static-prop model dictionary exceeds lump bounds");
         std::vector<std::string> model_names;
         model_names.reserve(dictionary_count);
         for (std::uint32_t i = 0; i < dictionary_count; ++i) {
             const auto* name = data.data() + cursor;
             const auto* terminator = std::find(name, name + 128, 0);
-            if (terminator == name + 128) throw std::runtime_error("unterminated model path in static-prop dictionary");
+            if (terminator == name + 128)
+                throw fail(StaticPropStatus::invalid_dictionary,
+                           "unterminated model path in static-prop dictionary entry " + std::to_string(i));
             std::string path(reinterpret_cast<const char*>(name), static_cast<std::size_t>(terminator - name));
             std::replace(path.begin(), path.end(), '\\', '/');
             model_names.push_back(std::move(path));
             cursor += 128;
         }
-        const auto leaf_count = read_count("static-prop leaf list");
-        if (leaf_count > (data.size() - cursor) / 2) throw std::runtime_error("static-prop leaf list exceeds lump bounds");
+        info.dictionary_entries = dictionary_count;
+        const auto leaf_count = read_count("static-prop leaf list", StaticPropStatus::invalid_leaf_data);
+        if (leaf_count > (data.size() - cursor) / 2)
+            throw fail(StaticPropStatus::invalid_leaf_data, "static-prop leaf list exceeds lump bounds");
         const auto leaf_list_offset = cursor;
         cursor += static_cast<std::size_t>(leaf_count) * 2;
+        info.leaf_references = leaf_count;
         std::vector<std::uint8_t> visible_clusters;
         std::span<const std::uint8_t> bsp_leaves;
         if (visibility_cluster) {
             const auto visibility = Visibility::parse(lump_bytes(4));
             if (*visibility_cluster >= visibility.cluster_count())
-                throw std::runtime_error("visibility cluster index is outside the BSP visibility table");
+                throw fail(StaticPropStatus::decode_failure,
+                           "visibility cluster index is outside the BSP visibility table");
             visible_clusters.assign(visibility.cluster_count(), 0);
             for (const auto visible : visibility.visible_clusters(*visibility_cluster)) visible_clusters[visible] = 1;
             bsp_leaves = lump_bytes(10);
-            if (bsp_leaves.size() % 32 != 0) throw std::runtime_error("malformed BSP leaf lump while filtering static props");
+            if (bsp_leaves.size() % 32 != 0)
+                throw fail(StaticPropStatus::decode_failure, "malformed BSP leaf lump while filtering static props");
         }
-        const auto prop_count = read_count("static-prop instance list");
-        if (static_cast<std::uint64_t>(prop_count) * record_size > data.size() - cursor)
-            throw std::runtime_error("static-prop records exceed lump bounds");
+        const auto prop_count = read_count("static-prop instance list", StaticPropStatus::invalid_records);
+        info.declared_instances = prop_count;
+        const auto remaining = data.size() - cursor;
+        const auto expected_bytes = static_cast<std::uint64_t>(prop_count) * record_size;
+        if (expected_bytes > remaining)
+            throw fail(StaticPropStatus::invalid_records,
+                       "static-prop records exceed lump bounds (declared " + std::to_string(prop_count) +
+                           " x " + std::to_string(record_size) + " bytes, only " +
+                           std::to_string(remaining) + " bytes remain)");
+        if (expected_bytes < remaining)
+            throw fail(StaticPropStatus::unsupported_record_layout,
+                       "static-prop payload exceeds declared " + std::to_string(prop_count) +
+                           " x " + std::to_string(record_size) + " bytes (" +
+                           std::to_string(remaining - expected_bytes) + " trailing bytes)");
         result.reserve(result.size() + prop_count);
+        std::uint32_t parsed_instances = 0;
+        std::uint32_t rejected_instances = 0;
+        std::uint32_t rejected_model = 0;
+        std::uint32_t rejected_leaf = 0;
+        std::uint32_t rejected_transform = 0;
+        std::string first_rejection;
         for (std::uint32_t prop_index = 0; prop_index < prop_count; ++prop_index) {
-            const auto model_index = read_u16(data, cursor + 24, "static-prop model index");
-            const auto first_leaf = read_u16(data, cursor + 26, "static-prop first leaf");
-            const auto prop_leaf_count = read_u16(data, cursor + 28, "static-prop leaf count");
-            if (model_index >= model_names.size()) throw std::runtime_error("static-prop model index exceeds model dictionary");
-            if (static_cast<std::uint32_t>(first_leaf) + prop_leaf_count > leaf_count)
-                throw std::runtime_error("static-prop leaf range exceeds its leaf list");
+            const auto record = cursor;
+            const auto model_index = read_u16(data, record + 24, "static-prop model index");
+            const auto first_leaf = read_u16(data, record + 26, "static-prop first leaf");
+            const auto prop_leaf_count = read_u16(data, record + 28, "static-prop leaf count");
+            bool rejected = false;
+            if (model_index >= model_names.size()) {
+                ++rejected_model;
+                rejected = true;
+                if (first_rejection.empty())
+                    first_rejection = "record " + std::to_string(prop_index) + " references dictionary index " +
+                        std::to_string(model_index) + " but the dictionary holds " +
+                        std::to_string(model_names.size()) + " entries";
+            } else if (static_cast<std::uint32_t>(first_leaf) + prop_leaf_count > leaf_count) {
+                ++rejected_leaf;
+                rejected = true;
+                if (first_rejection.empty())
+                    first_rejection = "record " + std::to_string(prop_index) + " leaf range [" +
+                        std::to_string(first_leaf) + ", " +
+                        std::to_string(static_cast<std::uint32_t>(first_leaf) + prop_leaf_count) +
+                        ") exceeds the leaf list of " + std::to_string(leaf_count);
+            }
             bool prop_visible = !visibility_cluster || prop_leaf_count == 0;
-            if (visibility_cluster && prop_leaf_count != 0) {
+            if (!rejected && visibility_cluster && prop_leaf_count != 0) {
                 for (std::uint32_t local_leaf = 0; local_leaf < prop_leaf_count; ++local_leaf) {
                     const auto bsp_leaf = read_u16(data, leaf_list_offset + static_cast<std::size_t>(first_leaf + local_leaf) * 2,
                                                    "static-prop BSP leaf index");
                     if (static_cast<std::size_t>(bsp_leaf) * 32 + 6 > bsp_leaves.size())
-                        throw std::runtime_error("static prop references a BSP leaf outside the leaf lump");
+                        throw fail(StaticPropStatus::decode_failure,
+                                   "static prop references a BSP leaf outside the leaf lump");
                     const auto cluster = std::bit_cast<std::int16_t>(read_u16(bsp_leaves, static_cast<std::size_t>(bsp_leaf) * 32 + 4,
                                                                               "static-prop leaf cluster"));
                     if (cluster >= 0 && static_cast<std::size_t>(cluster) < visible_clusters.size() && visible_clusters[static_cast<std::size_t>(cluster)] != 0) {
@@ -778,15 +960,73 @@ std::vector<StaticPropInstance> Map::static_props(std::optional<std::uint32_t> v
                 }
             }
             StaticPropInstance prop;
-            prop.model_path = model_names[model_index];
-            for (std::size_t axis = 0; axis < 3; ++axis) prop.origin[axis] = read_float(data, cursor + axis * 4, "static-prop origin");
-            for (std::size_t axis = 0; axis < 3; ++axis) prop.angles[axis] = read_float(data, cursor + 12 + axis * 4, "static-prop angles");
-            prop.skin = static_cast<std::int32_t>(read_u32(data, cursor + 32, "static-prop skin"));
-            if (prop_visible) result.push_back(std::move(prop));
+            bool finite = true;
+            for (std::size_t axis = 0; axis < 3; ++axis) {
+                prop.origin[axis] = read_float(data, record + axis * 4, "static-prop origin");
+                finite = finite && std::isfinite(prop.origin[axis]);
+            }
+            for (std::size_t axis = 0; axis < 3; ++axis) {
+                prop.angles[axis] = read_float(data, record + 12 + axis * 4, "static-prop angles");
+                finite = finite && std::isfinite(prop.angles[axis]);
+            }
+            if (!finite) {
+                ++rejected_transform;
+                rejected = true;
+                if (first_rejection.empty())
+                    first_rejection = "record " + std::to_string(prop_index) + " has a non-finite origin or angles";
+            }
+            if (!rejected) {
+                prop.skin = static_cast<std::int32_t>(read_u32(data, record + 32, "static-prop skin"));
+                prop.model_path = model_names[model_index];
+                ++parsed_instances;
+                if (prop_visible) result.push_back(std::move(prop));
+            } else {
+                ++rejected_instances;
+            }
             cursor += record_size;
         }
+        info.parsed_instances = parsed_instances;
+        info.rejected_instances = rejected_instances;
+        if (prop_count == 0) {
+            info.status = StaticPropStatus::empty_static_props;
+            info.message = "sprp declares zero static-prop records";
+            status_recorded = true;
+            return {};
+        }
+        if (rejected_instances == prop_count) {
+            StaticPropStatus overall = StaticPropStatus::invalid_records;
+            if (rejected_model >= rejected_leaf && rejected_model >= rejected_transform)
+                overall = StaticPropStatus::invalid_model_references;
+            else if (rejected_leaf >= rejected_transform)
+                overall = StaticPropStatus::invalid_leaf_data;
+            throw fail(overall, "all " + std::to_string(prop_count) + " static-prop records were rejected: " +
+                                    first_rejection);
+        }
+        if (rejected_instances > 0)
+            info.message = "rejected " + std::to_string(rejected_instances) + " of " +
+                std::to_string(prop_count) + " records: " + first_rejection;
+        info.status = StaticPropStatus::parsed;
+        status_recorded = true;
+        return result;
+    } catch (const StaticPropParseError&) {
+        throw;
+    } catch (const std::exception& error) {
+        if (!status_recorded) {
+            info.status = StaticPropStatus::decode_failure;
+            info.message = error.what();
+        }
+        throw;
     }
-    return result;
+}
+
+StaticPropInspection Map::inspect_static_props() const {
+    StaticPropInspection info;
+    try {
+        (void)static_props(std::nullopt, &info);
+    } catch (const std::exception&) {
+        // static_props already recorded the structured status and message.
+    }
+    return info;
 }
 
 std::vector<std::uint32_t> Map::visible_faces(std::uint32_t cluster) const {

@@ -88,6 +88,8 @@ void usage() {
               << "  libresource vpk-info <*_dir.vpk>\n"
               << "  libresource vpk-cat <*_dir.vpk> <game-relative-path>\n"
               << "  libresource bsp-info <map.bsp>\n"
+              << "  libresource bsp-static-props <map.bsp> [--details [N]]\n"
+              << "  libresource bsp-models <game-directory> <map.bsp>\n"
               << "  libresource bsp-pak-list <map.bsp>\n"
               << "  libresource bsp-pak-cat <map.bsp> <game-relative-path>\n"
               << "  libresource bsp-vis <map.bsp> <cluster-index>\n"
@@ -233,6 +235,7 @@ int main(int argc, char** argv) {
                           << spawn.origin[0] << ", " << spawn.origin[1] << ", " << spawn.origin[2]
                           << "), yaw " << spawn.yaw_degrees << " degrees\n";
             }
+            std::cout << map.inspect_static_props().describe();
             return 0;
         }
         if (command == "bsp-vis") {
@@ -413,14 +416,21 @@ int main(int argc, char** argv) {
             std::cout << "[3/5] Building world geometry and loading models...\n" << std::flush;
             auto mesh = libresource::bsp::build_triangle_mesh(*map);
             const auto triangles_before_props = mesh.stats.triangles;
-            const auto static_props = map->static_props();
+            libresource::bsp::StaticPropInspection static_prop_inspection;
+            std::vector<libresource::bsp::StaticPropInstance> static_props;
+            try {
+                static_props = map->static_props(std::nullopt, &static_prop_inspection);
+            } catch (const std::exception& error) {
+                std::cerr << "[StaticProps] unavailable: " << error.what() << '\n';
+            }
+            std::cerr << static_prop_inspection.describe();
             libresource::model::StaticPropLoadStats model_stats;
             const auto placed_models = libresource::model::load_static_prop_models(
                 game_files, static_props, {}, &model_stats);
             libresource::model::append_placed_models(mesh, placed_models);
-            std::cerr << "[Models] World triangles before props: " << triangles_before_props << '\n'
-                      << "[Models] World triangles after props: " << mesh.stats.triangles << '\n'
-                      << "[Models] Added prop triangles: " << (mesh.stats.triangles - triangles_before_props) << '\n';
+            std::cerr << "[ModelScene] World triangles before props: " << triangles_before_props << '\n'
+                      << "[ModelScene] World triangles after props: " << mesh.stats.triangles << '\n'
+                      << "[ModelScene] Added prop triangles: " << (mesh.stats.triangles - triangles_before_props) << '\n';
             std::cout << "[4/5] Loading material textures...\n" << std::flush;
             libresource::model::SceneMaterialTextures texture_images;
             {
@@ -437,6 +447,109 @@ int main(int argc, char** argv) {
             const auto title = std::filesystem::path(argv[3]).filename().string() + " — LibreSource viewer";
             return libresource::app::run_sdl_viewer(title, mesh, texture_images, std::move(map));
 #endif
+        }
+        if (command == "bsp-static-props") {
+            if (argc != 3 && argc != 4 && argc != 5) { usage(); return 2; }
+            bool show_details = false;
+            std::size_t detail_limit = 0; // with --details and no N: print every instance
+            if (argc >= 4) {
+                if (std::string(argv[3]) != "--details") { usage(); return 2; }
+                show_details = true;
+                if (argc == 5) {
+                    const auto parsed = std::stoull(argv[4]);
+                    detail_limit = static_cast<std::size_t>(parsed);
+                }
+            }
+            const auto map = libresource::bsp::Map::open(argv[2]);
+            libresource::bsp::StaticPropInspection inspection;
+            std::vector<libresource::bsp::StaticPropInstance> props;
+            std::string parse_failure;
+            try {
+                props = map.static_props(std::nullopt, &inspection);
+            } catch (const std::exception& error) {
+                parse_failure = error.what();
+            }
+            std::cout << inspection.describe();
+            if (!parse_failure.empty()) {
+                std::cout << "[StaticProps] Parse failed: " << parse_failure << '\n';
+                return 1;
+            }
+            if (show_details) {
+                const auto limit = detail_limit == 0 ? props.size() : std::min(props.size(), detail_limit);
+                std::cout << "[StaticProps] Instances: " << props.size() << '\n';
+                for (std::size_t i = 0; i < limit; ++i) {
+                    const auto& prop = props[i];
+                    std::cout << "  " << i << ' ' << prop.model_path << " origin=("
+                              << prop.origin[0] << ", " << prop.origin[1] << ", " << prop.origin[2]
+                              << ") angles=(" << prop.angles[0] << ", " << prop.angles[1]
+                              << ", " << prop.angles[2] << ") skin=" << prop.skin << '\n';
+                }
+                if (limit < props.size())
+                    std::cout << "  ... " << (props.size() - limit) << " more instance(s) not shown\n";
+            }
+            return 0;
+        }
+        if (command == "bsp-models") {
+            if (argc != 4) { usage(); return 2; }
+            libresource::filesystem::GameFileSystem game_files;
+            game_files.mount_game_directory(argv[2]);
+            const auto map = libresource::bsp::Map::open(argv[3]);
+            const auto map_pakfile = map.lump_bytes(40);
+            if (!map_pakfile.empty()) game_files.mount_bsp_pakfile(map_pakfile);
+            libresource::bsp::StaticPropInspection inspection;
+            std::vector<libresource::bsp::StaticPropInstance> static_props;
+            try {
+                static_props = map.static_props(std::nullopt, &inspection);
+            } catch (const std::exception& error) {
+                std::cout << inspection.describe();
+                std::cout << "[StaticProps] Parse failed: " << error.what() << '\n';
+                return 1;
+            }
+            std::cout << inspection.describe();
+            auto mesh = libresource::bsp::build_triangle_mesh(map);
+            libresource::model::StaticPropLoadStats stats;
+            const auto placed = libresource::model::load_static_prop_models(
+                game_files, static_props, {}, &stats);
+            const auto before_vertices = mesh.vertices.size();
+            const auto before_indices = mesh.indices.size();
+            const auto before_materials = mesh.materials.size();
+            const auto before_faces = mesh.faces.size();
+            libresource::model::append_placed_models(mesh, placed);
+            std::cout << "[ModelScene] World vertices=" << before_vertices << " indices=" << before_indices
+                      << " triangles=" << before_indices / 3 << " materials=" << before_materials
+                      << "\n[ModelScene] Added meshes=" << mesh.faces.size() - before_faces
+                      << " vertices=" << mesh.vertices.size() - before_vertices
+                      << " indices=" << mesh.indices.size() - before_indices
+                      << " triangles=" << (mesh.indices.size() - before_indices) / 3
+                      << " materials=" << mesh.materials.size() - before_materials << '\n';
+            std::set<std::string> material_paths;
+            for (const auto& slot : mesh.materials)
+                if (!slot.vmt_path.empty()) material_paths.insert(slot.vmt_path);
+            std::size_t present_materials = 0;
+            std::vector<std::string> missing_materials;
+            for (const auto& path : material_paths) {
+                if (game_files.read(path)) ++present_materials;
+                else missing_materials.push_back(path);
+            }
+            std::cout << "[ModelMaterials] Unique material VMTs referenced: " << material_paths.size()
+                      << ", present: " << present_materials
+                      << ", missing: " << missing_materials.size() << '\n';
+            for (std::size_t i = 0; i < std::min(missing_materials.size(), std::size_t{10}); ++i)
+                std::cout << "[ModelMaterials] missing: " << missing_materials[i] << '\n';
+            if (missing_materials.size() > 10)
+                std::cout << "[ModelMaterials] ... and " << (missing_materials.size() - 10)
+                          << " more missing material(s)\n";
+            // Full VMT/VTF decode pass over world + model materials; the
+            // [ModelMaterials] summary is printed by the loader itself.
+            (void)libresource::model::load_scene_material_texture_sets(mesh, game_files);
+            std::cout << "[Models] Headless load: " << stats.placed_instances << '/'
+                      << stats.instances_found << " instances placed ("
+                      << stats.skipped_instances << " skipped), "
+                      << stats.unique_models_loaded << " unique model(s) decoded, "
+                      << stats.unique_models_failed << " failed, "
+                      << mesh.materials.size() << " material slot(s), "
+                      << mesh.stats.triangles << " triangles\n";
+            return stats.unique_models_failed == 0 ? 0 : 1;
         }
         if (command == "bsp-obj") {
             if (argc != 4) { usage(); return 2; }

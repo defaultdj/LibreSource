@@ -22,11 +22,16 @@ constexpr std::uint32_t kMdlId = 0x54534449U; // IDST
 constexpr std::uint32_t kVvdId = 0x56534449U; // IDSV
 constexpr std::uint32_t kVtxVersion = 7U;
 constexpr std::uint32_t kVvdVersion = 4U;
-constexpr std::uint32_t kMdlVersion = 48U;
 constexpr std::size_t kVvdHeaderSize = 64;
 constexpr std::size_t kStudioVertexSize = 48;
 constexpr std::size_t kStudioModelSize = 148;
-constexpr std::size_t kStudioMeshSize64 = 112;
+// mstudiomesh_t in source-sdk-2013 src/public/studio.h is 116 bytes on every
+// platform: a 48-byte prefix ({material, modelindex, numvertices, vertexoffset,
+// numflexes, flexindex, materialtype, materialparam, meshid, center[3]}) plus
+// a 4-byte pointer, then numLODVertexes[8] (32 bytes) and unused[8] (32 bytes).
+// The 112-byte figure seen in third-party references (pointer-size confusion)
+// reads every mesh after the first from the wrong offset and must not be used.
+constexpr std::size_t kStudioMeshSize = 116;
 constexpr std::size_t kVtxHeaderSize = 36;
 constexpr std::size_t kVtxVertexSize = 9;
 constexpr std::size_t kVtxBodyPartSize = 8;
@@ -124,7 +129,7 @@ void validate_material_path(std::string_view path) {
 }
 
 [[nodiscard]] std::string relative_string(const Bytes& data, std::uint64_t base, std::int32_t displacement,
-                                          std::string_view what) {
+                                          std::string_view what, bool allow_empty = false) {
     if (displacement <= 0) throw std::runtime_error("invalid string offset in " + std::string(what));
     const auto offset = base + static_cast<std::uint32_t>(displacement);
     require_range(data, offset, 1, what);
@@ -132,8 +137,40 @@ void validate_material_path(std::string_view path) {
     const auto end = std::find(begin, data.end(), 0);
     if (end == data.end()) throw std::runtime_error("unterminated string in " + std::string(what));
     std::string result(begin, end);
-    if (result.empty()) throw std::runtime_error("empty string in " + std::string(what));
+    if (!allow_empty && result.empty()) throw std::runtime_error("empty string in " + std::string(what));
     return result;
+}
+
+void set_material_paths(Mesh& mesh, std::string name, const std::vector<std::string>& directories) {
+    const auto normalize = [](std::string& path) {
+        std::replace(path.begin(), path.end(), '\\', '/');
+        std::transform(path.begin(), path.end(), path.begin(),
+                       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        const bool qualified = path.starts_with("materials/");
+        if (qualified) path.erase(0, 10);
+        return qualified;
+    };
+    const bool qualified = normalize(name);
+    if (name.ends_with(".vmt")) name.resize(name.size() - 4);
+    validate_material_path(name);
+    mesh.material_name = name;
+    const auto add = [&](const std::string& relative) {
+        const auto path = "materials/" + relative + ".vmt";
+        if (mesh.material_vmt_path.empty()) mesh.material_vmt_path = path;
+        else if (mesh.material_vmt_path != path) mesh.alternate_vmt_paths.push_back(path);
+    };
+    if (!qualified) {
+        for (auto directory : directories) {
+            normalize(directory);
+            while (directory.ends_with('/')) directory.pop_back();
+            if (!directory.empty()) {
+                validate_material_path(directory);
+                directory += '/';
+            }
+            add(name.starts_with(directory) ? name : directory + name);
+        }
+    }
+    add(name);
 }
 
 struct VvdVertex { Vertex value; };
@@ -161,7 +198,29 @@ struct VvdVertex { Vertex value; };
 
 } // namespace
 
-StaticModel load_static_model(std::span<const std::uint8_t> mdl_bytes,
+namespace {
+// Maps the loader's stable error messages onto the machine-readable LoadError
+// categories used by diagnostics ("unsupported-version", "checksum-mismatch",
+// "invalid-fixup", "invalid-strip", ...).
+[[nodiscard]] std::string categorize_model_error(std::string_view message) {
+    if (message.find("no triangles") != std::string_view::npos) return "empty-geometry";
+    if (message.find("counts differ") != std::string_view::npos) return "mdl-vtx-mismatch";
+    if (message.find("fixup") != std::string_view::npos) return "invalid-fixup";
+    if (message.find("strip") != std::string_view::npos || message.find("primitive flag") != std::string_view::npos)
+        return "invalid-strip";
+    if (message.find("material") != std::string_view::npos) return "invalid-material";
+    if (message.find("vertex maps") != std::string_view::npos || message.find("index exceeds") != std::string_view::npos ||
+        message.find("out-of-range") != std::string_view::npos)
+        return "invalid-index";
+    if (message.find("offset") != std::string_view::npos || message.find("overflow") != std::string_view::npos)
+        return "invalid-offset";
+    if (message.find("MDL") != std::string_view::npos) return "invalid-mdl";
+    if (message.find("VVD") != std::string_view::npos) return "invalid-vvd";
+    if (message.find("VTX") != std::string_view::npos) return "invalid-vtx";
+    return "invalid-data";
+}
+
+StaticModel decode_static_model(std::span<const std::uint8_t> mdl_bytes,
                               std::span<const std::uint8_t> vvd_bytes,
                               std::span<const std::uint8_t> vtx_bytes,
                               std::uint32_t skin_family) {
@@ -171,18 +230,28 @@ StaticModel load_static_model(std::span<const std::uint8_t> mdl_bytes,
     require_range(mdl, 0, 240, "MDL header");
     require_range(vvd, 0, kVvdHeaderSize, "VVD header");
     require_range(vtx, 0, kVtxHeaderSize, "VTX header");
-    if (u32(mdl, 0, "MDL header") != kMdlId || u32(mdl, 4, "MDL header") != kMdlVersion)
-        throw std::runtime_error("expected Source studio MDL version 48");
+    if (u32(mdl, 0, "MDL header") != kMdlId)
+        throw LoadError("invalid-mdl-signature", "invalid MDL signature (expected IDST)");
+    // Only the static geometry subset is shared: header through bodypartindex,
+    // 16-byte body parts, 148-byte models and 116-byte meshes on disk.
+    const auto version = u32(mdl, 4, "MDL version");
+    if (version != 44 && version != 48)
+        throw LoadError("unsupported-mdl-version", "MDL version " + std::to_string(version) +
+                        " is unsupported (supported: 44, 48)");
     const auto mdl_length = nonnegative(i32(mdl, 76, "MDL declared length"), "MDL declared length", 2'147'483'647U);
     if (mdl_length < 240 || mdl_length > mdl.size()) throw std::runtime_error("MDL declared length is outside the file");
     mdl.resize(mdl_length);
-    if (u32(vvd, 0, "VVD header") != kVvdId || u32(vvd, 4, "VVD header") != kVvdVersion)
-        throw std::runtime_error("expected Source VVD version 4");
-    if (u32(vtx, 0, "VTX header") != kVtxVersion)
-        throw std::runtime_error("expected Source VTX version 7");
+    if (u32(vvd, 0, "VVD header") != kVvdId)
+        throw LoadError("invalid-vvd-signature", "invalid VVD signature (expected IDSV)");
+    const auto vvd_version = u32(vvd, 4, "VVD version");
+    const auto vtx_version = u32(vtx, 0, "VTX version");
+    if (vvd_version != kVvdVersion)
+        throw LoadError("unsupported-vvd-version", "VVD version " + std::to_string(vvd_version) + " (supported: 4)");
+    if (vtx_version != kVtxVersion)
+        throw LoadError("unsupported-vtx-version", "VTX version " + std::to_string(vtx_version) + " (supported: 7)");
     const auto checksum = u32(mdl, 8, "MDL checksum");
     if (u32(vvd, 8, "VVD checksum") != checksum || u32(vtx, 16, "VTX checksum") != checksum)
-        throw std::runtime_error("MDL, VVD and VTX checksums do not match");
+        throw LoadError("checksum-mismatch", "MDL, VVD and VTX checksums do not match");
 
     const auto texture_count = nonnegative(i32(mdl, 204, "MDL texture count"), "MDL texture count");
     const auto texture_base = relative(mdl, 0, i32(mdl, 208, "MDL texture offset"), texture_count, 64, "MDL textures");
@@ -198,7 +267,7 @@ StaticModel load_static_model(std::span<const std::uint8_t> mdl_bytes,
     texture_dirs.reserve(texture_dir_count);
     for (std::uint32_t i = 0; i < texture_dir_count; ++i) {
         const auto relative_offset = i32(mdl, texture_dir_base + static_cast<std::uint64_t>(i) * 4, "MDL texture directory string offset");
-        texture_dirs.push_back(relative_string(mdl, 0, relative_offset, "MDL texture directory"));
+        texture_dirs.push_back(relative_string(mdl, 0, relative_offset, "MDL texture directory", true));
     }
     const auto skin_ref_count = nonnegative(i32(mdl, 220, "MDL skin reference count"), "MDL skin reference count");
     const auto skin_family_count = nonnegative(i32(mdl, 224, "MDL skin family count"), "MDL skin family count");
@@ -206,7 +275,7 @@ StaticModel load_static_model(std::span<const std::uint8_t> mdl_bytes,
     if (skin_entries > 4'000'000U) throw std::runtime_error("MDL skin table is too large");
     const auto skin_base = relative(mdl, 0, i32(mdl, 228, "MDL skin table offset"), skin_entries, 2, "MDL skin table");
     if (skin_ref_count != 0 && skin_family_count == 0) throw std::runtime_error("MDL has skin references but no skin families");
-    const auto selected_skin = skin_family_count == 0 ? 0U : skin_family % skin_family_count;
+    const auto selected_skin = skin_family < skin_family_count ? skin_family : 0U;
 
     const auto lod_count = nonnegative(i32(vvd, 12, "VVD LOD count"), "VVD LOD count", 8);
     if (lod_count == 0) throw std::runtime_error("VVD has no LODs");
@@ -228,17 +297,31 @@ StaticModel load_static_model(std::span<const std::uint8_t> mdl_bytes,
         vertices = std::move(raw_vertices);
     } else {
         vertices.reserve(lod0_vertices);
+        // At root LOD 0 all fixups participate. The source ranges must
+        // partition the stream, but their destination order is table order.
+        std::vector<bool> used(lod0_vertices);
+        std::array<std::uint32_t, 8> reconstructed{};
         for (std::uint32_t i = 0; i < fixup_count; ++i) {
             const auto fixup = static_cast<std::uint64_t>(fixup_offset) + static_cast<std::uint64_t>(i) * 12;
             const auto lod = i32(vvd, fixup, "VVD fixup LOD");
             const auto source = nonnegative(i32(vvd, fixup + 4, "VVD fixup source"), "VVD fixup source", lod0_vertices);
             const auto count = nonnegative(i32(vvd, fixup + 8, "VVD fixup vertex count"), "VVD fixup vertex count", lod0_vertices);
-            if (lod < 0 || static_cast<std::uint64_t>(source) + count > raw_vertices.size() ||
+            if (lod < 0 || static_cast<std::uint32_t>(lod) >= lod_count ||
+                static_cast<std::uint64_t>(source) + count > raw_vertices.size() ||
                 vertices.size() + count > lod0_vertices)
                 throw std::runtime_error("VVD fixup range is invalid for LOD0");
+            for (int level = 0; level <= lod; ++level) reconstructed[level] += count;
+            for (auto j = source; j < source + count; ++j) {
+                if (used[j]) throw LoadError("invalid-fixup", "overlapping VVD fixup sources");
+                used[j] = true;
+            }
             vertices.insert(vertices.end(), raw_vertices.begin() + source, raw_vertices.begin() + source + count);
         }
-        if (vertices.size() != lod0_vertices) throw std::runtime_error("VVD fixups do not cover the LOD0 vertex count");
+        for (std::uint32_t level = 0; level < lod_count; ++level) {
+            if (reconstructed[level] != u32(vvd, 16 + level * 4, "VVD LOD vertex count"))
+                throw LoadError("invalid-fixup", "VVD fixups disagree with vertex count for LOD " +
+                                std::to_string(level));
+        }
     }
 
     const auto vtx_lod_count = nonnegative(i32(vtx, 20, "VTX LOD count"), "VTX LOD count", 8);
@@ -250,6 +333,7 @@ StaticModel load_static_model(std::span<const std::uint8_t> mdl_bytes,
     if (mdl_bodyparts != vtx_bodyparts) throw std::runtime_error("MDL and VTX body part counts differ");
 
     StaticModel output;
+    output.skin_family_count = skin_family_count;
     output.body_parts = mdl_bodyparts;
     for (std::uint32_t body = 0; body < mdl_bodyparts; ++body) {
         const auto mdl_bp = mdl_bodypart_base + static_cast<std::uint64_t>(body) * 16;
@@ -264,7 +348,7 @@ StaticModel load_static_model(std::span<const std::uint8_t> mdl_bytes,
         const std::uint64_t mdl_model = mdl_model_base;
         const std::uint64_t vtx_model = vtx_model_base;
         const auto mdl_mesh_count = nonnegative(i32(mdl, mdl_model + 72, "MDL mesh count"), "MDL mesh count");
-        const auto mdl_mesh_base = relative(mdl, mdl_model, i32(mdl, mdl_model + 76, "MDL mesh offset"), mdl_mesh_count, kStudioMeshSize64, "MDL meshes");
+        const auto mdl_mesh_base = relative(mdl, mdl_model, i32(mdl, mdl_model + 76, "MDL mesh offset"), mdl_mesh_count, kStudioMeshSize, "MDL meshes");
         const auto mdl_model_vertex_count = nonnegative(i32(mdl, mdl_model + 80, "MDL model vertex count"), "MDL model vertex count");
         const auto mdl_model_vertex_offset = i32(mdl, mdl_model + 84, "MDL model vertex offset");
         if (mdl_model_vertex_offset < 0 || mdl_model_vertex_offset % static_cast<std::int32_t>(kStudioVertexSize) != 0)
@@ -273,14 +357,19 @@ StaticModel load_static_model(std::span<const std::uint8_t> mdl_bytes,
         if (static_cast<std::uint64_t>(model_vertex_base) + mdl_model_vertex_count > vertices.size())
             throw std::runtime_error("MDL model vertices exceed VVD vertex data");
 
-        const auto vtx_lod = relative(vtx, vtx_model, i32(vtx, vtx_model + 4, "VTX LOD offset"), vtx_lod_count, kVtxLodSize, "VTX LODs");
-        const auto vtx_lod0 = vtx_lod;
+        const auto model_lods = i32(vtx, vtx_model, "VTX model LOD count");
+        if (model_lods <= 0 || static_cast<std::uint32_t>(model_lods) > vtx_lod_count)
+            throw LoadError("invalid-vtx", "VTX model LOD count outside file LOD range");
+        const auto lod_offset = i32(vtx, vtx_model + 4, "VTX LOD offset");
+        if (lod_offset < static_cast<std::int32_t>(kVtxModelSize))
+            throw LoadError("invalid-offset", "VTX LOD table overlaps its model header");
+        const auto vtx_lod0 = relative(vtx, vtx_model, lod_offset, model_lods, kVtxLodSize, "VTX LODs");
         const auto vtx_mesh_count = nonnegative(i32(vtx, vtx_lod0, "VTX mesh count"), "VTX mesh count");
         const auto vtx_mesh_base = relative(vtx, vtx_lod0, i32(vtx, vtx_lod0 + 4, "VTX mesh offset"), vtx_mesh_count, kVtxMeshSize, "VTX meshes");
         if (vtx_mesh_count != mdl_mesh_count) throw std::runtime_error("MDL and VTX mesh counts differ");
 
         for (std::uint32_t mesh_index = 0; mesh_index < mdl_mesh_count; ++mesh_index) {
-            const auto mdl_mesh = mdl_mesh_base + static_cast<std::uint64_t>(mesh_index) * kStudioMeshSize64;
+            const auto mdl_mesh = mdl_mesh_base + static_cast<std::uint64_t>(mesh_index) * kStudioMeshSize;
             const auto mesh_vertex_offset = nonnegative(i32(mdl, mdl_mesh + 12, "MDL mesh vertex offset"), "MDL mesh vertex offset", mdl_model_vertex_count);
             const auto mesh_vertex_count = nonnegative(i32(mdl, mdl_mesh + 8, "MDL mesh vertex count"), "MDL mesh vertex count", mdl_model_vertex_count);
             if (static_cast<std::uint64_t>(mesh_vertex_offset) + mesh_vertex_count > mdl_model_vertex_count)
@@ -298,27 +387,9 @@ StaticModel load_static_model(std::span<const std::uint8_t> mdl_bytes,
                 const auto skin_entry = static_cast<std::uint64_t>(selected_skin) * skin_ref_count + material_slot;
                 texture_index = u16(mdl, skin_base + skin_entry * 2, "MDL skin texture index");
             }
-            if (texture_index < texture_names.size()) {
-                auto texture_name = texture_names[texture_index];
-                std::replace(texture_name.begin(), texture_name.end(), '\\', '/');
-                if (texture_name.starts_with("materials/")) texture_name.erase(0, 10);
-                std::string lower_texture = texture_name;
-                std::transform(lower_texture.begin(), lower_texture.end(), lower_texture.begin(),
-                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-                if (lower_texture.ends_with(".vmt")) texture_name.resize(texture_name.size() - 4);
-                validate_material_path(texture_name);
-                mesh.material_name = texture_name;
-                std::string material_path = texture_name;
-                if (material_path.find('/') == std::string::npos && !texture_dirs.empty()) {
-                    auto directory = texture_dirs.front();
-                    std::replace(directory.begin(), directory.end(), '\\', '/');
-                    if (directory.starts_with("materials/")) directory.erase(0, 10);
-                    if (directory.ends_with('/')) directory.pop_back();
-                    material_path = directory + "/" + material_path;
-                }
-                validate_material_path(material_path);
-                mesh.material_vmt_path = "materials/" + material_path + ".vmt";
-            }
+            if (texture_index >= texture_names.size())
+                throw LoadError("invalid-material", "MDL texture index outside texture table");
+            set_material_paths(mesh, texture_names[texture_index], texture_dirs);
             for (std::uint32_t group_index = 0; group_index < group_count; ++group_index) {
                 const auto group = group_base + static_cast<std::uint64_t>(group_index) * kVtxStripGroupSize;
                 const auto group_vertices = nonnegative(i32(vtx, group, "VTX group vertex count"), "VTX group vertex count");
@@ -334,6 +405,8 @@ StaticModel load_static_model(std::span<const std::uint8_t> mdl_bytes,
                     if (original >= mesh_vertex_count) throw std::runtime_error("VTX vertex maps outside MDL mesh");
                     const auto source = static_cast<std::uint64_t>(model_vertex_base) + mesh_vertex_offset + original;
                     if (source >= vertices.size()) throw std::runtime_error("VTX vertex maps outside VVD data");
+                    if (mesh.vertices.size() >= std::numeric_limits<std::uint32_t>::max())
+                        throw LoadError("invalid-index", "VTX mesh exceeds 32-bit vertex indices");
                     remap[vertex_index] = static_cast<std::uint32_t>(mesh.vertices.size());
                     mesh.vertices.push_back(vertices[static_cast<std::size_t>(source)].value);
                 }
@@ -350,27 +423,59 @@ StaticModel load_static_model(std::span<const std::uint8_t> mdl_bytes,
                         throw std::runtime_error("VTX strip index range exceeds group index buffer");
                     std::vector<std::uint16_t> strip_ids(group_ids.begin() + strip_index_offset,
                                                          group_ids.begin() + strip_index_offset + strip_num_indices);
-                    const auto triangles = triangulate_strip(strip_ids, vtx[static_cast<std::size_t>(strip + 18)], remap);
+                    const auto strip_flags = static_cast<std::uint32_t>(vtx[static_cast<std::size_t>(strip + 18)]);
+                    const auto primitive = strip_flags & 3U;
+                    if ((primitive != 1 && primitive != 2) || (primitive == 1 && strip_num_indices % 3 != 0))
+                        throw LoadError("invalid-strip", "invalid VTX primitive flags or triangle list length");
+                    const auto triangles = triangulate_strip(strip_ids, strip_flags, remap);
                     mesh.indices.insert(mesh.indices.end(), triangles.begin(), triangles.end());
                 }
             }
             if (!mesh.indices.empty()) {
+                if (mesh.indices.size() / 3 > std::numeric_limits<std::uint32_t>::max() - output.triangles)
+                    throw LoadError("invalid-index", "model triangle count exceeds 32 bits");
                 output.triangles += static_cast<std::uint32_t>(mesh.indices.size() / 3);
                 output.meshes.push_back(std::move(mesh));
             }
             ++output.source_meshes;
         }
     }
+    if (output.triangles == 0)
+        throw std::runtime_error("decoded geometry has no triangles (empty strip groups or body parts)");
     return output;
+}
+} // namespace
+
+StaticModel load_static_model(std::span<const std::uint8_t> mdl_bytes,
+                              std::span<const std::uint8_t> vvd_bytes,
+                              std::span<const std::uint8_t> vtx_bytes,
+                              std::uint32_t skin_family) {
+    try {
+        return decode_static_model(mdl_bytes, vvd_bytes, vtx_bytes, skin_family);
+    } catch (const LoadError&) {
+        throw;
+    } catch (const std::exception& error) {
+        throw LoadError(categorize_model_error(error.what()), error.what());
+    }
 }
 
 StaticModel load_static_model(const std::filesystem::path& mdl_path,
                               const std::filesystem::path& vvd_path,
                               const std::filesystem::path& vtx_path,
                               std::uint32_t skin_family) {
-    const auto mdl = read_file(mdl_path);
-    const auto vvd = read_file(vvd_path);
-    const auto vtx = read_file(vtx_path);
+    const auto read_required = [](const std::filesystem::path& path, const char* missing_category) {
+        try {
+            return read_file(path);
+        } catch (const std::exception& error) {
+            const std::string message = error.what();
+            if (message.rfind("cannot open", 0) == 0)
+                throw LoadError(missing_category, message);
+            throw LoadError("invalid-data", message);
+        }
+    };
+    const auto mdl = read_required(mdl_path, "missing-mdl");
+    const auto vvd = read_required(vvd_path, "missing-vvd");
+    const auto vtx = read_required(vtx_path, "missing-vtx");
     return load_static_model(mdl, vvd, vtx, skin_family);
 }
 

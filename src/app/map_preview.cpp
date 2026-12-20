@@ -2,6 +2,7 @@
 
 #include "libresource/bsp/map.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <iostream>
@@ -79,10 +80,19 @@ PreparedMapPreview prepare_map_preview(filesystem::GameFileSystem& files, std::s
     report_progress(progress, MapPreviewLoadStage::building_geometry, 1, 1);
 
     std::vector<bsp::StaticPropInstance> static_props;
-    try {
-        static_props = map->static_props();
-    } catch (const std::exception& error) {
-        std::cerr << "warning: omitting static props from map preview: " << error.what() << '\n';
+    {
+        const auto props_started = std::chrono::steady_clock::now();
+        bsp::StaticPropInspection inspection;
+        try {
+            static_props = map->static_props(std::nullopt, &inspection);
+        } catch (const std::exception& error) {
+            std::cerr << "warning: omitting static props from map preview: " << error.what() << '\n';
+        }
+        const auto props_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - props_started).count();
+        std::cerr << inspection.describe()
+                  << "[StaticProps] Parsed " << static_props.size() << " static prop instance(s) in "
+                  << props_elapsed << " ms\n";
     }
     throw_if_cancelled(cancellation);
     report_progress(progress, MapPreviewLoadStage::loading_static_props, 0, 1);
@@ -99,9 +109,9 @@ PreparedMapPreview prepare_map_preview(filesystem::GameFileSystem& files, std::s
     model::append_placed_models(mesh, placed_models);
     throw_if_cancelled(cancellation);
     const auto added_prop_triangles = mesh.stats.triangles - triangles_before_props;
-    std::cerr << "[Models] World triangles before props: " << triangles_before_props << '\n'
-              << "[Models] World triangles after props: " << mesh.stats.triangles << '\n'
-              << "[Models] Added prop triangles: " << added_prop_triangles << '\n';
+    std::cerr << "[ModelScene] World triangles before props: " << triangles_before_props << '\n'
+              << "[ModelScene] World triangles after props: " << mesh.stats.triangles << '\n'
+              << "[ModelScene] Added prop triangles: " << added_prop_triangles << '\n';
     report_progress(progress, MapPreviewLoadStage::loading_static_props, 1, 1);
 
     auto textures = model::load_scene_material_texture_sets(mesh, files,
