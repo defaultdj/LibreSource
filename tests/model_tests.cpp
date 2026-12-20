@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <iterator>
 #include <cstdint>
@@ -96,6 +97,529 @@ void make_files(const std::filesystem::path& dir) {
     write(dir / "tiny.dx90.vtx", vtx);
 }
 }
+
+// ---------------------------------------------------------------------------
+// LS-004 regression tests: multi-mesh decoding (mesh stride 116), categorized
+// load failures, VVD fixup reconstruction, instance transforms, and model
+// path resolution rules. All fixtures are synthetic and built from the
+// documented MDL/VVD/VTX layouts.
+// ---------------------------------------------------------------------------
+namespace {
+void require(bool condition, const std::string& message) {
+    if (!condition) throw std::runtime_error(message);
+}
+
+template <typename Function>
+void expect_load_error(Function&& function, const char* expected_category) {
+    try {
+        function();
+    } catch (const libresource::model::LoadError& error) {
+        require(error.category() == expected_category,
+                std::string("expected LoadError category '") + expected_category +
+                    "' but got '" + error.category() + "' (" + error.what() + ")");
+        return;
+    } catch (const std::exception& error) {
+        throw std::runtime_error(std::string("expected LoadError('") + expected_category +
+                                 "') but caught std::runtime_error: " + error.what());
+    }
+    throw std::runtime_error(std::string("expected LoadError('") + expected_category +
+                             "') but nothing was thrown");
+}
+
+// Two-mesh model: exercises the 116-byte mstudiomesh_t stride. With the old
+// 112-byte figure the second mesh would be read from the wrong offset and the
+// material/vertex assertions below fail silently.
+void make_multi_mesh_files(const std::filesystem::path& dir) {
+    constexpr std::uint32_t checksum = 0x12345678U;
+    Bytes mdl(797, 0);
+    put_u32(mdl, 0, 0x54534449U); put_u32(mdl, 4, 48); put_u32(mdl, 8, checksum);
+    put_u32(mdl, 76, static_cast<std::uint32_t>(mdl.size()));
+    put_u32(mdl, 204, 2); put_u32(mdl, 208, 636);   // textures
+    put_u32(mdl, 212, 1); put_u32(mdl, 216, 764);   // one cdtexture entry
+    put_u32(mdl, 220, 2); put_u32(mdl, 224, 2); put_u32(mdl, 228, 768); // 2 skinref, 2 families
+    put_u32(mdl, 232, 1); put_u32(mdl, 236, 240);   // one body part
+    // Body part @240: nummodels@4=1, modelindex@12=16 -> model @256.
+    put_u32(mdl, 244, 1); put_u32(mdl, 252, 16);
+    // Model @256: nummeshes@72=2, meshindex@76=148 -> meshes @404.
+    const std::string model_name_text = "mesh2";
+    std::copy(model_name_text.begin(), model_name_text.end(), mdl.begin() + 256);
+    put_u32(mdl, 256 + 72, 2); put_u32(mdl, 256 + 76, 148);
+    put_u32(mdl, 256 + 80, 6); put_u32(mdl, 256 + 84, 0);
+    // Mesh 0 @404, mesh 1 @404+116=520 (116-byte stride).
+    put_u32(mdl, 404, 0); put_u32(mdl, 404 + 8, 3); put_u32(mdl, 404 + 12, 0);
+    put_u32(mdl, 520, 1); put_u32(mdl, 520 + 8, 3); put_u32(mdl, 520 + 12, 3);
+    // Texture records @636 (name offset 140 -> "red") and @700 (offset 80 -> "blue").
+    put_u32(mdl, 636, 140); put_u32(mdl, 700, 80);
+    // cdtexture pointer array @764 -> string @785 ("models/test").
+    put_u32(mdl, 764, 785);
+    // Skin table @768: family 0 = {0, 1}, family 1 = {1, 0}.
+    put_u16(mdl, 768, 0); put_u16(mdl, 770, 1);
+    put_u16(mdl, 772, 1); put_u16(mdl, 774, 0);
+    std::copy_n("red", 4, mdl.begin() + 776);
+    std::copy_n("blue", 5, mdl.begin() + 780);
+    std::copy_n("models/test", 12, mdl.begin() + 785);
+    write(dir / "mesh2.mdl", mdl);
+
+    // VVD: six vertices, no fixups, vertex data @64.
+    Bytes vvd(64 + 6 * 48, 0);
+    put_u32(vvd, 0, 0x56534449U); put_u32(vvd, 4, 4); put_u32(vvd, 8, checksum);
+    put_u32(vvd, 12, 1); put_u32(vvd, 16, 6); put_u32(vvd, 48, 0);
+    put_u32(vvd, 52, 0); put_u32(vvd, 56, 64); put_u32(vvd, 60, 64 + 6 * 48);
+    const std::array<std::array<float, 3>, 6> positions{{{{0, 0, 0}}, {{1, 0, 0}}, {{0, 1, 0}},
+                                                          {{5, 0, 0}}, {{6, 0, 0}}, {{7, 0, 0}}}};
+    for (std::size_t i = 0; i < positions.size(); ++i) {
+        const auto base = 64 + i * 48;
+        for (std::size_t axis = 0; axis < 3; ++axis) put_f32(vvd, base + 16 + axis * 4, positions[i][axis]);
+        put_f32(vvd, base + 28, 0); put_f32(vvd, base + 32, 0); put_f32(vvd, base + 36, 1);
+        put_f32(vvd, base + 40, static_cast<float>(i % 2)); put_f32(vvd, base + 44, static_cast<float>(i / 2));
+    }
+    write(dir / "mesh2.vvd", vvd);
+
+    // VTX with two meshes; group/vertex/index/strip buffers are laid out so
+    // every relative offset lands on its record (see layout comments).
+    Bytes vtx(252, 0);
+    put_u32(vtx, 0, 7); put_u32(vtx, 16, checksum); put_u32(vtx, 20, 1);
+    put_u32(vtx, 28, 1); put_u32(vtx, 32, 36);
+    put_u32(vtx, 36, 1); put_u32(vtx, 40, 8);   // body part -> model @44
+    put_u32(vtx, 44, 1); put_u32(vtx, 48, 8);   // model -> LOD @52
+    put_u32(vtx, 52, 2); put_u32(vtx, 56, 12);  // LOD: two meshes @64
+    put_u32(vtx, 64, 1); put_u32(vtx, 68, 18);  // mesh 0: group @82
+    put_u32(vtx, 73, 1); put_u32(vtx, 77, 34);  // mesh 1: group @107
+    put_u32(vtx, 82, 3); put_u32(vtx, 86, 50);  // group 0 verts @132
+    put_u32(vtx, 90, 3); put_u32(vtx, 94, 104); // group 0 indices @186
+    put_u32(vtx, 98, 1); put_u32(vtx, 102, 116);// group 0 strips @198
+    put_u32(vtx, 107, 3); put_u32(vtx, 111, 52);// group 1 verts @159
+    put_u32(vtx, 115, 3); put_u32(vtx, 119, 85);// group 1 indices @192
+    put_u32(vtx, 123, 1); put_u32(vtx, 127, 118);// group 1 strips @225
+    for (std::size_t group = 0; group < 2; ++group) {
+        const auto vertex_base = 132 + group * 27;
+        const auto index_base = 186 + group * 6;
+        for (std::size_t i = 0; i < 3; ++i) {
+            put_u16(vtx, vertex_base + i * 9 + 4, static_cast<std::uint16_t>(i)); // original mesh vert ids
+            put_u16(vtx, index_base + i * 2, static_cast<std::uint16_t>(i));
+        }
+    }
+    for (std::size_t strip = 0; strip < 2; ++strip) {
+        const auto base = 198 + strip * 27;
+        put_u32(vtx, base, 3); put_u32(vtx, base + 4, 0);
+        put_u32(vtx, base + 8, 3); put_u32(vtx, base + 12, 0);
+        vtx[base + 18] = 1; // triangle list
+    }
+    write(dir / "mesh2.dx90.vtx", vtx);
+}
+
+void test_multi_mesh_decode(const std::filesystem::path& dir) {
+    const auto model = libresource::model::load_static_model(
+        dir / "mesh2.mdl", dir / "mesh2.vvd", dir / "mesh2.dx90.vtx");
+    require(model.meshes.size() == 2, "two-mesh model must decode both meshes");
+    require(model.triangles == 2, "two-mesh model must produce two triangles");
+    require(model.source_meshes == 2, "source mesh count mismatch");
+    // Mesh stride regression detector: with a 112-byte mstudiomesh_t the
+    // second mesh would be read from offset 516 (inside mesh 0's padding) and
+    // these assertions fail.
+    require(model.meshes[0].material_name == "red", "mesh 0 must resolve to texture red");
+    require(model.meshes[1].material_name == "blue", "mesh 1 must resolve to texture blue");
+    require(model.meshes[1].vertices.size() == 3, "mesh 1 must decode three vertices");
+    require(model.meshes[1].vertices[0].position[0] == 5.0F &&
+            model.meshes[1].vertices[2].position[0] == 7.0F,
+            "mesh 1 vertices must map to VVD vertices 3..5");
+    require(model.meshes[0].vertices[1].position[0] == 1.0F,
+            "mesh 0 vertices must map to VVD vertices 0..2");
+    require(model.meshes[0].indices == std::vector<std::uint32_t>({0, 1, 2}) &&
+            model.meshes[1].indices == std::vector<std::uint32_t>({0, 1, 2}),
+            "per-mesh index buffers must stay local");
+    require(model.meshes[0].material_vmt_path == "materials/models/test/red.vmt" &&
+            model.meshes[1].material_vmt_path == "materials/models/test/blue.vmt",
+            "material VMT paths mismatch");
+    // Skin family 1 swaps the two textures.
+    const auto swapped = libresource::model::load_static_model(
+        dir / "mesh2.mdl", dir / "mesh2.vvd", dir / "mesh2.dx90.vtx", 1);
+    require(swapped.meshes[0].material_name == "blue" && swapped.meshes[1].material_name == "red",
+            "skin family 1 must swap material slots");
+}
+
+void test_negative_model_cases(const std::filesystem::path& dir) {
+    const auto mdl_bytes = std::filesystem::path(dir / "mesh2.mdl");
+    const auto vvd_bytes = std::filesystem::path(dir / "mesh2.vvd");
+    const auto vtx_bytes = std::filesystem::path(dir / "mesh2.dx90.vtx");
+    {   // Unsupported MDL version.
+        Bytes mdl;
+        { std::ifstream in(mdl_bytes, std::ios::binary);
+          mdl = Bytes(std::istreambuf_iterator<char>(in), {}); }
+        put_u32(mdl, 4, 49);
+        const auto path = dir / "bad_version.mdl";
+        write(path, mdl);
+        expect_load_error([&] { (void)libresource::model::load_static_model(path, vvd_bytes, vtx_bytes); },
+                          "unsupported-mdl-version");
+    }
+    {   // Unsupported VTX version.
+        Bytes vtx;
+        { std::ifstream in(vtx_bytes, std::ios::binary);
+          vtx = Bytes(std::istreambuf_iterator<char>(in), {}); }
+        put_u32(vtx, 0, 6);
+        const auto path = dir / "bad_version.dx90.vtx";
+        write(path, vtx);
+        expect_load_error([&] { (void)libresource::model::load_static_model(mdl_bytes, vvd_bytes, path); },
+                          "unsupported-vtx-version");
+    }
+    {   // Checksum mismatch between MDL and VVD.
+        Bytes vvd;
+        { std::ifstream in(vvd_bytes, std::ios::binary);
+          vvd = Bytes(std::istreambuf_iterator<char>(in), {}); }
+        put_u32(vvd, 8, 0xdeadbeefU);
+        const auto path = dir / "bad_checksum.vvd";
+        write(path, vvd);
+        expect_load_error([&] { (void)libresource::model::load_static_model(mdl_bytes, path, vtx_bytes); },
+                          "checksum-mismatch");
+    }
+    {   // Truncated VVD vertex data.
+        Bytes vvd;
+        { std::ifstream in(vvd_bytes, std::ios::binary);
+          vvd = Bytes(std::istreambuf_iterator<char>(in), {}); }
+        vvd.resize(100);
+        const auto path = dir / "truncated.vvd";
+        write(path, vvd);
+        expect_load_error([&] { (void)libresource::model::load_static_model(mdl_bytes, path, vtx_bytes); },
+                          "invalid-vvd");
+    }
+    {   // Missing companions through the path-based API.
+        expect_load_error([&] {
+            (void)libresource::model::load_static_model(mdl_bytes, dir / "absent.vvd", vtx_bytes);
+        }, "missing-vvd");
+        expect_load_error([&] {
+            (void)libresource::model::load_static_model(dir / "absent.mdl", vvd_bytes, vtx_bytes);
+        }, "missing-mdl");
+        expect_load_error([&] {
+            (void)libresource::model::load_static_model(mdl_bytes, vvd_bytes, dir / "absent.vtx");
+        }, "missing-vtx");
+    }
+    {   // Strip index beyond the strip group vertex buffer.
+        Bytes vtx;
+        { std::ifstream in(vtx_bytes, std::ios::binary);
+          vtx = Bytes(std::istreambuf_iterator<char>(in), {}); }
+        put_u16(vtx, 186, 9); // group 0 first index
+        const auto path = dir / "bad_strip.dx90.vtx";
+        write(path, vtx);
+        expect_load_error([&] { (void)libresource::model::load_static_model(mdl_bytes, vvd_bytes, path); },
+                          "invalid-strip");
+    }
+    {   // VTX vertex referencing a mesh vertex that does not exist.
+        Bytes vtx;
+        { std::ifstream in(vtx_bytes, std::ios::binary);
+          vtx = Bytes(std::istreambuf_iterator<char>(in), {}); }
+        put_u16(vtx, 132 + 4, 99); // group 0 vertex 0 original mesh vertex id
+        const auto path = dir / "bad_vertex_ref.dx90.vtx";
+        write(path, vtx);
+        expect_load_error([&] { (void)libresource::model::load_static_model(mdl_bytes, vvd_bytes, path); },
+                          "invalid-index");
+    }
+    {   // Material slot outside the skin reference table.
+        Bytes mdl;
+        { std::ifstream in(mdl_bytes, std::ios::binary);
+          mdl = Bytes(std::istreambuf_iterator<char>(in), {}); }
+        put_u32(mdl, 404, 5); // mesh 0 material slot (table has 2 entries)
+        const auto path = dir / "bad_material.mdl";
+        write(path, mdl);
+        expect_load_error([&] { (void)libresource::model::load_static_model(path, vvd_bytes, vtx_bytes); },
+                          "invalid-material");
+    }
+    {   // Negative mesh offset inside the model record.
+        Bytes mdl;
+        { std::ifstream in(mdl_bytes, std::ios::binary);
+          mdl = Bytes(std::istreambuf_iterator<char>(in), {}); }
+        put_u32(mdl, 256 + 76, static_cast<std::uint32_t>(-1));
+        const auto path = dir / "bad_mesh_offset.mdl";
+        write(path, mdl);
+        expect_load_error([&] { (void)libresource::model::load_static_model(path, vvd_bytes, vtx_bytes); },
+                          "invalid-offset");
+    }
+    {   // Geometry with no triangles at all.
+        Bytes vtx;
+        { std::ifstream in(vtx_bytes, std::ios::binary);
+          vtx = Bytes(std::istreambuf_iterator<char>(in), {}); }
+        put_u32(vtx, 198, 0); // strip 0 index count
+        put_u32(vtx, 225, 0); // strip 1 index count
+        const auto path = dir / "empty_geometry.dx90.vtx";
+        write(path, vtx);
+        expect_load_error([&] { (void)libresource::model::load_static_model(mdl_bytes, vvd_bytes, path); },
+                          "empty-geometry");
+    }
+}
+
+// Builds a VVD whose fixup table reorders the raw vertex block.
+Bytes make_fixup_vvd(std::uint32_t checksum, int lod0_vertices,
+                     const std::vector<std::array<int, 3>>& fixups,
+                     const std::vector<std::array<float, 3>>& raw_positions) {
+    Bytes vvd(64 + static_cast<std::size_t>(fixups.size()) * 12 + raw_positions.size() * 48, 0);
+    put_u32(vvd, 0, 0x56534449U); put_u32(vvd, 4, 4); put_u32(vvd, 8, checksum);
+    put_u32(vvd, 12, 1); put_u32(vvd, 16, static_cast<std::uint32_t>(lod0_vertices));
+    put_u32(vvd, 48, static_cast<std::uint32_t>(fixups.size()));
+    const auto fixup_offset = 64;
+    put_u32(vvd, 52, static_cast<std::uint32_t>(fixup_offset));
+    const auto vertex_offset = fixup_offset + static_cast<int>(fixups.size()) * 12;
+    put_u32(vvd, 56, static_cast<std::uint32_t>(vertex_offset));
+    for (std::size_t i = 0; i < fixups.size(); ++i) {
+        put_u32(vvd, fixup_offset + i * 12, static_cast<std::uint32_t>(fixups[i][0]));
+        put_u32(vvd, fixup_offset + i * 12 + 4, static_cast<std::uint32_t>(fixups[i][1]));
+        put_u32(vvd, fixup_offset + i * 12 + 8, static_cast<std::uint32_t>(fixups[i][2]));
+    }
+    for (std::size_t i = 0; i < raw_positions.size(); ++i) {
+        const auto base = vertex_offset + static_cast<int>(i) * 48;
+        for (std::size_t axis = 0; axis < 3; ++axis)
+            put_f32(vvd, base + 16 + axis * 4, raw_positions[i][axis]);
+        put_f32(vvd, base + 36, 1);
+    }
+    return vvd;
+}
+
+void test_vvd_fixup_cases(const std::filesystem::path& dir) {
+    constexpr std::uint32_t checksum = 0x12345678U;
+    // Fixup records concatenate in table order: LOD0 vertex 0 comes from raw
+    // vertex 2, vertices 1..2 from raw vertices 0..1. Uses the 3-vertex tiny
+    // model so the model vertex budget stays satisfied.
+    const auto vvd = make_fixup_vvd(checksum, 3,
+        {{0, 2, 1}, {1, 0, 2}},
+        {{{0, 0, 0}}, {{1, 0, 0}}, {{2, 0, 0}}});
+    const auto path = dir / "fixup.vvd";
+    write(path, vvd);
+    const auto model = libresource::model::load_static_model(
+        dir / "tiny.mdl", path, dir / "tiny.dx90.vtx");
+    require(model.meshes[0].vertices[0].position[0] == 2.0F &&
+            model.meshes[0].vertices[1].position[0] == 0.0F &&
+            model.meshes[0].vertices[2].position[0] == 1.0F,
+            "VVD fixups must reconstruct LOD0 vertices in table order");
+    {   // Fixup source range beyond the vertex block.
+        const auto bad = make_fixup_vvd(checksum, 3, {{0, 2, 2}},
+            {{{0, 0, 0}}, {{1, 0, 0}}, {{2, 0, 0}}});
+        const auto bad_path = dir / "fixup_range.vvd";
+        write(bad_path, bad);
+        expect_load_error([&] {
+            (void)libresource::model::load_static_model(dir / "tiny.mdl", bad_path,
+                                                        dir / "tiny.dx90.vtx");
+        }, "invalid-fixup");
+    }
+    {   // Fixups that do not cover every LOD0 vertex. The LOD0 block must
+        // still be present so the failure comes from coverage, not truncation.
+        const auto bad = make_fixup_vvd(checksum, 4, {{0, 0, 2}},
+            {{{0, 0, 0}}, {{1, 0, 0}}, {{2, 0, 0}}, {{3, 0, 0}}});
+        const auto bad_path = dir / "fixup_coverage.vvd";
+        write(bad_path, bad);
+        expect_load_error([&] {
+            (void)libresource::model::load_static_model(dir / "tiny.mdl", bad_path,
+                                                        dir / "tiny.dx90.vtx");
+        }, "invalid-fixup");
+    }
+}
+
+void test_append_transforms() {
+    using libresource::model::StaticModel;
+    using libresource::model::Mesh;
+    StaticModel unit;
+    Mesh mesh;
+    mesh.name = "unit";
+    mesh.material_name = "unitmat";
+    mesh.vertices = {
+        {{1.0F, 0.0F, 0.0F}, {0.0F, 0.0F, 1.0F}, {0.0F, 0.0F}},
+        {{0.0F, 1.0F, 0.0F}, {0.0F, 0.0F, 1.0F}, {0.0F, 0.0F}},
+        {{0.0F, 0.0F, 1.0F}, {0.0F, 0.0F, 1.0F}, {0.0F, 0.0F}},
+    };
+    mesh.indices = {0, 1, 2};
+    unit.meshes.push_back(mesh);
+    unit.triangles = 1;
+    unit.body_parts = 1;
+    unit.source_meshes = 1;
+    const auto shared = std::make_shared<const StaticModel>(unit);
+
+    const auto place = [&](const std::array<float, 3>& origin,
+                           const std::array<float, 3>& angles) {
+        libresource::bsp::TriangleMesh world;
+        libresource::model::append_placed_models(
+            world, {libresource::model::PlacedModel{"unit", origin, angles, shared}});
+        require(world.vertices.size() == 3, "placement must append the model vertices");
+        return world.vertices;
+    };
+
+    {   // Identity.
+        const auto vertices = place({0, 0, 0}, {0, 0, 0});
+        require(vertices[0].position[0] == 1.0F && vertices[1].position[1] == 1.0F &&
+                vertices[2].position[2] == 1.0F, "identity placement must not move vertices");
+    }
+    {   // Translation only.
+        const auto vertices = place({10, 20, 30}, {0, 0, 0});
+        require(vertices[0].position[0] == 11.0F && vertices[0].position[1] == 20.0F &&
+                vertices[0].position[2] == 30.0F &&
+                vertices[1].position[0] == 10.0F && vertices[1].position[1] == 21.0F &&
+                vertices[2].position[2] == 31.0F, "translation must offset every axis");
+    }
+    {   // Yaw +90 degrees: +X turns to +Y, +Y turns to -X (Source AngleMatrix).
+        const auto vertices = place({0, 0, 0}, {0, 90, 0});
+        require(std::abs(vertices[0].position[0]) < 1.0e-5F &&
+                std::abs(vertices[0].position[1] - 1.0F) < 1.0e-5F &&
+                std::abs(vertices[0].position[2]) < 1.0e-5F, "yaw 90 must map +X to +Y");
+        require(std::abs(vertices[1].position[0] + 1.0F) < 1.0e-5F &&
+                std::abs(vertices[1].position[1]) < 1.0e-5F, "yaw 90 must map +Y to -X");
+        require(std::abs(vertices[2].position[2] - 1.0F) < 1.0e-5F,
+                "yaw 90 must keep +Z");
+    }
+    {   // Pitch +90 degrees: (x, y, z) -> (z, y, -x); +X points down (-Z).
+        const auto vertices = place({0, 0, 0}, {90, 0, 0});
+        require(std::abs(vertices[0].position[2] + 1.0F) < 1.0e-5F &&
+                std::abs(vertices[0].position[0]) < 1.0e-5F,
+                "pitch 90 must map +X to -Z");
+        require(std::abs(vertices[2].position[0] - 1.0F) < 1.0e-5F,
+                "pitch 90 must map +Z to +X");
+    }
+    {   // Roll +90 degrees: (x, y, z) -> (x, -z, y); +Y points up (+Z).
+        const auto vertices = place({0, 0, 0}, {0, 0, 90});
+        require(std::abs(vertices[1].position[2] - 1.0F) < 1.0e-5F &&
+                std::abs(vertices[1].position[1]) < 1.0e-5F,
+                "roll 90 must map +Y to +Z");
+        require(std::abs(vertices[2].position[1] + 1.0F) < 1.0e-5F,
+                "roll 90 must map +Z to -Y");
+    }
+    {   // Combined pitch/yaw/roll checked against an independent transcription
+        // of the engine's AngleMatrix (source-sdk-2013 src/mathlib/
+        // mathlib_base.cpp): matrix = (YAW * PITCH) * ROLL.
+        const float pitch = 30.0F, yaw = 45.0F, roll = 15.0F;
+        const auto rad = [](float degrees) { return degrees * 3.14159265358979323846F / 180.0F; };
+        const float sp = std::sin(rad(pitch)), cp = std::cos(rad(pitch));
+        const float sy = std::sin(rad(yaw)), cy = std::cos(rad(yaw));
+        const float sr = std::sin(rad(roll)), cr = std::cos(rad(roll));
+        const std::array<std::array<float, 4>, 3> matrix{{
+            {{cp * cy, sp * sr * cy - cr * sy, sp * cr * cy + sr * sy, 0.0F}},
+            {{cp * sy, sp * sr * sy + cr * cy, sp * cr * sy - sr * cy, 0.0F}},
+            {{-sp, sr * cp, cr * cp, 0.0F}},
+        }};
+        const auto vertices = place({1, 2, 3}, {pitch, yaw, roll});
+        const std::array<std::array<float, 3>, 3> inputs{{
+            {{1, 0, 0}}, {{0, 1, 0}}, {{0, 0, 1}},
+        }};
+        for (std::size_t row = 0; row < 3; ++row) {
+            for (std::size_t column = 0; column < 3; ++column) {
+                const auto expected = matrix[column][0] * inputs[row][0] +
+                    matrix[column][1] * inputs[row][1] + matrix[column][2] * inputs[row][2] +
+                    (column == 0 ? 1.0F : column == 1 ? 2.0F : 3.0F);
+                require(std::abs(vertices[row].position[column] - expected) < 1.0e-4F,
+                        "combined rotation must match engine AngleMatrix");
+            }
+        }
+    }
+    {   // Two placements of the same shared model: indices rebased, shared
+        // material deduplicated into a single slot.
+        libresource::bsp::TriangleMesh world;
+        libresource::model::append_placed_models(world, {
+            libresource::model::PlacedModel{"a", {0, 0, 0}, {0, 0, 0}, shared},
+            libresource::model::PlacedModel{"b", {5, 0, 0}, {0, 0, 0}, shared},
+        });
+        require(world.vertices.size() == 6 && world.faces.size() == 2,
+                "both placements must be appended");
+        require(world.faces[1].first_index == 3, "second placement indices must be rebased");
+        require(world.indices == std::vector<std::uint32_t>({0, 1, 2, 3, 4, 5}),
+                "appended index buffers must chain");
+        require(world.materials.size() == 1 && world.materials[0].name == "unitmat",
+                "identical model materials must share one slot");
+        require(world.vertices[3].position[0] == 6.0F,
+                "second placement must apply its own origin");
+    }
+    {   // A model material that already exists in the world reuses its slot.
+        // Material slots dedupe by VMT path when present, otherwise by name.
+        libresource::bsp::TriangleMesh world;
+        world.materials.push_back({"unitmat", ""});
+        libresource::model::append_placed_models(
+            world, {libresource::model::PlacedModel{"a", {0, 0, 0}, {0, 0, 0}, shared}});
+        require(world.materials.size() == 1 && world.faces[0].material_index == 0,
+                "existing world material slot must be reused");
+    }
+}
+
+void test_path_and_companion_resolution(const std::filesystem::path& dir) {
+    namespace fs = std::filesystem;
+    const auto root = dir / "game_root";
+    fs::create_directories(root / "models");
+    for (const char* suffix : {".mdl", ".vvd", ".dx90.vtx"})
+        fs::copy_file(dir / (std::string("tiny") + suffix), root / "models" / (std::string("tiny") + suffix));
+    libresource::filesystem::GameFileSystem files;
+    files.mount_game_directory(root);
+
+    const auto place_and_count = [&](const std::vector<libresource::bsp::StaticPropInstance>& props,
+                                     libresource::model::StaticPropLoadStats* stats_out = nullptr) {
+        libresource::model::StaticPropLoadStats stats;
+        const auto placed = libresource::model::load_static_prop_models(files, props, {}, &stats);
+        if (stats_out) *stats_out = stats;
+        return placed;
+    };
+    {   // Missing "models/" prefix is retried.
+        const std::vector<libresource::bsp::StaticPropInstance> props{
+            {"tiny.mdl", {0, 0, 0}, {0, 0, 0}, 0}};
+        libresource::model::StaticPropLoadStats stats;
+        const auto placed = place_and_count(props, &stats);
+        require(placed.size() == 1 && stats.unique_models_loaded == 1,
+                "dictionary entry without models/ prefix must resolve");
+    }
+    {   // Missing extension is appended; backslash separators normalize.
+        const std::vector<libresource::bsp::StaticPropInstance> props{
+            {"models/tiny", {0, 0, 0}, {0, 0, 0}, 0},
+            {"models\\tiny.mdl", {1, 0, 0}, {0, 0, 0}, 0}};
+        libresource::model::StaticPropLoadStats stats;
+        const auto placed = place_and_count(props, &stats);
+        require(placed.size() == 2 && stats.unique_requests == 2 &&
+                stats.unique_models_loaded == 2 && stats.skipped_instances == 0,
+                "extension-less and backslash paths must both resolve");
+    }
+    {   // Wrong extension and doubled .mdl are rejected as invalid paths.
+        for (const char* bad : {"models/tiny.phy", "models/tiny.mdl.mdl"}) {
+            const std::vector<libresource::bsp::StaticPropInstance> props{
+                {bad, {0, 0, 0}, {0, 0, 0}, 0}};
+            libresource::model::StaticPropLoadStats stats;
+            const auto placed = place_and_count(props, &stats);
+            require(placed.empty() && stats.unique_models_failed == 1 && stats.skipped_instances == 1,
+                    "invalid model path must fail its single request");
+        }
+    }
+    {   // Partial failure accounting: every instance is either placed or skipped.
+        const std::vector<libresource::bsp::StaticPropInstance> props{
+            {"tiny.mdl", {0, 0, 0}, {0, 0, 0}, 0},
+            {"missing_one.mdl", {1, 0, 0}, {0, 0, 0}, 0},
+            {"missing_one.mdl", {2, 0, 0}, {0, 0, 0}, 0}, // duplicate request
+            {"missing_two.mdl", {3, 0, 0}, {0, 0, 0}, 0}};
+        libresource::model::StaticPropLoadStats stats;
+        const auto placed = place_and_count(props, &stats);
+        require(stats.instances_found == 4 && stats.unique_requests == 3,
+                "request accounting mismatch");
+        require(stats.unique_models_loaded == 1 && stats.unique_models_failed == 2,
+                "unique model accounting mismatch");
+        require(placed.size() == 1 && stats.placed_instances == 1 &&
+                stats.skipped_instances == 3,
+                "placed + skipped must account for every instance");
+    }
+    {   // VTX companion fallback: .dx70.vtx is accepted when .dx90 is absent.
+        const auto fallback_root = dir / "fallback_root";
+        fs::create_directories(fallback_root / "models");
+        fs::copy_file(dir / "tiny.mdl", fallback_root / "models" / "tiny.mdl");
+        fs::copy_file(dir / "tiny.vvd", fallback_root / "models" / "tiny.vvd");
+        fs::copy_file(dir / "tiny.dx90.vtx", fallback_root / "models" / "tiny.dx70.vtx");
+        libresource::filesystem::GameFileSystem fallback_files;
+        fallback_files.mount_game_directory(fallback_root);
+        const std::vector<libresource::bsp::StaticPropInstance> props{
+            {"tiny.mdl", {0, 0, 0}, {0, 0, 0}, 0}};
+        const auto placed = libresource::model::load_static_prop_models(fallback_files, props);
+        require(placed.size() == 1, "dx70 VTX companion must be probed as a fallback");
+    }
+    {   // The VXD (sw) and plain .vtx suffixes are probed too.
+        const auto sw_root = dir / "sw_root";
+        fs::create_directories(sw_root / "models");
+        fs::copy_file(dir / "tiny.mdl", sw_root / "models" / "tiny.mdl");
+        fs::copy_file(dir / "tiny.vvd", sw_root / "models" / "tiny.vvd");
+        fs::copy_file(dir / "tiny.dx90.vtx", sw_root / "models" / "tiny.sw.vtx");
+        libresource::filesystem::GameFileSystem sw_files;
+        sw_files.mount_game_directory(sw_root);
+        const std::vector<libresource::bsp::StaticPropInstance> props{
+            {"tiny.mdl", {0, 0, 0}, {0, 0, 0}, 0}};
+        const auto placed = libresource::model::load_static_prop_models(sw_files, props);
+        require(placed.size() == 1, "sw VTX companion must be probed as a fallback");
+    }
+}
+} // namespace
 
 int main() {
     const auto dir = std::filesystem::temp_directory_path() / "libresource_model_tests";
@@ -276,6 +800,13 @@ int main() {
     std::string actual_header(11, '\0');
     texture_ppm.read(actual_header.data(), static_cast<std::streamsize>(actual_header.size()));
     require(actual_header == "P6\n1 1\n255\n");
+
+    make_multi_mesh_files(dir);
+    test_multi_mesh_decode(dir);
+    test_negative_model_cases(dir);
+    test_vvd_fixup_cases(dir);
+    test_append_transforms();
+    test_path_and_companion_resolution(dir);
 
     bool rejected = false;
     auto vtx = std::filesystem::path(dir / "tiny.dx90.vtx");

@@ -131,7 +131,7 @@ endif()
 
 if(LIBRESOURCE_BUILD_TESTS)
     enable_testing()
-    foreach(test_name IN ITEMS vpk filesystem bsp player pakfile material vtf visibility model)
+    foreach(test_name IN ITEMS vpk filesystem bsp player pakfile material vtf visibility model static_props)
         add_executable(libresource_${test_name}_tests tests/${test_name}_tests.cpp)
         target_link_libraries(libresource_${test_name}_tests PRIVATE libresource_core)
         add_test(NAME libresource_${test_name}_tests COMMAND libresource_${test_name}_tests)

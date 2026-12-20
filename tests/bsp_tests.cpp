@@ -159,7 +159,11 @@ int main() {
 
         std::vector<std::uint8_t> game_directory;
         put32(game_directory, 1); // one game-lump entry
-        put32(game_directory, 0x70727073U); // sprp
+        // The sprp fourCC is written as the independently verified physical
+        // bytes 70 72 70 73 (little-endian integer 0x73707270 == conventional
+        // 'sprp'), NOT composed through the production FourCC helper, so this
+        // fixture catches byte-order regressions in the parser.
+        game_directory.insert(game_directory.end(), {0x70, 0x72, 0x70, 0x73});
         put16(game_directory, 0); put16(game_directory, 4); // flags, static-prop version
         put32(game_directory, 0); put32(game_directory, 0); // patched absolute offset and length
         append_lump(bytes, 35, game_directory);

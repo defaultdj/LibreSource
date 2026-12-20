@@ -436,8 +436,10 @@ void inspect_map(libresource::filesystem::GameFileSystem& files, const std::stri
         const auto mesh = libresource::bsp::build_triangle_mesh(map);
         std::vector<libresource::bsp::StaticPropInstance> static_props;
         std::string static_props_error;
-        try { static_props = map.static_props(); }
+        libresource::bsp::StaticPropInspection static_prop_inspection;
+        try { static_props = map.static_props(std::nullopt, &static_prop_inspection); }
         catch (const std::exception& error) { static_props_error = error.what(); }
+        std::cerr << static_prop_inspection.describe();
         std::string message;
         for (const auto& entity : map.entities()) {
             if (entity.value("classname") == "worldspawn") {

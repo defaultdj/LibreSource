@@ -1,7 +1,9 @@
 #include "libresource/render/realtime_scene.hpp"
+#include "libresource/model/scene.hpp"
 
 #include <cmath>
 #include <cstdint>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -114,10 +116,56 @@ void test_camera_matrices() {
 }
 }
 
+// LS-004: static-prop model geometry must batch together with world geometry
+// in the realtime scene while keeping per-material transparency semantics.
+void test_combined_world_and_model_scene() {
+    using libresource::bsp::TriangleMesh;
+    TriangleMesh combined = make_mesh(); // 3 world materials, 6 faces, 18 indices
+    libresource::model::StaticModel unit;
+    libresource::model::Mesh model_mesh;
+    model_mesh.name = "prop";
+    model_mesh.material_name = "model_mat";
+    model_mesh.vertices = {
+        {{1.0F, 0.0F, 0.0F}, {0.0F, 0.0F, 1.0F}, {0.0F, 0.0F}},
+        {{0.0F, 1.0F, 0.0F}, {0.0F, 0.0F, 1.0F}, {0.0F, 0.0F}},
+        {{0.0F, 0.0F, 1.0F}, {0.0F, 0.0F, 1.0F}, {0.0F, 0.0F}},
+    };
+    model_mesh.indices = {0, 1, 2};
+    unit.meshes.push_back(model_mesh);
+    unit.triangles = 1;
+    unit.body_parts = 1;
+    unit.source_meshes = 1;
+    const auto shared = std::make_shared<const libresource::model::StaticModel>(unit);
+    libresource::model::append_placed_models(
+        combined, {libresource::model::PlacedModel{"prop", {0, 0, 0}, {0, 0, 0}, shared}});
+    require(combined.materials.size() == 4, "model material must be appended to the world materials");
+    require(combined.indices.size() == 21, "combined scene must chain world and model indices");
+
+    const auto prepared = libresource::render::prepare_realtime_scene(combined, {}, {});
+    require(prepared.opaque_batches.size() == 4,
+            "three world materials plus the model material must form four opaque batches");
+    require(prepared.source_drawable_index_count == 21 &&
+            prepared.indices.size() == 21,
+            "batching must keep every world and model index");
+
+    // The model's material becomes translucent: its face moves to the
+    // transparent pass while the world faces stay opaque.
+    const std::vector<std::uint8_t> translucent{0, 0, 0, 1};
+    const auto prepared_translucent = libresource::render::prepare_realtime_scene(combined, {}, translucent);
+    require(prepared_translucent.opaque_batches.size() == 3,
+            "translucent model face must leave the opaque batches");
+    require(prepared_translucent.transparent_faces.size() == 1 &&
+            prepared_translucent.transparent_faces[0].material_index == 3,
+            "exactly the model face must be scheduled for transparent sorting");
+    require(prepared_translucent.source_drawable_index_count == 21,
+            "transparent scheduling must not drop drawable indices");
+}
+
 int main() {
     test_opaque_material_batches();
     test_transparency_and_alpha_test();
     test_invalid_drawable_geometry_is_rejected();
+    test_combined_world_and_model_scene();
     test_camera_matrices();
     return 0;
 }

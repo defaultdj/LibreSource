@@ -4,10 +4,25 @@
 #include <cstdint>
 #include <filesystem>
 #include <span>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace libresource::model {
+
+// Model decoding failure with a stable machine-readable category such as
+// "missing-mdl", "unsupported-mdl-version", "checksum-mismatch",
+// "invalid-fixup", "invalid-strip", "empty-geometry" or "invalid-data".
+class LoadError : public std::runtime_error {
+public:
+    LoadError(std::string category, const std::string& message)
+        : std::runtime_error(message), category_(std::move(category)) {}
+    [[nodiscard]] const std::string& category() const noexcept { return category_; }
+
+private:
+    std::string category_;
+};
 
 struct Vertex {
     std::array<float, 3> position{};
@@ -31,8 +46,13 @@ struct StaticModel {
 };
 
 // Loads Source SDK 2013 studio models (MDL v48, VVD v4, VTX v7), LOD 0,
-// using the first model in each body part. This is a bind-pose static preview:
-// bone transforms, flexes, materials and animation are intentionally omitted.
+// using model zero of each body part — the default bodygroup selection;
+// mutually exclusive bodygroup alternatives are never rendered together.
+// Material slots are resolved through the MDL skin family table; an
+// out-of-range skin request wraps deterministically to an existing family.
+// This is a bind-pose static preview: bone transforms, flexes and animation
+// are intentionally omitted. Failures throw LoadError with a stable category
+// ("unsupported-mdl-version", "checksum-mismatch", "invalid-fixup", ...).
 [[nodiscard]] StaticModel load_static_model(std::span<const std::uint8_t> mdl_bytes,
                                             std::span<const std::uint8_t> vvd_bytes,
                                             std::span<const std::uint8_t> vtx_bytes,

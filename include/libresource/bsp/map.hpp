@@ -52,6 +52,58 @@ struct StaticPropInstance {
     std::int32_t skin{};
 };
 
+// Outcome of inspecting the BSP Game Lump static-prop (sprp) payload. A valid
+// empty result (empty_static_props) is distinct from every decoding failure.
+enum class StaticPropStatus {
+    parsed,                     // sprp payload decoded; see parsed/rejected counts
+    no_game_lump,               // BSP has no Game Lump (lump 35 is empty)
+    no_static_props_entry,      // Game Lump exists but contains no sprp entry
+    empty_static_props,         // sprp exists and is valid but declares zero records
+    unsupported_version,        // static-prop record version is not supported
+    unsupported_compression,    // sprp entry uses the compressed Game Lump flag
+    unsupported_record_layout,  // payload does not divide into whole records
+    invalid_directory,          // invalid or truncated Game Lump directory
+    invalid_dictionary,         // invalid model dictionary block
+    invalid_leaf_data,          // invalid leaf reference block
+    invalid_records,            // invalid or truncated static prop records
+    invalid_model_references,   // every record referenced an invalid dictionary slot
+    decode_failure              // other decoding failure (see message)
+};
+
+// Human-readable one-word status label, e.g. "parsed", "invalid_records".
+[[nodiscard]] const char* static_prop_status_name(StaticPropStatus status) noexcept;
+
+// One Game Lump directory entry as stored in the BSP.
+struct GameLumpEntryInfo {
+    std::string logical_id;     // fourCC characters in logical order, e.g. "sprp"
+    std::uint32_t numeric_id{}; // little-endian file integer, e.g. 0x73707270 for sprp
+    std::uint16_t flags{};
+    std::uint16_t version{};
+    std::uint32_t file_offset{}; // absolute offset from the start of the BSP file
+    std::uint32_t file_length{};
+    bool offset_in_bounds{};     // offset + length fits inside the file
+};
+
+// Structured companion result for Map::static_props / Map::inspect_static_props.
+struct StaticPropInspection {
+    StaticPropStatus status{StaticPropStatus::decode_failure};
+    std::string message;                  // human-readable detail / first failure reason
+    bool game_lump_present{};
+    std::uint32_t game_lump_entry_count{};
+    std::vector<GameLumpEntryInfo> game_lump_entries;
+    bool static_props_entry_found{};
+    std::uint16_t static_props_flags{};
+    std::uint16_t static_props_version{};
+    std::uint32_t record_stride{};
+    std::uint32_t dictionary_entries{};
+    std::uint32_t leaf_references{};
+    std::uint32_t declared_instances{};
+    std::uint32_t parsed_instances{};
+    std::uint32_t rejected_instances{};
+    // Multi-line [BSP]/[GameLump]/[StaticProps] diagnostic report.
+    [[nodiscard]] std::string describe() const;
+};
+
 struct PlayerSpawnPoint {
     std::array<float, 3> origin{};
     float yaw_degrees{};
@@ -88,7 +140,14 @@ public:
     [[nodiscard]] std::span<const std::uint8_t> lump_bytes(std::size_t index) const;
     [[nodiscard]] std::vector<std::string> face_materials() const;
     [[nodiscard]] std::vector<MaterialReference> materials() const;
-    [[nodiscard]] std::vector<StaticPropInstance> static_props(std::optional<std::uint32_t> visibility_cluster = std::nullopt) const;
+    // Parses the sprp Game Lump. When inspection is provided it is filled with
+    // structured diagnostics even when parsing throws. Structural failures throw
+    // std::runtime_error; record-level rejections are counted, not thrown.
+    [[nodiscard]] std::vector<StaticPropInstance> static_props(
+        std::optional<std::uint32_t> visibility_cluster = std::nullopt,
+        StaticPropInspection* inspection = nullptr) const;
+    // Non-throwing companion inspection used by diagnostics and CLI tooling.
+    [[nodiscard]] StaticPropInspection inspect_static_props() const;
     // Returns recognized Source player start entities with parsed origin and yaw.
     [[nodiscard]] std::vector<PlayerSpawnPoint> player_spawn_points() const;
     // Builds and caches world-model collision bounds/BVH before interactive movement.
