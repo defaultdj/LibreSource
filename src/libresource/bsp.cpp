@@ -901,18 +901,19 @@ std::vector<StaticPropInstance> Map::static_props(std::optional<std::uint32_t> v
                 throw fail(StaticPropStatus::decode_failure, "malformed BSP leaf lump while filtering static props");
         }
         const auto prop_count = read_count("static-prop instance list", StaticPropStatus::invalid_records);
+        info.declared_instances = prop_count;
         const auto remaining = data.size() - cursor;
-        if (static_cast<std::uint64_t>(prop_count) * record_size > remaining)
+        const auto expected_bytes = static_cast<std::uint64_t>(prop_count) * record_size;
+        if (expected_bytes > remaining)
             throw fail(StaticPropStatus::invalid_records,
                        "static-prop records exceed lump bounds (declared " + std::to_string(prop_count) +
                            " x " + std::to_string(record_size) + " bytes, only " +
                            std::to_string(remaining) + " bytes remain)");
-        if (remaining % record_size != 0)
+        if (expected_bytes < remaining)
             throw fail(StaticPropStatus::unsupported_record_layout,
-                       "static-prop payload does not divide into whole " + std::to_string(record_size) +
-                           "-byte records (" + std::to_string(remaining % record_size) +
-                           " trailing bytes)");
-        info.declared_instances = prop_count;
+                       "static-prop payload exceeds declared " + std::to_string(prop_count) +
+                           " x " + std::to_string(record_size) + " bytes (" +
+                           std::to_string(remaining - expected_bytes) + " trailing bytes)");
         result.reserve(result.size() + prop_count);
         std::uint32_t parsed_instances = 0;
         std::uint32_t rejected_instances = 0;

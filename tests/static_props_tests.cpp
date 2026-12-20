@@ -424,6 +424,23 @@ void test_payload_structure_failures() {
         require(result.inspection.status == libresource::bsp::StaticPropStatus::invalid_records,
                 "expected invalid_records");
     }
+    // Extra complete records used to pass the stride divisibility check.
+    for (const std::uint16_t version : {4, 5, 6, 10}) {
+        for (const int declared : {0, 1}) {
+            const std::vector<RecordSpec> records(declared + 1);
+            const auto payload = make_sprp_payload(version, {"models/a.mdl"}, {}, records, declared);
+            const auto bsp = build_bsp({sprp_entry(version, payload)});
+            const auto result = run_static_props(bsp);
+            require(result.threw, "undeclared complete record must throw");
+            const auto info = run_inspection(bsp);
+            require(info.status == libresource::bsp::StaticPropStatus::unsupported_record_layout &&
+                    result.inspection.status == info.status, "both APIs must report excess payload");
+            require(info.declared_instances == static_cast<std::uint32_t>(declared) &&
+                    info.parsed_instances == 0, "retain the declared count without parsing a prefix");
+            require(contains(info.message, std::to_string(info.record_stride) + " trailing bytes"),
+                    "diagnostic must count all trailing bytes");
+        }
+    }
     {   // Trailing bytes that do not divide into whole 64-byte records.
         const Bytes payload = make_sprp_payload(6, {"models/a.mdl"}, {0},
             {{{0, 0, 0}, {0, 0, 0}, 0, 0, 1, 0}}, -1, 3);
