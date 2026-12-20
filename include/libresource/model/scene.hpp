@@ -58,20 +58,35 @@ void write_scene_obj(const bsp::TriangleMesh& world, const std::vector<PlacedMod
                      const std::filesystem::path& output_path,
                      const std::unordered_map<std::string, std::string>& diffuse_texture_files = {});
 
+// Six square RGBA8 faces packed in cube layer order (+X, -X, +Y, -Y, +Z, -Z).
+struct SkyCubemap {
+    std::uint32_t size{};
+    std::vector<std::uint8_t> pixels;
+};
+
+enum class WaterSide : std::uint8_t { none, above, below };
+
 struct SceneMaterialTextures {
     std::vector<texture::RgbaTexture> base;
     std::vector<std::optional<texture::RgbaTexture>> secondary;
     std::vector<std::uint8_t> alpha_test;
     std::vector<float> alpha_test_reference;
     std::vector<std::uint8_t> translucent;
+    std::optional<SkyCubemap> sky;
+    // Water slots store a tint/opacity texel in base and an optional normal map in secondary.
+    std::vector<WaterSide> water;
 };
 
-// Loads diffuse maps, optional $basetexture2 maps, and basic VMT alpha-test settings.
+// Loads diffuse maps, optional $basetexture2 maps, basic VMT alpha-test settings,
+// and a complete LDR cubemap when world sky polygons are present.
 // Progress is reported from material-loading workers; callback invocations are serialized.
 using SceneMaterialProgress = std::function<void(std::size_t completed, std::size_t total)>;
 [[nodiscard]] SceneMaterialTextures load_scene_material_texture_sets(
     const bsp::TriangleMesh& scene, filesystem::GameFileSystem& game_files,
     const SceneMaterialProgress& progress = {});
+// Static previews have no sky or water pipeline. Keep secondary slots diffuse-only.
+[[nodiscard]] SceneMaterialTextures load_offscreen_materials(
+    const bsp::TriangleMesh& scene, filesystem::GameFileSystem& game_files);
 // Convenience loader for clients that only need a single diffuse image per material.
 [[nodiscard]] std::vector<texture::RgbaTexture> load_scene_material_textures(
     const bsp::TriangleMesh& scene, filesystem::GameFileSystem& game_files);

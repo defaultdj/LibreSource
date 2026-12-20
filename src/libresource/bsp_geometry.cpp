@@ -98,6 +98,12 @@ TriangleMesh build_triangle_mesh(const Map& map, std::optional<std::uint32_t> vi
     }
 
     TriangleMesh mesh;
+    for (const auto& entity : map.entities()) {
+        if (lower(entity.value("classname")) == "worldspawn") {
+            mesh.sky.name = entity.value("skyname");
+            break;
+        }
+    }
     mesh.materials.push_back({"__fallback__", {}});
     std::map<std::string, std::uint32_t> material_indices;
     for (const auto& reference : map.materials()) {
@@ -119,6 +125,7 @@ TriangleMesh build_triangle_mesh(const Map& map, std::optional<std::uint32_t> vi
         const auto edge_total = u16(face + 8);
         const auto texinfo = std::bit_cast<std::int16_t>(u16(face + 10));
         const auto dispinfo = std::bit_cast<std::int16_t>(u16(face + 12));
+        bool sky = false;
         if (texinfo >= 0) {
             const auto offset = static_cast<std::size_t>(texinfo) * 72;
             if (offset + 72 > texinfo_data.size())
@@ -128,7 +135,8 @@ TriangleMesh build_triangle_mesh(const Map& map, std::optional<std::uint32_t> vi
             constexpr std::uint32_t surf_sky = 0x0004;
             constexpr std::uint32_t surf_nodraw = 0x0080;
             constexpr std::uint32_t surf_skip = 0x0200;
-            if ((surface_flags & (surf_sky2d | surf_sky | surf_nodraw | surf_skip)) != 0) {
+            sky = (surface_flags & (surf_sky2d | surf_sky)) != 0;
+            if ((surface_flags & (surf_nodraw | surf_skip)) != 0) {
                 ++mesh.stats.skipped_faces;
                 continue;
             }
@@ -157,6 +165,19 @@ TriangleMesh build_triangle_mesh(const Map& map, std::optional<std::uint32_t> vi
             previous_end = end_vertex;
         }
         if (previous_end != polygon.front()) throw std::runtime_error("BSP face surfedge chain does not close");
+        if (sky) {
+            auto& positions = mesh.sky.positions;
+            if (positions.size() > std::numeric_limits<std::uint32_t>::max() - 3 * (polygon.size() - 2))
+                throw std::runtime_error("BSP sky exceeds 32-bit draw limits");
+            for (std::size_t i = 2; i < polygon.size(); ++i) {
+                positions.push_back(source_vertices[polygon.front()].position);
+                positions.push_back(source_vertices[polygon[i - 1]].position);
+                positions.push_back(source_vertices[polygon[i]].position);
+            }
+            ++mesh.sky.face_count;
+            ++mesh.stats.skipped_faces; // Excluded from ordinary world geometry.
+            continue;
+        }
         if (mesh.vertices.size() > std::numeric_limits<std::uint32_t>::max() - polygon.size())
             throw std::runtime_error("BSP mesh exceeds 32-bit vertex index range");
 

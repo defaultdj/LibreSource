@@ -129,6 +129,14 @@ struct RealtimeRenderer::Impl {
     BufferResource index_buffer;
     std::vector<ImageResource> base_textures;
     std::vector<ImageResource> secondary_textures;
+    ImageResource sky_texture;
+    VkSampler sky_sampler{VK_NULL_HANDLE};
+    VkPipeline sky_pipeline{VK_NULL_HANDLE};
+    VkPipeline water_pipeline{VK_NULL_HANDLE};
+    std::vector<model::WaterSide> water;
+    const std::chrono::steady_clock::time_point start_time = std::chrono::steady_clock::now();
+    VkDeviceSize sky_vertex_offset{};
+    std::uint32_t sky_vertex_count{};
     VkSampler sampler{VK_NULL_HANDLE};
     VkDescriptorSetLayout descriptor_layout{VK_NULL_HANDLE};
     VkDescriptorPool descriptor_pool{VK_NULL_HANDLE};
@@ -171,6 +179,9 @@ struct RealtimeRenderer::Impl {
         if (!textures.translucent.empty() && textures.translucent.size() != material_count)
             throw std::runtime_error("translucency flags do not match scene materials");
 
+        if (!textures.water.empty() && textures.water.size() != material_count)
+            throw std::runtime_error("water slots do not match scene materials");
+        water = textures.water;
         alpha_test = textures.alpha_test;
         alpha_reference = textures.alpha_test_reference;
         translucent = textures.translucent;
@@ -209,10 +220,24 @@ struct RealtimeRenderer::Impl {
         for (const auto& image : textures.secondary) if (image) validate_texture(*image);
         const auto secondary_count = static_cast<std::size_t>(std::count_if(textures.secondary.begin(), textures.secondary.end(),
             [](const auto& item) { return item.has_value(); }));
-        if (base.size() + secondary_count > std::numeric_limits<std::uint32_t>::max())
+        if (textures.sky) {
+            const auto size = textures.sky->size;
+            if (!size || size > properties.limits.maxImageDimensionCube ||
+                textures.sky->pixels.size() / 24 != std::uint64_t{size} * size ||
+                textures.sky->pixels.size() % 24 != 0)
+                throw std::runtime_error("invalid sky cubemap dimensions");
+            if (mesh.sky.positions.empty() || mesh.sky.positions.size() % 3 ||
+                mesh.sky.positions.size() > std::numeric_limits<std::uint32_t>::max())
+                throw std::runtime_error("invalid sky triangle list");
+            sky_vertex_count = static_cast<std::uint32_t>(mesh.sky.positions.size());
+            sky_vertex_offset = stats.vertex_bytes;
+            stats.vertex_bytes += VkDeviceSize{sky_vertex_count} * sizeof(mesh.sky.positions.front());
+        }
+        const auto image_count = base.size() + secondary_count + textures.sky.has_value();
+        if (image_count > std::numeric_limits<std::uint32_t>::max())
             throw std::runtime_error("scene has too many GPU texture images");
-        stats.texture_count = static_cast<std::uint32_t>(base.size() + secondary_count);
-        stats.texture_bytes = 0;
+        stats.texture_count = static_cast<std::uint32_t>(image_count);
+        stats.texture_bytes = textures.sky ? textures.sky->pixels.size() : 0;
         for (const auto& image : base) stats.texture_bytes += image.pixels.size();
         for (const auto& image : textures.secondary) if (image) stats.texture_bytes += image->pixels.size();
         for (const float reference : alpha_reference)
@@ -226,8 +251,6 @@ struct RealtimeRenderer::Impl {
             throw std::runtime_error("Vulkan surface has a zero drawable extent during initialization");
         create_frames();
         initialized = true;
-        stats.vertex_bytes = static_cast<std::uint64_t>(mesh.vertices.size()) * sizeof(bsp::MeshVertex);
-        stats.index_bytes = static_cast<std::uint64_t>(prepared.indices.size()) * sizeof(std::uint32_t);
     }
 
     std::uint32_t find_memory_type(std::uint32_t filter, VkMemoryPropertyFlags flags) const {
@@ -262,14 +285,15 @@ struct RealtimeRenderer::Impl {
     }
 
     void create_image(std::uint32_t width, std::uint32_t height, VkFormat format,
-                      VkImageUsageFlags usage, VkImageAspectFlags aspect, ImageResource& output) {
+                      VkImageUsageFlags usage, VkImageAspectFlags aspect, ImageResource& output, bool cube = false) {
         VkImageCreateInfo info{};
         info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
         info.imageType = VK_IMAGE_TYPE_2D;
         info.format = format;
         info.extent = {width, height, 1};
         info.mipLevels = 1;
-        info.arrayLayers = 1;
+        info.arrayLayers = cube ? 6U : 1U;
+        if (cube) info.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
         info.samples = VK_SAMPLE_COUNT_1_BIT;
         info.tiling = VK_IMAGE_TILING_OPTIMAL;
         info.usage = usage;
@@ -287,9 +311,9 @@ struct RealtimeRenderer::Impl {
         VkImageViewCreateInfo view{};
         view.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
         view.image = output.image;
-        view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        view.viewType = cube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D;
         view.format = format;
-        view.subresourceRange = {aspect, 0, 1, 0, 1};
+        view.subresourceRange = {aspect, 0, 1, 0, info.arrayLayers};
         check(vkCreateImageView(device, &view, nullptr, &output.view), "vkCreateImageView");
     }
 
@@ -335,7 +359,7 @@ struct RealtimeRenderer::Impl {
             expected_swap_images = std::min(expected_swap_images, swap_support.capabilities.maxImageCount);
         const auto secondary_image_count = static_cast<std::uint64_t>(std::count_if(
             textures.secondary.begin(), textures.secondary.end(), [](const auto& item) { return item.has_value(); }));
-        const auto estimated_allocations = 3ULL + base.size() + secondary_image_count + expected_swap_images;
+        const auto estimated_allocations = 3ULL + base.size() + secondary_image_count + textures.sky.has_value() + expected_swap_images;
         if (estimated_allocations > properties.limits.maxMemoryAllocationCount)
             throw std::runtime_error("scene and swapchain would exceed VkPhysicalDeviceLimits::maxMemoryAllocationCount");
 
@@ -361,6 +385,7 @@ struct RealtimeRenderer::Impl {
         for (std::size_t i = 0; i < base.size(); ++i) base_offsets[i] = reserve_payload(base[i].pixels.size());
         for (std::size_t i = 0; i < textures.secondary.size(); ++i)
             if (textures.secondary[i]) secondary_offsets[i] = reserve_payload(textures.secondary[i]->pixels.size());
+        const auto sky_offset = textures.sky ? reserve_payload(textures.sky->pixels.size()) : 0;
         if (upload_bytes == 0) throw std::runtime_error("realtime scene upload buffer is empty");
         if constexpr (sizeof(std::size_t) > sizeof(VkDeviceSize)) {
             if (upload_bytes > static_cast<std::size_t>(std::numeric_limits<VkDeviceSize>::max()))
@@ -373,7 +398,12 @@ struct RealtimeRenderer::Impl {
         void* mapped = nullptr;
         check(vkMapMemory(device, staging.memory, 0, upload_bytes, 0, &mapped), "vkMapMemory(scene staging)");
         auto* destination = static_cast<std::uint8_t*>(mapped);
-        std::memcpy(destination, mesh.vertices.data(), static_cast<std::size_t>(stats.vertex_bytes));
+        std::memcpy(destination, mesh.vertices.data(), mesh.vertices.size() * sizeof(bsp::MeshVertex));
+        if (textures.sky) {
+            std::memcpy(destination + sky_vertex_offset, mesh.sky.positions.data(),
+                        mesh.sky.positions.size() * sizeof(mesh.sky.positions.front()));
+            std::memcpy(destination + sky_offset, textures.sky->pixels.data(), textures.sky->pixels.size());
+        }
         std::memcpy(destination + stats.vertex_bytes, prepared.indices.data(), static_cast<std::size_t>(stats.index_bytes));
         for (std::size_t i = 0; i < base.size(); ++i)
             std::memcpy(destination + base_offsets[i], base[i].pixels.data(), base[i].pixels.size());
@@ -417,6 +447,15 @@ struct RealtimeRenderer::Impl {
         sampler_info.maxLod = 0.0F;
         check(vkCreateSampler(device, &sampler_info, nullptr, &sampler), "vkCreateSampler");
 
+        if (textures.sky) {
+            create_image(textures.sky->size, textures.sky->size, kTextureFormat,
+                         VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                         VK_IMAGE_ASPECT_COLOR_BIT, sky_texture, true);
+            sampler_info.addressModeU = sampler_info.addressModeV = sampler_info.addressModeW =
+                VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            check(vkCreateSampler(device, &sampler_info, nullptr, &sky_sampler), "vkCreateSampler(sky)");
+        }
+
         VkCommandPool upload_pool = VK_NULL_HANDLE;
         VkCommandBuffer command = VK_NULL_HANDLE;
         VkFence upload_fence = VK_NULL_HANDLE;
@@ -451,8 +490,8 @@ struct RealtimeRenderer::Impl {
                                  0, 0, nullptr, static_cast<std::uint32_t>(buffer_barriers.size()),
                                  buffer_barriers.data(), 0, nullptr);
 
-            const auto upload_texture = [&](const ImageResource& image, const texture::RgbaTexture& source,
-                                            VkDeviceSize source_offset) {
+            const auto upload_texture = [&](const ImageResource& image, VkExtent3D extent,
+                                            VkDeviceSize source_offset, std::uint32_t layers = 1) {
                 VkImageMemoryBarrier to_transfer{};
                 to_transfer.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
                 to_transfer.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -461,13 +500,13 @@ struct RealtimeRenderer::Impl {
                 to_transfer.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                 to_transfer.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                 to_transfer.image = image.image;
-                to_transfer.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                to_transfer.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers};
                 vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                      0, 0, nullptr, 0, nullptr, 1, &to_transfer);
                 VkBufferImageCopy region{};
                 region.bufferOffset = source_offset;
-                region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-                region.imageExtent = {source.width, source.height, 1};
+                region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, layers};
+                region.imageExtent = extent;
                 vkCmdCopyBufferToImage(command, staging.buffer, image.image,
                                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
                 VkImageMemoryBarrier to_shader{};
@@ -479,14 +518,18 @@ struct RealtimeRenderer::Impl {
                 to_shader.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                 to_shader.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                 to_shader.image = image.image;
-                to_shader.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                to_shader.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers};
                 vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                                      0, 0, nullptr, 0, nullptr, 1, &to_shader);
             };
-            for (std::size_t i = 0; i < base.size(); ++i) upload_texture(base_textures[i], base[i], base_offsets[i]);
+            if (textures.sky)
+                upload_texture(sky_texture, {textures.sky->size, textures.sky->size, 1}, sky_offset, 6);
+            for (std::size_t i = 0; i < base.size(); ++i)
+                upload_texture(base_textures[i], {base[i].width, base[i].height, 1}, base_offsets[i]);
             for (std::size_t i = 0; i < textures.secondary.size(); ++i)
                 if (textures.secondary[i])
-                    upload_texture(secondary_textures[i], *textures.secondary[i], secondary_offsets[i]);
+                    upload_texture(secondary_textures[i], {textures.secondary[i]->width, textures.secondary[i]->height, 1},
+                                   secondary_offsets[i]);
             check(vkEndCommandBuffer(command), "vkEndCommandBuffer(upload)");
             VkFenceCreateInfo fence_info{};
             fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
@@ -506,7 +549,7 @@ struct RealtimeRenderer::Impl {
         if (upload_fence != VK_NULL_HANDLE) vkDestroyFence(device, upload_fence, nullptr);
         if (upload_pool != VK_NULL_HANDLE) vkDestroyCommandPool(device, upload_pool, nullptr);
         destroy_buffer(staging);
-        create_descriptors(textures, base.size());
+        create_descriptors(base.size() + textures.sky.has_value());
     }
 
     struct SwapSupport {
@@ -573,7 +616,7 @@ struct RealtimeRenderer::Impl {
                 std::clamp(height, capabilities.minImageExtent.height, capabilities.maxImageExtent.height)};
     }
 
-    void create_descriptors(const model::SceneMaterialTextures& textures, std::size_t count) {
+    void create_descriptors(std::size_t count) {
         if (count == 0 || count > std::numeric_limits<std::uint32_t>::max() / 2U)
             throw std::runtime_error("material descriptor count exceeds Vulkan limits");
         std::array<VkDescriptorSetLayoutBinding, 2> bindings{};
@@ -608,10 +651,14 @@ struct RealtimeRenderer::Impl {
         std::vector<VkDescriptorImageInfo> image_infos(count * 2);
         std::vector<VkWriteDescriptorSet> writes(count * 2);
         for (std::uint32_t i = 0; i < count; ++i) {
-            const VkImageView secondary_view = i < secondary_textures.size() &&
-                secondary_textures[i].view != VK_NULL_HANDLE ? secondary_textures[i].view : base_textures[i].view;
-            image_infos[i * 2] = {sampler, base_textures[i].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-            image_infos[i * 2 + 1] = {sampler, secondary_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            // The final optional set is reserved for the sky pipeline, which only reads binding zero.
+            const bool sky = i == base_textures.size();
+            const auto image_sampler = sky ? sky_sampler : sampler;
+            const auto primary = sky ? sky_texture.view : base_textures[i].view;
+            const auto secondary = i < secondary_textures.size() &&
+                secondary_textures[i].view != VK_NULL_HANDLE ? secondary_textures[i].view : primary;
+            image_infos[i * 2] = {image_sampler, primary, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            image_infos[i * 2 + 1] = {image_sampler, secondary, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             for (std::uint32_t slot = 0; slot < 2; ++slot) {
                 auto& write = writes[i * 2 + slot];
                 write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -630,11 +677,11 @@ struct RealtimeRenderer::Impl {
         ranges[0].size = sizeof(MaterialPushConstants);
         ranges[1].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
         ranges[1].offset = 16;
-        ranges[1].size = sizeof(CameraMatrix);
+        ranges[1].size = sizeof(CameraMatrix) + 4 * sizeof(float);
         VkPhysicalDeviceProperties properties{};
         vkGetPhysicalDeviceProperties(context.physical_device(), &properties);
-        if (properties.limits.maxPushConstantsSize < 80)
-            throw std::runtime_error("device maxPushConstantsSize is below the required 80 bytes");
+        if (properties.limits.maxPushConstantsSize < ranges[1].offset + ranges[1].size)
+            throw std::runtime_error("device maxPushConstantsSize is below the required 96 bytes");
         VkPipelineLayoutCreateInfo pipeline_layout_info{};
         pipeline_layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
         pipeline_layout_info.setLayoutCount = 1;
@@ -643,7 +690,6 @@ struct RealtimeRenderer::Impl {
         pipeline_layout_info.pPushConstantRanges = ranges;
         check(vkCreatePipelineLayout(device, &pipeline_layout_info, nullptr, &pipeline_layout),
               "vkCreatePipelineLayout");
-        (void)textures;
     }
 
     void create_render_pass() {
@@ -693,6 +739,10 @@ struct RealtimeRenderer::Impl {
         const std::string shader_root = LIBRESOURCE_SHADER_DIR;
         const auto vertex_shader = make_shader(device, shader_root + "/realtime.vert.spv");
         VkShaderModule fragment_shader = VK_NULL_HANDLE;
+        VkShaderModule water_vertex = VK_NULL_HANDLE;
+        VkShaderModule water_fragment = VK_NULL_HANDLE;
+        VkShaderModule sky_vertex = VK_NULL_HANDLE;
+        VkShaderModule sky_fragment = VK_NULL_HANDLE;
         try {
             fragment_shader = make_shader(device, shader_root + "/realtime.frag.spv");
         } catch (...) {
@@ -789,11 +839,43 @@ struct RealtimeRenderer::Impl {
             blend_attachment.alphaBlendOp = VK_BLEND_OP_ADD;
             check(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipeline_info, nullptr,
                                             &transparent_pipeline), "vkCreateGraphicsPipelines(transparent)");
+            if (std::any_of(water.begin(), water.end(), [](auto side) { return side != model::WaterSide::none; })) {
+                water_vertex = make_shader(device, shader_root + "/water.vert.spv");
+                water_fragment = make_shader(device, shader_root + "/water.frag.spv");
+                stages[0].module = water_vertex;
+                stages[1].module = water_fragment;
+                vertex_input.vertexAttributeDescriptionCount = 2;
+                // Paired BSP surfaces have opposite winding and separate materials.
+                raster.cullMode = VK_CULL_MODE_BACK_BIT;
+                check(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipeline_info, nullptr,
+                                                &water_pipeline), "vkCreateGraphicsPipelines(water)");
+                raster.cullMode = VK_CULL_MODE_NONE;
+            }
+            if (sky_vertex_count) {
+                sky_vertex = make_shader(device, shader_root + "/sky.vert.spv");
+                sky_fragment = make_shader(device, shader_root + "/sky.frag.spv");
+                stages[0].module = sky_vertex;
+                stages[1].module = sky_fragment;
+                binding.stride = sizeof(std::array<float, 3>);
+                vertex_input.vertexAttributeDescriptionCount = 1;
+                depth_state.depthWriteEnable = VK_TRUE;
+                blend_attachment.blendEnable = VK_FALSE;
+                check(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipeline_info, nullptr, &sky_pipeline),
+                      "vkCreateGraphicsPipelines(sky)");
+            }
         } catch (...) {
+            vkDestroyShaderModule(device, water_fragment, nullptr);
+            vkDestroyShaderModule(device, water_vertex, nullptr);
+            vkDestroyShaderModule(device, sky_fragment, nullptr);
+            vkDestroyShaderModule(device, sky_vertex, nullptr);
             vkDestroyShaderModule(device, fragment_shader, nullptr);
             vkDestroyShaderModule(device, vertex_shader, nullptr);
             throw;
         }
+        vkDestroyShaderModule(device, water_fragment, nullptr);
+        vkDestroyShaderModule(device, water_vertex, nullptr);
+        vkDestroyShaderModule(device, sky_fragment, nullptr);
+        vkDestroyShaderModule(device, sky_vertex, nullptr);
         vkDestroyShaderModule(device, fragment_shader, nullptr);
         vkDestroyShaderModule(device, vertex_shader, nullptr);
     }
@@ -843,6 +925,10 @@ struct RealtimeRenderer::Impl {
     void destroy_pipelines_and_pass() noexcept {
         if (opaque_pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, opaque_pipeline, nullptr);
         if (transparent_pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, transparent_pipeline, nullptr);
+        if (sky_pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, sky_pipeline, nullptr);
+        sky_pipeline = VK_NULL_HANDLE;
+        if (water_pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, water_pipeline, nullptr);
+        water_pipeline = VK_NULL_HANDLE;
         opaque_pipeline = VK_NULL_HANDLE;
         transparent_pipeline = VK_NULL_HANDLE;
         if (render_pass != VK_NULL_HANDLE) vkDestroyRenderPass(device, render_pass, nullptr);
@@ -1020,6 +1106,19 @@ struct RealtimeRenderer::Impl {
             vkCmdDrawIndexed(command, batch.index_count, 1, batch.first_index, 0, 0);
         }
 
+        // Orbit is an orthographic map overview outside the playable space.
+        // Drawing the sky shell there would hide the entire map.
+        if (camera.first_person && sky_vertex_count) {
+            vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, sky_pipeline);
+            vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout,
+                                    0, 1, &descriptor_sets.back(), 0, nullptr);
+            vkCmdPushConstants(command, pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT, 80,
+                               3 * sizeof(float), camera.position.data());
+            vkCmdBindVertexBuffers(command, 0, 1, &vertex_buffer.buffer, &sky_vertex_offset);
+            vkCmdDraw(command, sky_vertex_count, 1, 0, 0);
+            vkCmdBindVertexBuffers(command, 0, 1, &vertex_buffer.buffer, &vertex_offset);
+        }
+
         const double yaw = static_cast<double>(camera.yaw_degrees) * 3.14159265358979323846 / 180.0;
         const double elevation = static_cast<double>(camera.elevation_degrees) * 3.14159265358979323846 / 180.0;
         const std::array<double, 3> forward{std::cos(elevation) * std::cos(yaw),
@@ -1038,10 +1137,37 @@ struct RealtimeRenderer::Impl {
             return camera.first_person ? left > right : left < right;
         });
         if (!transparent_order.empty()) {
-            vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, transparent_pipeline);
+            float phase = 0;
+            if (water_pipeline) {
+                const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start_time);
+                phase = static_cast<float>(std::fmod(elapsed.count(), 64.0) / 64.0);
+                std::array<float, 4> eye{};
+                for (std::size_t axis = 0; axis < 3; ++axis)
+                    eye[axis] = camera.first_person ? camera.position[axis] : static_cast<float>(forward[axis]);
+                eye[3] = camera.first_person ? 1.0F : 0.0F;
+                vkCmdPushConstants(command, pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT, 80, sizeof(eye), eye.data());
+            }
+            VkPipeline active = VK_NULL_HANDLE;
             for (const auto index : transparent_order) {
                 const auto& draw = prepared.transparent_faces[index];
-                push_material(draw.material_index, true);
+                const auto slot = draw.material_index;
+                const auto side = water.empty() ? model::WaterSide::none : water[slot];
+                const auto next = side == model::WaterSide::none ? transparent_pipeline : water_pipeline;
+                if (next != active) {
+                    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, next);
+                    active = next;
+                }
+                if (side == model::WaterSide::none) {
+                    push_material(slot, true);
+                } else {
+                    const bool normal = slot < secondary_textures.size() && secondary_textures[slot].view;
+                    const std::array<float, 3> settings{phase, normal ? 1.0F : 0.0F,
+                                                        side == model::WaterSide::above ? 1.0F : 0.0F};
+                    vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout,
+                                            0, 1, &descriptor_sets[slot], 0, nullptr);
+                    vkCmdPushConstants(command, pipeline_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                                       sizeof(settings), settings.data());
+                }
                 vkCmdDrawIndexed(command, draw.index_count, 1, draw.first_index, 0, 0);
             }
         }
@@ -1130,6 +1256,9 @@ struct RealtimeRenderer::Impl {
         descriptor_layout = VK_NULL_HANDLE;
         if (sampler != VK_NULL_HANDLE) vkDestroySampler(device, sampler, nullptr);
         sampler = VK_NULL_HANDLE;
+        if (sky_sampler != VK_NULL_HANDLE) vkDestroySampler(device, sky_sampler, nullptr);
+        sky_sampler = VK_NULL_HANDLE;
+        destroy_image(sky_texture);
         for (auto& image : secondary_textures) destroy_image(image);
         secondary_textures.clear();
         for (auto& image : base_textures) destroy_image(image);
@@ -1152,6 +1281,7 @@ RealtimeRenderer::RealtimeRenderer(const VulkanContext& context, const bsp::Tria
     std::cout << "[Scene] Vertices: " << mesh.vertices.size() << '\n'
               << "[Scene] Indices: " << impl_->prepared.source_drawable_index_count << '\n'
               << "[Scene] Triangles: " << impl_->prepared.source_drawable_index_count / 3 << '\n'
+              << "[Scene] Sky triangles (first person): " << impl_->sky_vertex_count / 3 << '\n'
               << "[Scene] Opaque batches: " << stats_.opaque_batch_count << '\n'
               << "[Scene] Transparent faces: " << stats_.transparent_face_count << '\n'
               << "[Scene] Materials: " << stats_.material_count << '\n'

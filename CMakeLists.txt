@@ -61,7 +61,7 @@ if(LIBRESOURCE_ENABLE_VULKAN)
         if(LIBRESOURCE_GLSLC)
             set(LIBRESOURCE_SHADER_OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders")
             file(MAKE_DIRECTORY "${LIBRESOURCE_SHADER_OUTPUT_DIR}")
-            foreach(shader IN ITEMS map.vert map.frag realtime.vert realtime.frag)
+            foreach(shader IN ITEMS map.vert map.frag realtime.vert realtime.frag sky.vert sky.frag water.vert water.frag)
                 add_custom_command(
                     OUTPUT "${LIBRESOURCE_SHADER_OUTPUT_DIR}/${shader}.spv"
                     COMMAND "${LIBRESOURCE_GLSLC}" --target-env=vulkan1.0
@@ -131,7 +131,7 @@ endif()
 
 if(LIBRESOURCE_BUILD_TESTS)
     enable_testing()
-    foreach(test_name IN ITEMS vpk filesystem bsp player pakfile material vtf visibility model static_props)
+    foreach(test_name IN ITEMS vpk filesystem bsp player pakfile material vtf visibility model static_props sky water)
         add_executable(libresource_${test_name}_tests tests/${test_name}_tests.cpp)
         target_link_libraries(libresource_${test_name}_tests PRIVATE libresource_core)
         add_test(NAME libresource_${test_name}_tests COMMAND libresource_${test_name}_tests)

@@ -340,7 +340,7 @@ int main(int argc, char** argv) {
             filesystem.mount_game_directory(argv[2]);
             const auto map = libresource::bsp::Map::open(argv[3]);
             const auto mesh = libresource::bsp::build_triangle_mesh(map, pvs_cluster);
-            const auto texture_images = libresource::model::load_scene_material_texture_sets(mesh, filesystem);
+            const auto texture_images = libresource::model::load_offscreen_materials(mesh, filesystem);
             const libresource::render::VulkanContext context;
             const libresource::render::OffscreenRenderer renderer(context);
             const auto image = renderer.render(mesh, texture_images.base, texture_images.secondary,
@@ -385,7 +385,7 @@ int main(int argc, char** argv) {
             auto mesh = libresource::bsp::build_triangle_mesh(map, pvs_cluster);
             const auto placed_models = libresource::model::load_static_prop_models(game_files, map.static_props(pvs_cluster));
             libresource::model::append_placed_models(mesh, placed_models);
-            const auto texture_images = libresource::model::load_scene_material_texture_sets(mesh, game_files);
+            const auto texture_images = libresource::model::load_offscreen_materials(mesh, game_files);
             const libresource::render::VulkanContext context;
             const libresource::render::OffscreenRenderer renderer(context);
             const auto image = renderer.render(mesh, texture_images.base, texture_images.secondary,

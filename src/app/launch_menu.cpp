@@ -338,7 +338,7 @@ void render_map_preview(const libresource::bsp::Map& map,
     else
         std::cerr << "warning: static props omitted from preview: " << static_props_error << '\n';
     libresource::model::append_placed_models(mesh, placed_models);
-    const auto textures = libresource::model::load_scene_material_texture_sets(mesh, files);
+    const auto textures = libresource::model::load_offscreen_materials(mesh, files);
     std::cout << "Ресурсы готовы; создаю Vulkan renderer...\n" << std::flush;
     const libresource::render::VulkanContext context;
     const libresource::render::OffscreenRenderer renderer(context);

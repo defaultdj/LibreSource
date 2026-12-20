@@ -38,17 +38,26 @@ struct GeometryStats {
     std::uint32_t triangles{};
 };
 
+// World-space triangles used only as depth-tested windows into the sky.
+struct SkyGeometry {
+    std::string name;
+    std::vector<std::array<float, 3>> positions;
+    std::uint32_t face_count{};
+};
+
 struct TriangleMesh {
     std::vector<MeshVertex> vertices;
     std::vector<std::uint32_t> indices;
     std::vector<FaceRange> faces;
     std::vector<MaterialSlot> materials;
     GeometryStats stats;
+    SkyGeometry sky;
 };
 
 // Reconstructs drawable world-model BSP faces and per-face texture coordinates
 // from vertices, edges, surfedges, texinfo and texdata. Brush-entity submodels and
-// faces marked SKY, SKY2D, NODRAW or SKIP are excluded; displacement faces use
+// NODRAW and SKIP faces are excluded. SKY and SKY2D are stored separately.
+// Displacement faces use
 // their displacement-vertex grids and other polygons are fan-triangulated.
 [[nodiscard]] TriangleMesh build_triangle_mesh(const Map& map,
     std::optional<std::uint32_t> visibility_cluster = std::nullopt, std::stop_token cancellation = {});
