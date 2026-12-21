@@ -20,6 +20,7 @@
 #include <new>
 #include <optional>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string_view>
 #include <thread>
@@ -251,6 +252,69 @@ std::optional<texture::RgbaTexture> load_vtf_texture_path(
     return *decoded;
 }
 
+// The sky shader can use half-height side images, with their final row
+// extended below the horizon. A shared transform on the square caps must
+// not crop them. Only the axis-aligned, origin-relative scale is supported.
+float sky_vertical_scale(const std::optional<std::string>& transform) {
+    if (!transform) return 1.0F;
+    std::istringstream in(lower_ascii(*transform));
+    std::string token;
+    float scale = 1.0F;
+    while (in >> token) {
+        float x{}, y{};
+        if (!(in >> x)) throw std::runtime_error("invalid sky texture transform");
+        if (token == "rotate" && x == 0) continue;
+        if (!(in >> y)) throw std::runtime_error("invalid sky texture transform");
+        if ((token == "center" || token == "translate") && x == 0 && y == 0) continue;
+        if (token != "scale" || x != 1 || !std::isfinite(y) || y <= 0)
+            throw std::runtime_error("unsupported sky texture transform");
+        scale = y;
+    }
+    return scale;
+}
+
+SkyCubemap load_sky(const std::string& name, filesystem::GameFileSystem& files,
+                    VmtDocumentCache& scripts, VtfTextureCache& images, std::uint32_t limit) {
+    if (name.empty()) throw std::runtime_error("missing worldspawn skyname");
+    // Cube axes are (-worldY, worldZ, worldX). All faces use top-left image origins.
+    constexpr std::array suffix{"ft", "bk", "up", "dn", "rt", "lf"};
+    std::array<texture::RgbaTexture, 6> faces;
+    std::array<float, 6> scales{};
+    SkyCubemap cube;
+    for (std::size_t i = 0; i < faces.size(); ++i) {
+        const auto path = "skybox/" + name + suffix[i];
+        std::unordered_set<std::string> visited;
+        const auto base = find_vmt_scalar_property(files, scripts, path, "$basetexture", visited, 0);
+        if (!base || base->empty()) throw std::runtime_error(path + ": missing LDR $basetexture");
+        auto image = load_vtf_texture_path(files, images, *base, nullptr, nullptr, limit);
+        if (!image || image->width > limit || image->height > limit)
+            throw std::runtime_error(path + ": no usable sky texture within preview resolution");
+        visited.clear();
+        scales[i] = i == 2 || i == 3 ? 1.0F : sky_vertical_scale(
+            find_vmt_scalar_property(files, scripts, path, "$basetexturetransform", visited, 0));
+        cube.size = std::max({cube.size, image->width, image->height});
+        faces[i] = std::move(*image);
+    }
+
+    const auto side = cube.size;
+    cube.pixels.resize(std::size_t{6} * side * side * 4);
+    for (std::size_t i = 0; i < faces.size(); ++i) {
+        const auto& face = faces[i];
+        for (std::uint32_t y = 0; y < side; ++y) {
+            const double v = std::min(1.0, (y + 0.5) * scales[i] / side);
+            const auto sy = std::min(face.height - 1, static_cast<std::uint32_t>(v * face.height));
+            auto* row = cube.pixels.data() + (i * side + y) * side * 4;
+            const auto* source = face.pixels.data() + sy * face.width * 4;
+            if (face.width == side) std::copy_n(source, side * 4, row);
+            else for (std::uint32_t x = 0; x < side; ++x) {
+                const auto sx = (2 * x + 1) * face.width / (2 * side);
+                std::copy_n(source + sx * 4, 4, row + x * 4);
+            }
+        }
+    }
+    return cube;
+}
+
 std::optional<texture::RgbaTexture> load_vmt_base_texture(
     filesystem::GameFileSystem& game_files, VmtDocumentCache& cache, VtfTextureCache& texture_cache,
     const std::string& vmt_path,
@@ -278,17 +342,43 @@ std::optional<texture::RgbaTexture> load_vmt_base_texture2(
                                  resolved_vtf_path, max_decoded_dimension);
 }
 
+// VMT byte colors use braces; normalized colors use square brackets.
+std::optional<std::array<std::uint8_t, 3>> water_color(const std::string& value) {
+    std::istringstream in(value);
+    char open{}, close{};
+    std::array<float, 3> rgb{};
+    if (!(in >> open >> rgb[0] >> rgb[1] >> rgb[2] >> close) ||
+        !((open == '{' && close == '}') || (open == '[' && close == ']')) ||
+        !(in >> std::ws).eof()) return std::nullopt;
+    const float maximum = open == '{' ? 255.0F : 1.0F;
+    std::array<std::uint8_t, 3> bytes{};
+    for (std::size_t i = 0; i < rgb.size(); ++i) {
+        if (!std::isfinite(rgb[i]) || rgb[i] < 0 || rgb[i] > maximum) return std::nullopt;
+        bytes[i] = static_cast<std::uint8_t>(std::lround(rgb[i] * 255.0F / maximum));
+    }
+    return bytes;
+}
+
 struct MaterialRenderSettings {
+    WaterSide water{WaterSide::none};
     std::uint8_t alpha_test{};
     float alpha_test_reference{};
     std::uint8_t translucent{};
 };
 
 MaterialRenderSettings load_vmt_render_settings(
-    filesystem::GameFileSystem& game_files, VmtDocumentCache& cache, const std::string& vmt_path) {
+    filesystem::GameFileSystem& game_files, VmtDocumentCache& cache, const std::string& vmt_path, bool realtime) {
     MaterialRenderSettings settings;
     std::unordered_set<std::string> visited;
     const auto shader = find_vmt_shader_name(game_files, cache, vmt_path, visited, 0);
+    if (realtime && shader == "water") {
+        visited.clear();
+        const auto above = find_vmt_scalar_property(game_files, cache, vmt_path, "$abovewater", visited, 0);
+        settings.water = above && (*above == "0" || lower_ascii(*above) == "false")
+            ? WaterSide::below : WaterSide::above;
+        settings.translucent = 1;
+        return settings;
+    }
     if (shader == "unlitgeneric") settings.alpha_test_reference = 0.7F;
     visited.clear();
     if (const auto value = find_vmt_scalar_property(game_files, cache, vmt_path, "$alphatest", visited, 0)) {
@@ -671,9 +761,9 @@ void write_scene_obj(const bsp::TriangleMesh& world, const std::vector<PlacedMod
     if (!out) throw std::runtime_error("failed while writing OBJ file: " + output_path.string());
 }
 
-SceneMaterialTextures load_scene_material_texture_sets(
+static SceneMaterialTextures load_scene_materials(
     const bsp::TriangleMesh& scene, filesystem::GameFileSystem& game_files,
-    const SceneMaterialProgress& progress) {
+    const SceneMaterialProgress& progress, bool realtime) {
     SceneMaterialTextures result;
     auto& images = result.base;
     images.reserve(scene.materials.size());
@@ -710,17 +800,59 @@ SceneMaterialTextures load_scene_material_texture_sets(
     VtfTextureCache texture_cache;
     constexpr std::uint32_t preview_texture_max_dimension = 1024;
 
+    if (realtime && !scene.sky.positions.empty()) {
+        std::cerr << "[Sky] name=" << scene.sky.name << " faces=" << scene.sky.face_count
+                  << " triangles=" << scene.sky.positions.size() / 3 << '\n';
+        try {
+            result.sky = load_sky(scene.sky.name, game_files, vmt_cache, texture_cache, preview_texture_max_dimension);
+            std::cerr << "[Sky] Loaded 6 LDR faces, cube side=" << result.sky->size << '\n';
+        } catch (const std::runtime_error& error) {
+            std::cerr << "[Sky] Disabled, retaining clear background: " << error.what() << '\n';
+        }
+    }
+
     const auto load_material = [&](std::size_t material_index) {
         const auto& material_slot = scene.materials[material_index];
         auto& output = loaded[material_index];
         const auto usage = " [" + std::to_string(face_counts[material_index]) + " faces, " +
             std::to_string(triangle_counts[material_index]) + " triangles]";
         if (!material_slot.vmt_path.empty()) {
-            try { output.settings = load_vmt_render_settings(game_files, vmt_cache, material_slot.vmt_path); }
+            try { output.settings = load_vmt_render_settings(game_files, vmt_cache, material_slot.vmt_path, realtime); }
             catch (const std::exception& error) {
                 output.warnings.push_back(material_slot.name + " alpha-test settings: " + error.what() +
                                           " (using opaque fallback)");
             }
+        }
+        if (output.settings.water != WaterSide::none) {
+            const auto property = [&](const char* key) {
+                std::unordered_set<std::string> visited;
+                return find_vmt_scalar_property(game_files, vmt_cache, material_slot.vmt_path, key, visited, 0);
+            };
+            // The BSP already supplies opposite-winding faces with their own material.
+            // Do not generate more geometry from $bottommaterial.
+            auto tint = water_color(property("$fogcolor").value_or(""));
+            if (!tint) tint = water_color(property("$refracttint").value_or(""));
+            if (!tint) output.warnings.push_back(material_slot.name + ": missing or invalid water tint, using default");
+            const auto rgb = tint.value_or(std::array<std::uint8_t, 3>{45, 76, 83});
+            float opacity = 0.62F;
+            if (const auto alpha = property("$alpha")) {
+                std::istringstream in(*alpha);
+                float parsed{};
+                if (in >> parsed && (in >> std::ws).eof() && std::isfinite(parsed) && parsed >= 0 && parsed <= 1)
+                    opacity = parsed;
+                else output.warnings.push_back(material_slot.name + ": invalid water opacity, using default");
+            }
+            output.base = {1, 1, 0, {rgb[0], rgb[1], rgb[2],
+                                    static_cast<std::uint8_t>(std::lround(opacity * 255.0F))}};
+            if (const auto normal = property("$normalmap")) {
+                try {
+                    output.secondary = load_vtf_texture_path(game_files, texture_cache, *normal,
+                                                             nullptr, nullptr, preview_texture_max_dimension);
+                } catch (const std::runtime_error& error) {
+                    output.warnings.push_back(material_slot.name + ": " + error.what() + " (flat water)");
+                }
+            }
+            return;
         }
         if (material_slot.vmt_path.empty()) {
             output.untextured = true;
@@ -802,6 +934,7 @@ SceneMaterialTextures load_scene_material_texture_sets(
     for (auto& thread : workers) thread.join();
     if (worker_exception) std::rethrow_exception(worker_exception);
 
+    std::size_t above_count{}, below_count{}, water_normals{}, water_faces{}, water_triangles{};
     std::vector<std::string> untextured_details;
     std::vector<std::pair<std::size_t, std::string>> textured_details;
     for (std::size_t i = 0; i < loaded.size(); ++i) {
@@ -817,7 +950,14 @@ SceneMaterialTextures load_scene_material_texture_sets(
             untextured_details.push_back(std::move(material.detail));
         }
         if (material.decode_fallback) ++decode_fallback_count;
-        if (material.secondary) ++secondary_texture_count;
+        result.water.push_back(material.settings.water);
+        if (material.settings.water != WaterSide::none) {
+            if (material.settings.water == WaterSide::above) ++above_count;
+            else ++below_count;
+            if (material.secondary) ++water_normals;
+            water_faces += face_counts[i];
+            water_triangles += triangle_counts[i];
+        } else if (material.secondary) ++secondary_texture_count;
         if (material.textured_detail) textured_details.push_back(std::move(*material.textured_detail));
         for (const auto& warning : material.warnings)
             std::cerr << "[ModelMaterials] warning: " << warning << '\n';
@@ -825,6 +965,10 @@ SceneMaterialTextures load_scene_material_texture_sets(
         result.secondary.push_back(std::move(material.secondary));
     }
     if (progress) progress(scene.materials.size(), scene.materials.size());
+    if (above_count + below_count)
+        std::cerr << "[Water] above=" << above_count << " below=" << below_count
+                  << " normal_maps=" << water_normals << " faces=" << water_faces
+                  << " triangles=" << water_triangles << '\n';
     std::cerr << "[ModelMaterials] decoded " << textured_count << '/' << scene.materials.size()
               << " VMT diffuse textures (material slots, not surface coverage); " << untextured_count << " materials have none"
               << " (white/vertex-light fallback), " << decode_fallback_count
@@ -846,9 +990,21 @@ SceneMaterialTextures load_scene_material_texture_sets(
     return result;
 }
 
+SceneMaterialTextures load_scene_material_texture_sets(
+    const bsp::TriangleMesh& scene, filesystem::GameFileSystem& game_files,
+    const SceneMaterialProgress& progress) {
+    return load_scene_materials(scene, game_files, progress, true);
+}
+
+SceneMaterialTextures load_offscreen_materials(
+    const bsp::TriangleMesh& scene, filesystem::GameFileSystem& game_files) {
+    return load_scene_materials(scene, game_files, {}, false);
+}
+
 std::vector<texture::RgbaTexture> load_scene_material_textures(
     const bsp::TriangleMesh& scene, filesystem::GameFileSystem& game_files) {
-    auto textures = load_scene_material_texture_sets(scene, game_files);
+    // A water tint is a shader parameter, not a diffuse map.
+    auto textures = load_offscreen_materials(scene, game_files);
     return std::move(textures.base);
 }
 

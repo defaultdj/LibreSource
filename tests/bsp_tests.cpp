@@ -90,7 +90,7 @@ int main() {
     const auto compressed_path = std::filesystem::temp_directory_path() / "libresource-map-compressed.bsp";
 #endif
     try {
-        const std::string entity_text = "{\n\"classname\" \"worldspawn\"\n\"message\" \"Test \\\"Map\\\"\"\n}\n"
+        const std::string entity_text = "{\n\"classname\" \"worldspawn\"\n\"skyname\" \"test_sky\"\n\"message\" \"Test \\\"Map\\\"\"\n}\n"
             "{\"classname\" \"light\" \"_light\" \"255 200 100 200\"}\n"
             "{\"classname\" \"info_player_start\" \"origin\" \"12.5 -34 56\" \"angles\" \"0 90 0\"}\n"
             "{\"classname\" \"INFO_PLAYER_DEATHMATCH\" \"origin\" \"1 2 3\" \"angle\" \"-45\"}\n";
@@ -350,6 +350,13 @@ int main() {
             require(flagged_surface_mesh.faces.empty() && flagged_surface_mesh.indices.empty() &&
                     flagged_surface_mesh.stats.skipped_faces == 1 && flagged_surface_mesh.stats.rendered_faces == 0,
                     "non-renderable BSP surface flag was emitted as ordinary world geometry");
+            const auto& sky = flagged_surface_mesh.sky;
+            if ((surface_flag & 6U) != 0) {
+                require(sky.name == "test_sky" && sky.face_count == 1 && sky.positions.size() == 6,
+                        "SKY and SKY2D must retain the worldspawn name and both triangles");
+                require(sky.positions[0] == sky.positions[3] && sky.positions[2] == sky.positions[4] &&
+                        sky.positions[5] == std::array<float, 3>{0, 128, 0}, "sky fan has wrong positions");
+            } else require(sky.positions.empty(), "NODRAW or SKIP leaked into the sky");
         }
 
         auto displacement_bytes = bytes;
