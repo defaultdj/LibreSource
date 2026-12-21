@@ -742,6 +742,7 @@ int main() {
     require(loaded_props.size() == 1 && loaded_props[0].model->triangles == 1);
     auto second_skin_prop = source_prop;
     second_skin_prop.skin = 1;
+    second_skin_prop.lighting.origin = std::array<float, 3>{15, 25, 35};
     second_skin_prop.origin[0] = 42.0F;
     const std::vector<libresource::bsp::StaticPropInstance> repeated_props{
         source_prop, second_skin_prop, source_prop, source_prop};
@@ -753,6 +754,8 @@ int main() {
     require(parallel_props[0].model->meshes[0].material_name == "red" &&
            parallel_props[1].model->meshes[0].material_name == "blue");
     require(parallel_props[1].origin[0] == 42.0F);
+    require(parallel_props[1].lighting.origin == second_skin_prop.lighting.origin &&
+            !parallel_props[0].lighting.origin);
     const auto obj = dir / "tiny.obj";
     libresource::model::write_obj(model, obj);
     std::ifstream output(obj);
@@ -847,6 +850,17 @@ int main() {
         libresource::model::load_scene_material_texture_sets(alpha_test_unlit_mesh, game_files);
     require(alpha_test_unlit_textures.alpha_test == std::vector<std::uint8_t>{1} &&
            alpha_test_unlit_textures.alpha_test_reference == std::vector<float>{0.7F});
+    using libresource::model::MaterialLighting;
+    require(alpha_test_unlit_textures.lighting == std::vector{MaterialLighting::unlit});
+    { std::ofstream vmt(dir / "materials/models/test/glow.vmt");
+      vmt << R"(VertexLitGeneric { "$basetexture" "models/test/red" "$selfillum" "1" })"; }
+    { std::ofstream vmt(dir / "materials/models/test/glow_mask.vmt");
+      vmt << R"(VertexLitGeneric { "$basetexture" "models/test/red" "$selfillum" "1" "$selfillummask" "mask" })"; }
+    libresource::bsp::TriangleMesh glow_mesh;
+    glow_mesh.materials = {{"glow", "materials/models/test/glow.vmt"},
+                           {"glow_mask", "materials/models/test/glow_mask.vmt"}};
+    const auto glow = libresource::model::load_offscreen_materials(glow_mesh, game_files);
+    require(glow.lighting == std::vector{MaterialLighting::self_illum_alpha, MaterialLighting::scene});
     libresource::bsp::TriangleMesh alpha_test_lightmapped_mesh;
     alpha_test_lightmapped_mesh.materials.push_back(
         {"alpha_test_lightmapped", "materials/models/test/alpha_test_lightmapped.vmt"});

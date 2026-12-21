@@ -45,11 +45,17 @@ struct MaterialReference {
     std::uint32_t face_count{};
 };
 
+struct PropLightingLocation {
+    std::optional<std::array<float, 3>> origin;
+    std::optional<std::uint16_t> fallback_leaf;
+};
+
 struct StaticPropInstance {
     std::string model_path;
     std::array<float, 3> origin{};
     std::array<float, 3> angles{}; // Source pitch, yaw, roll in degrees
     std::int32_t skin{};
+    PropLightingLocation lighting{};
 };
 
 // Outcome of inspecting the BSP Game Lump static-prop (sprp) payload. A valid

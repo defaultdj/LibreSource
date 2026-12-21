@@ -35,10 +35,89 @@ std::string lower(std::string text) {
     std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return text;
 }
+
+std::array<float, 3> decode_rgbexp32(const std::uint8_t* color) {
+    const auto exponent = std::bit_cast<std::int8_t>(color[3]);
+    // RGBExp32 carries byte-scale intensities. Normalize before LDR saturation
+    // so a warm sample such as (147, 63, 0, -2) keeps its channel ratios.
+    const float scale = std::ldexp(1.0F / 255.0F, exponent);
+    return {color[0] * scale, color[1] * scale, color[2] * scale};
+}
+
+struct LightmapPatch {
+    std::size_t first_vertex, vertex_count;
+    std::uint32_t width, height;
+    const std::uint8_t* samples;
+    std::uint32_t x{}, y{};
+};
+
+void pack_lightmaps(TriangleMesh& mesh, std::vector<LightmapPatch>& patches,
+                    std::uint32_t limit, std::stop_token cancellation) {
+    if (patches.empty()) return;
+    auto& atlas = mesh.lightmap;
+    std::stable_sort(patches.begin(), patches.end(), [](const auto& a, const auto& b) {
+        return a.height > b.height;
+    });
+    // Retry the shelves at increasing widths. Allocate only their occupied bounds.
+    for (auto width = std::min(64U, limit); ; width = std::min(width * 2, limit)) {
+        atlas = {};
+        std::uint32_t x = 0, y = 0;
+        for (auto& patch : patches) {
+            const auto w = patch.width + 2, h = patch.height + 2;
+            patch.x = 0;
+            if (w > width || h > limit) {
+                ++atlas.overflow_faces;
+                continue;
+            }
+            const bool wrap = x + w > width;
+            const auto row = wrap ? atlas.height : y;
+            if (row + h > limit) {
+                ++atlas.overflow_faces;
+                continue;
+            }
+            if (wrap) x = 0;
+            y = row;
+            patch.x = x + 1;
+            patch.y = y + 1;
+            x += w;
+            atlas.width = std::max(atlas.width, x);
+            atlas.height = std::max(atlas.height, y + h);
+            ++atlas.packed_faces;
+        }
+        if (width == limit || (!atlas.overflow_faces && atlas.height <= width)) break;
+    }
+    atlas.rgba.resize(atlas.width * atlas.height * 4);
+    for (const auto& patch : patches) {
+        if (!patch.x) {
+            for (auto& vertex : std::span(mesh.vertices).subspan(patch.first_vertex, patch.vertex_count))
+                vertex.lightmap_uv = {-1.0F, -1.0F};
+            continue;
+        }
+        for (std::uint32_t y = 0; y < patch.height + 2; ++y) {
+            if (cancellation.stop_requested()) throw std::runtime_error("BSP geometry build cancelled");
+            const auto sy = std::clamp(y, 1U, patch.height) - 1;
+            for (std::uint32_t x = 0; x < patch.width + 2; ++x) {
+                const auto sx = std::clamp(x, 1U, patch.width) - 1;
+                const auto rgb = decode_rgbexp32(patch.samples + 4 * (sy * patch.width + sx));
+                auto* dst = atlas.rgba.data() + 4 * ((patch.y + y - 1) * atlas.width + patch.x + x - 1);
+                for (std::size_t i = 0; i < 3; ++i)
+                    dst[i] = static_cast<std::uint8_t>(std::min(rgb[i], 1.0F) * 255.0F + 0.5F);
+                dst[3] = 255;
+            }
+        }
+        for (auto& vertex : std::span(mesh.vertices).subspan(patch.first_vertex, patch.vertex_count)) {
+            auto& uv = vertex.lightmap_uv;
+            uv[0] = (static_cast<float>(patch.x) + uv[0] + 0.5F) / static_cast<float>(atlas.width);
+            uv[1] = (static_cast<float>(patch.y) + uv[1] + 0.5F) / static_cast<float>(atlas.height);
+        }
+    }
+}
 } // namespace
 
 TriangleMesh build_triangle_mesh(const Map& map, std::optional<std::uint32_t> visibility_cluster,
-                                 std::stop_token cancellation) {
+                                 std::stop_token cancellation, std::uint32_t atlas_limit) {
+    atlas_limit = std::min(atlas_limit, 4096U);
+    std::vector<LightmapPatch> patches;
     const auto vertex_data = map.lump_bytes(3);
     const auto edge_data = map.lump_bytes(12);
     const auto surfedge_data = map.lump_bytes(13);
@@ -126,6 +205,7 @@ TriangleMesh build_triangle_mesh(const Map& map, std::optional<std::uint32_t> vi
         const auto texinfo = std::bit_cast<std::int16_t>(u16(face + 10));
         const auto dispinfo = std::bit_cast<std::int16_t>(u16(face + 12));
         bool sky = false;
+        bool no_light = false;
         if (texinfo >= 0) {
             const auto offset = static_cast<std::size_t>(texinfo) * 72;
             if (offset + 72 > texinfo_data.size())
@@ -135,6 +215,7 @@ TriangleMesh build_triangle_mesh(const Map& map, std::optional<std::uint32_t> vi
             constexpr std::uint32_t surf_sky = 0x0004;
             constexpr std::uint32_t surf_nodraw = 0x0080;
             constexpr std::uint32_t surf_skip = 0x0200;
+            no_light = (surface_flags & 0x0400U) != 0; // SURF_NOLIGHT
             sky = (surface_flags & (surf_sky2d | surf_sky)) != 0;
             if ((surface_flags & (surf_nodraw | surf_skip)) != 0) {
                 ++mesh.stats.skipped_faces;
@@ -220,7 +301,8 @@ TriangleMesh build_triangle_mesh(const Map& map, std::optional<std::uint32_t> vi
             lightmap_mins_s = i32(face + 28);
             lightmap_mins_t = i32(face + 32);
         }
-        const auto sample_light = [&](const MeshVertex& vertex) {
+        const bool pack = atlas_limit && has_lightmap && !no_light && dispinfo < 0;
+        const auto sample_light = [&](MeshVertex& vertex) {
             std::array<float, 3> result{1.0F, 1.0F, 1.0F};
             if (!has_lightmap) return result;
             const auto* light_vectors = texinfo_data.data() + texinfo_offset + 32;
@@ -229,8 +311,11 @@ TriangleMesh build_triangle_mesh(const Map& map, std::optional<std::uint32_t> vi
                 position[2] * f32(light_vectors + 8) + f32(light_vectors + 12) - static_cast<float>(lightmap_mins_s);
             const float t = position[0] * f32(light_vectors + 16) + position[1] * f32(light_vectors + 20) +
                 position[2] * f32(light_vectors + 24) + f32(light_vectors + 28) - static_cast<float>(lightmap_mins_t);
+            if (!std::isfinite(s) || !std::isfinite(t))
+                throw std::runtime_error("BSP face has non-finite lightmap coordinates");
             const float clamped_s = std::clamp(s, 0.0F, static_cast<float>(lightmap_width - 1));
             const float clamped_t = std::clamp(t, 0.0F, static_cast<float>(lightmap_height - 1));
+            if (pack) vertex.lightmap_uv = {clamped_s, clamped_t};
             const auto s0 = static_cast<std::uint32_t>(std::floor(clamped_s));
             const auto t0 = static_cast<std::uint32_t>(std::floor(clamped_t));
             const auto s1 = std::min(s0 + 1, lightmap_width - 1);
@@ -240,10 +325,7 @@ TriangleMesh build_triangle_mesh(const Map& map, std::optional<std::uint32_t> vi
             const auto read_sample = [&](std::uint32_t x, std::uint32_t y) {
                 const auto sample_index = static_cast<std::uint64_t>(y) * lightmap_width + x;
                 const auto* color = lighting_data.data() + static_cast<std::size_t>(light_offset) + static_cast<std::size_t>(sample_index * 4);
-                const auto exponent = std::bit_cast<std::int8_t>(color[3]);
-                const float scale = std::exp2(static_cast<float>(exponent));
-                return std::array<float, 3>{static_cast<float>(color[0]) * scale,
-                    static_cast<float>(color[1]) * scale, static_cast<float>(color[2]) * scale};
+                return decode_rgbexp32(color);
             };
             const auto c00 = read_sample(s0, t0), c10 = read_sample(s1, t0);
             const auto c01 = read_sample(s0, t1), c11 = read_sample(s1, t1);
@@ -362,6 +444,9 @@ TriangleMesh build_triangle_mesh(const Map& map, std::optional<std::uint32_t> vi
             continue;
         }
 
+        if (pack)
+            patches.push_back({mesh.vertices.size(), polygon.size(), lightmap_width, lightmap_height,
+                               lighting_data.data() + light_offset});
         std::vector<std::uint32_t> polygon_indices;
         polygon_indices.reserve(polygon.size());
         for (const auto source_index : polygon) {
@@ -381,6 +466,7 @@ TriangleMesh build_triangle_mesh(const Map& map, std::optional<std::uint32_t> vi
         ++mesh.stats.rendered_faces;
         mesh.stats.triangles += index_count / 3;
     }
+    pack_lightmaps(mesh, patches, atlas_limit, cancellation);
     return mesh;
 }
 

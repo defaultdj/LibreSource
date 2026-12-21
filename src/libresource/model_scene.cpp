@@ -1,5 +1,6 @@
 #include "libresource/model/scene.hpp"
 
+#include "libresource/bsp/ambient.hpp"
 #include "libresource/filesystem/game_filesystem.hpp"
 #include "libresource/material/keyvalues.hpp"
 #include "libresource/texture/vtf.hpp"
@@ -361,6 +362,7 @@ std::optional<std::array<std::uint8_t, 3>> water_color(const std::string& value)
 
 struct MaterialRenderSettings {
     WaterSide water{WaterSide::none};
+    MaterialLighting lighting{MaterialLighting::scene};
     std::uint8_t alpha_test{};
     float alpha_test_reference{};
     std::uint8_t translucent{};
@@ -379,7 +381,10 @@ MaterialRenderSettings load_vmt_render_settings(
         settings.translucent = 1;
         return settings;
     }
-    if (shader == "unlitgeneric") settings.alpha_test_reference = 0.7F;
+    if (shader == "unlitgeneric") {
+        settings.alpha_test_reference = 0.7F;
+        settings.lighting = MaterialLighting::unlit;
+    }
     visited.clear();
     if (const auto value = find_vmt_scalar_property(game_files, cache, vmt_path, "$alphatest", visited, 0)) {
         const auto normalized = lower_ascii(*value);
@@ -389,6 +394,17 @@ MaterialRenderSettings load_vmt_render_settings(
     if (const auto value = find_vmt_scalar_property(game_files, cache, vmt_path, "$translucent", visited, 0)) {
         const auto normalized = lower_ascii(*value);
         settings.translucent = normalized == "1" || normalized == "true" || normalized == "yes";
+    }
+    if (shader == "vertexlitgeneric" && !settings.translucent && !settings.alpha_test) {
+        visited.clear();
+        if (const auto value = find_vmt_scalar_property(game_files, cache, vmt_path, "$selfillum", visited, 0)) {
+            const auto flag = lower_ascii(*value);
+            if (flag == "1" || flag == "true" || flag == "yes") {
+                visited.clear();
+                if (!find_vmt_scalar_property(game_files, cache, vmt_path, "$selfillummask", visited, 0))
+                    settings.lighting = MaterialLighting::self_illum_alpha;
+            }
+        }
     }
     visited.clear();
     if (const auto value = find_vmt_scalar_property(game_files, cache, vmt_path, "$alphatestreference", visited, 0)) {
@@ -611,7 +627,7 @@ std::vector<PlacedModel> load_static_prop_models(
         const auto found = request_indices.find(model_key);
         if (found == request_indices.end() || !loaded_models[found->second]) continue;
         placed_models.push_back({std::filesystem::path(normalized).stem().string(),
-                                 prop.origin, prop.angles, loaded_models[found->second]});
+                                 prop.origin, prop.angles, loaded_models[found->second], prop.lighting});
     }
     if (stats) {
         stats->placed_instances = placed_models.size();
@@ -622,7 +638,43 @@ std::vector<PlacedModel> load_static_prop_models(
     return placed_models;
 }
 
-void append_placed_models(bsp::TriangleMesh& world, const std::vector<PlacedModel>& props) {
+namespace {
+std::array<float, 3> lighting_position(const PlacedModel& prop) {
+    if (prop.lighting.origin) return *prop.lighting.origin;
+    // Model pivots are frequently at the base of a prop, inside the floor.
+    std::array<float, 3> low{}, high{};
+    low.fill(std::numeric_limits<float>::infinity());
+    high.fill(-std::numeric_limits<float>::infinity());
+    for (const auto& mesh : prop.model->meshes) {
+        if (mesh.indices.empty()) continue;
+        for (const auto& vertex : mesh.vertices) {
+            for (std::size_t axis = 0; axis < 3; ++axis) {
+                low[axis] = std::min(low[axis], vertex.position[axis]);
+                high[axis] = std::max(high[axis], vertex.position[axis]);
+            }
+        }
+    }
+    if (!std::isfinite(low[0])) return prop.origin;
+    std::array<float, 3> center{};
+    for (std::size_t axis = 0; axis < 3; ++axis)
+        center[axis] = low[axis] * 0.5F + high[axis] * 0.5F;
+    center = rotate(center, prop.angles);
+    for (std::size_t axis = 0; axis < 3; ++axis) center[axis] += prop.origin[axis];
+    return center;
+}
+} // namespace
+
+void append_placed_models(bsp::TriangleMesh& world, const std::vector<PlacedModel>& props,
+                          const bsp::Map* lighting_map) {
+    std::optional<bsp::LeafAmbientLighting> lighting;
+    if (lighting_map && !props.empty()) {
+        try {
+            lighting.emplace(*lighting_map);
+        } catch (const std::runtime_error& error) {
+            std::cerr << "[PropLighting] Ambient data unavailable: " << error.what() << '\n';
+        }
+    }
+    std::size_t lit = 0, fallback = 0;
     std::map<std::string, std::uint32_t> material_indices;
     for (std::uint32_t i = 0; i < world.materials.size(); ++i) {
         const auto& material = world.materials[i];
@@ -631,6 +683,10 @@ void append_placed_models(bsp::TriangleMesh& world, const std::vector<PlacedMode
     }
     for (const auto& prop : props) {
         if (!prop.model) continue;
+        std::optional<bsp::AmbientCube> cube;
+        if (lighting) cube = lighting->sample(lighting_position(prop), prop.lighting.fallback_leaf);
+        if (cube) ++lit;
+        else ++fallback;
         for (const auto& mesh : prop.model->meshes) {
             if (mesh.indices.empty()) continue;
             const auto max_index = static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max());
@@ -645,6 +701,7 @@ void append_placed_models(bsp::TriangleMesh& world, const std::vector<PlacedMode
                 bsp::MeshVertex combined;
                 combined.position = {position[0] + prop.origin[0], position[1] + prop.origin[1], position[2] + prop.origin[2]};
                 combined.uv = vertex.uv;
+                if (cube) combined.light = cube->evaluate(rotate(vertex.normal, prop.angles));
                 world.vertices.push_back(combined);
             }
             for (const auto index : mesh.indices) {
@@ -670,6 +727,8 @@ void append_placed_models(bsp::TriangleMesh& world, const std::vector<PlacedMode
             ++world.stats.source_faces;
         }
     }
+    if (lighting_map)
+        std::cerr << "[PropLighting] ambient=" << lit << " fallback=" << fallback << '\n';
 }
 
 void write_scene_obj(const bsp::TriangleMesh& world, const std::vector<PlacedModel>& props,
@@ -942,6 +1001,7 @@ static SceneMaterialTextures load_scene_materials(
         result.alpha_test.push_back(material.settings.alpha_test);
         result.alpha_test_reference.push_back(material.settings.alpha_test_reference);
         result.translucent.push_back(material.settings.translucent);
+        result.lighting.push_back(material.settings.lighting);
         if (material.settings.alpha_test) ++alpha_test_count;
         if (material.settings.translucent) ++translucent_count;
         if (material.textured) ++textured_count;
@@ -971,7 +1031,7 @@ static SceneMaterialTextures load_scene_materials(
                   << " triangles=" << water_triangles << '\n';
     std::cerr << "[ModelMaterials] decoded " << textured_count << '/' << scene.materials.size()
               << " VMT diffuse textures (material slots, not surface coverage); " << untextured_count << " materials have none"
-              << " (white/vertex-light fallback), " << decode_fallback_count
+              << " (white diffuse fallback), " << decode_fallback_count
               << " used magenta fallback; " << secondary_texture_count
               << " materials have $basetexture2 for vertex blending; " << alpha_test_count
               << " materials enable alpha-test cutouts; " << translucent_count

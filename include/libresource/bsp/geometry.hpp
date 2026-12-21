@@ -16,6 +16,8 @@ struct MeshVertex {
     std::array<float, 2> uv{};
     std::array<float, 3> light{1.0F, 1.0F, 1.0F};
     float blend_alpha{1.0F};
+    // Negative coordinates select vertex lighting.
+    std::array<float, 2> lightmap_uv{-1.0F, -1.0F};
 };
 
 struct FaceRange {
@@ -45,6 +47,12 @@ struct SkyGeometry {
     std::uint32_t face_count{};
 };
 
+struct LightmapAtlas {
+    std::uint32_t width{}, height{};
+    std::vector<std::uint8_t> rgba; // Linear UNORM, with replicated one-luxel borders.
+    std::uint32_t packed_faces{}, overflow_faces{};
+};
+
 struct TriangleMesh {
     std::vector<MeshVertex> vertices;
     std::vector<std::uint32_t> indices;
@@ -52,6 +60,7 @@ struct TriangleMesh {
     std::vector<MaterialSlot> materials;
     GeometryStats stats;
     SkyGeometry sky;
+    LightmapAtlas lightmap;
 };
 
 // Reconstructs drawable world-model BSP faces and per-face texture coordinates
@@ -59,8 +68,16 @@ struct TriangleMesh {
 // NODRAW and SKIP faces are excluded. SKY and SKY2D are stored separately.
 // Displacement faces use
 // their displacement-vertex grids and other polygons are fan-triangulated.
+// Pass a nonzero atlas limit to prepare planar LDR lightmaps (up to 4096).
 [[nodiscard]] TriangleMesh build_triangle_mesh(const Map& map,
-    std::optional<std::uint32_t> visibility_cluster = std::nullopt, std::stop_token cancellation = {});
+    std::optional<std::uint32_t> visibility_cluster = std::nullopt, std::stop_token cancellation = {},
+    std::uint32_t atlas_limit = 0);
+// Only rendering paths need to decode and pack the lightmap pixels.
+[[nodiscard]] inline TriangleMesh build_render_mesh(const Map& map,
+    std::optional<std::uint32_t> visibility_cluster = std::nullopt, std::stop_token cancellation = {}) {
+    return build_triangle_mesh(map, visibility_cluster, cancellation, 4096);
+}
+
 // Writes BSP world geometry and UVs as OBJ with a simple companion MTL.
 void write_triangle_mesh_obj(const TriangleMesh& mesh, const std::filesystem::path& output_path);
 

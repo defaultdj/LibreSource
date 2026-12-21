@@ -25,6 +25,7 @@ struct PlacedModel {
     std::array<float, 3> origin{};
     std::array<float, 3> angles{};
     std::shared_ptr<const StaticModel> model;
+    bsp::PropLightingLocation lighting{};
 };
 
 struct StaticPropLoadStats {
@@ -51,7 +52,9 @@ struct StaticPropLoadStats {
     std::stop_token cancellation = {}, StaticPropLoadStats* stats = nullptr);
 
 // Appends transformed prop meshes and their material slots to BSP-compatible geometry.
-void append_placed_models(bsp::TriangleMesh& world, const std::vector<PlacedModel>& props);
+// Supply the source BSP to shade each placement from its local ambient cube.
+void append_placed_models(bsp::TriangleMesh& world, const std::vector<PlacedModel>& props,
+                          const bsp::Map* lighting_map = nullptr);
 
 // Combines BSP world geometry and placed static-model geometry in Wavefront OBJ.
 void write_scene_obj(const bsp::TriangleMesh& world, const std::vector<PlacedModel>& props,
@@ -66,6 +69,9 @@ struct SkyCubemap {
 
 enum class WaterSide : std::uint8_t { none, above, below };
 
+// Values are shared with the fragment shader's material push constants.
+enum class MaterialLighting : std::uint32_t { scene = 0, unlit = 1, self_illum_alpha = 2 };
+
 struct SceneMaterialTextures {
     std::vector<texture::RgbaTexture> base;
     std::vector<std::optional<texture::RgbaTexture>> secondary;
@@ -75,6 +81,7 @@ struct SceneMaterialTextures {
     std::optional<SkyCubemap> sky;
     // Water slots store a tint/opacity texel in base and an optional normal map in secondary.
     std::vector<WaterSide> water;
+    std::vector<MaterialLighting> lighting;
 };
 
 // Loads diffuse maps, optional $basetexture2 maps, basic VMT alpha-test settings,
