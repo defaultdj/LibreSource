@@ -339,13 +339,11 @@ int main(int argc, char** argv) {
             libresource::filesystem::GameFileSystem filesystem;
             filesystem.mount_game_directory(argv[2]);
             const auto map = libresource::bsp::Map::open(argv[3]);
-            const auto mesh = libresource::bsp::build_triangle_mesh(map, pvs_cluster);
+            const auto mesh = libresource::bsp::build_render_mesh(map, pvs_cluster);
             const auto texture_images = libresource::model::load_offscreen_materials(mesh, filesystem);
             const libresource::render::VulkanContext context;
             const libresource::render::OffscreenRenderer renderer(context);
-            const auto image = renderer.render(mesh, texture_images.base, texture_images.secondary,
-                                                texture_images.alpha_test, texture_images.alpha_test_reference,
-                                                texture_images.translucent, width, height);
+            const auto image = renderer.render_scene(mesh, texture_images, width, height);
             write_ppm(argv[4], image.width, image.height, image.pixels);
             std::cout << "Rendered " << mesh.stats.triangles << " BSP triangles to " << argv[4] << '\n';
             return 0;
@@ -382,15 +380,13 @@ int main(int argc, char** argv) {
             const auto map = libresource::bsp::Map::open(argv[3]);
             const auto map_pakfile = map.lump_bytes(40);
             if (!map_pakfile.empty()) game_files.mount_bsp_pakfile(map_pakfile);
-            auto mesh = libresource::bsp::build_triangle_mesh(map, pvs_cluster);
+            auto mesh = libresource::bsp::build_render_mesh(map, pvs_cluster);
             const auto placed_models = libresource::model::load_static_prop_models(game_files, map.static_props(pvs_cluster));
-            libresource::model::append_placed_models(mesh, placed_models);
+            libresource::model::append_placed_models(mesh, placed_models, &map);
             const auto texture_images = libresource::model::load_offscreen_materials(mesh, game_files);
             const libresource::render::VulkanContext context;
             const libresource::render::OffscreenRenderer renderer(context);
-            const auto image = renderer.render(mesh, texture_images.base, texture_images.secondary,
-                                                texture_images.alpha_test, texture_images.alpha_test_reference,
-                                                texture_images.translucent, width, height);
+            const auto image = renderer.render_scene(mesh, texture_images, width, height);
             write_ppm(argv[4], image.width, image.height, image.pixels);
             std::cout << "Rendered scene: " << mesh.stats.triangles << " triangles including "
                       << placed_models.size() << " static prop instances to " << argv[4] << '\n';
@@ -414,7 +410,7 @@ int main(int argc, char** argv) {
             const auto map_pakfile = map->lump_bytes(40);
             if (!map_pakfile.empty()) game_files.mount_bsp_pakfile(map_pakfile);
             std::cout << "[3/5] Building world geometry and loading models...\n" << std::flush;
-            auto mesh = libresource::bsp::build_triangle_mesh(*map);
+            auto mesh = libresource::bsp::build_render_mesh(*map);
             const auto triangles_before_props = mesh.stats.triangles;
             libresource::bsp::StaticPropInspection static_prop_inspection;
             std::vector<libresource::bsp::StaticPropInstance> static_props;
@@ -427,7 +423,7 @@ int main(int argc, char** argv) {
             libresource::model::StaticPropLoadStats model_stats;
             const auto placed_models = libresource::model::load_static_prop_models(
                 game_files, static_props, {}, &model_stats);
-            libresource::model::append_placed_models(mesh, placed_models);
+            libresource::model::append_placed_models(mesh, placed_models, map.get());
             std::cerr << "[ModelScene] World triangles before props: " << triangles_before_props << '\n'
                       << "[ModelScene] World triangles after props: " << mesh.stats.triangles << '\n'
                       << "[ModelScene] Added prop triangles: " << (mesh.stats.triangles - triangles_before_props) << '\n';

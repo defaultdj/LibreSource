@@ -331,13 +331,13 @@ void render_map_preview(const libresource::bsp::Map& map,
     const auto map_pakfile = map.lump_bytes(40);
     ScopedBspPakfileMount pakfile_mount(files);
     pakfile_mount.mount(map_pakfile);
-    auto mesh = libresource::bsp::build_triangle_mesh(map);
+    auto mesh = libresource::bsp::build_render_mesh(map);
     std::vector<libresource::model::PlacedModel> placed_models;
     if (static_props_error.empty())
         placed_models = libresource::model::load_static_prop_models(files, static_props);
     else
         std::cerr << "warning: static props omitted from preview: " << static_props_error << '\n';
-    libresource::model::append_placed_models(mesh, placed_models);
+    libresource::model::append_placed_models(mesh, placed_models, &map);
     const auto textures = libresource::model::load_offscreen_materials(mesh, files);
     std::cout << "Ресурсы готовы; создаю Vulkan renderer...\n" << std::flush;
     const libresource::render::VulkanContext context;
@@ -346,12 +346,10 @@ void render_map_preview(const libresource::bsp::Map& map,
     std::array<libresource::render::RgbaImage, 4> views;
     for (std::size_t i = 0; i < views.size(); ++i) {
         std::cout << "[" << i + 1 << "/5] Рендер ракурса " << i + 1 << "/4...\n" << std::flush;
-        views[i] = renderer.render(mesh, textures.base, textures.secondary, textures.alpha_test,
-                                   textures.alpha_test_reference, textures.translucent, width, height, true, yaws[i]);
+        views[i] = renderer.render_scene(mesh, textures, width, height, true, yaws[i]);
     }
     std::cout << "[5/5] Рендер albedo-диагностики...\n" << std::flush;
-    const auto albedo_image = renderer.render(mesh, textures.base, textures.secondary, textures.alpha_test,
-                                               textures.alpha_test_reference, textures.translucent, width, height, false, yaws[0]);
+    const auto albedo_image = renderer.render_scene(mesh, textures, width, height, false, yaws[0]);
     const auto view_sheet = compose_four_views(views);
     auto albedo_path = output_path;
     albedo_path.replace_filename(output_path.stem().string() + "_albedo" + output_path.extension().string());

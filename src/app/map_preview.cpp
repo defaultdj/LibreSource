@@ -71,7 +71,7 @@ PreparedMapPreview prepare_map_preview(filesystem::GameFileSystem& files, std::s
     report_progress(progress, MapPreviewLoadStage::building_geometry, 0, 1);
     bsp::TriangleMesh mesh;
     try {
-        mesh = bsp::build_triangle_mesh(*map, std::nullopt, cancellation);
+        mesh = bsp::build_render_mesh(*map, std::nullopt, cancellation);
     } catch (...) {
         if (cancellation.stop_requested()) throw MapPreviewCancelled{};
         throw;
@@ -106,7 +106,7 @@ PreparedMapPreview prepare_map_preview(filesystem::GameFileSystem& files, std::s
         throw;
     }
     throw_if_cancelled(cancellation);
-    model::append_placed_models(mesh, placed_models);
+    model::append_placed_models(mesh, placed_models, map.get());
     throw_if_cancelled(cancellation);
     const auto added_prop_triangles = mesh.stats.triangles - triangles_before_props;
     std::cerr << "[ModelScene] World triangles before props: " << triangles_before_props << '\n'

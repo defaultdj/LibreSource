@@ -978,6 +978,17 @@ std::vector<StaticPropInstance> Map::static_props(std::optional<std::uint32_t> v
             if (!rejected) {
                 prop.skin = static_cast<std::int32_t>(read_u32(data, record + 32, "static-prop skin"));
                 prop.model_path = model_names[model_index];
+                if (prop_leaf_count != 0)
+                    prop.lighting.fallback_leaf = read_u16(data, leaf_list_offset + 2U * first_leaf,
+                                                           "static-prop lighting leaf");
+                constexpr std::uint8_t use_lighting_origin = 0x02;
+                if (data[record + 31] & use_lighting_origin) {
+                    std::array<float, 3> anchor{};
+                    for (std::size_t axis = 0; axis < 3; ++axis)
+                        anchor[axis] = read_float(data, record + 44 + axis * 4, "static-prop lighting origin");
+                    if (std::all_of(anchor.begin(), anchor.end(), [](float v) { return std::isfinite(v); }))
+                        prop.lighting.origin = anchor;
+                }
                 ++parsed_instances;
                 if (prop_visible) result.push_back(std::move(prop));
             } else {

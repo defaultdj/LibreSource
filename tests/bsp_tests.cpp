@@ -1,5 +1,7 @@
 #include "libresource/bsp/geometry.hpp"
 #include "libresource/bsp/map.hpp"
+#include "libresource/bsp/ambient.hpp"
+#include "libresource/model/scene.hpp"
 
 #include <algorithm>
 #include <array>
@@ -75,6 +77,82 @@ std::vector<std::uint8_t> make_source_lzma_lump(const std::vector<std::uint8_t>&
     return lump;
 }
 #endif
+void test_ambient_lighting() {
+    using namespace libresource;
+    auto bytes = make_header();
+    std::vector<std::uint8_t> leaves(64, 0);
+    patch16(leaves, 14, 100);
+    patch16(leaves, 32 + 8, static_cast<std::uint16_t>(-100));
+    append_lump(bytes, 10, leaves);
+    patch32(bytes, 8 + 10 * 16 + 8, 1);
+    std::vector<std::uint8_t> models(48, 0), nodes(32, 0), planes(20, 0);
+    patch32(nodes, 4, 0xffffffffU);
+    patch32(nodes, 8, 0xfffffffeU);
+    patch32(planes, 0, std::bit_cast<std::uint32_t>(1.0F));
+    append_lump(bytes, 14, models);
+    append_lump(bytes, 5, nodes);
+    append_lump(bytes, 1, planes);
+    std::vector<std::uint8_t> index;
+    put16(index, 2); put16(index, 0);
+    put16(index, 1); put16(index, 2);
+    append_lump(bytes, 52, index);
+    std::vector<std::uint8_t> probes(3 * 28, 0);
+    for (std::size_t offset : {0U, 28U}) {
+        probes[offset] = 128; probes[offset + 3] = 248; // +X red 0.5
+        probes[offset + 4 + 1] = 64; probes[offset + 4 + 3] = 248; // -X green 0.25
+        probes[offset + 8 + 2] = 1; // +Y blue 1
+    }
+    probes[28 + 24] = 255;
+    probes[28 + 16] = 1; // +Z only on the second probe
+    probes[56 + 1] = 1; // other leaf: +X green
+    append_lump(bytes, 56, probes);
+    patch32(bytes, 8 + 56 * 16 + 8, 1);
+    const auto map = bsp::Map::from_bytes(bytes, "ambient.bsp");
+    const bsp::LeafAmbientLighting lighting(map);
+    const auto cube = lighting.sample({50, 0, 0});
+    require(cube && std::abs(cube->faces[4][0] - 0.5F) < 1e-5F, "ambient midpoint interpolation failed");
+    require(lighting.sample({99, 0, 0}).value().faces[4][0] > 0.99F, "ambient probe position ignored");
+    require(cube->evaluate({-1, 1, 0}) == std::array<float, 3>{0, 0.125F, 0.5F},
+            "ambient axes or squared normal weights are wrong");
+    require(std::abs(cube->evaluate({0, 0, 0})[2] - 1.0F / 6.0F) < 1e-5F,
+            "degenerate normal did not average the cube");
+
+    auto shared = std::make_shared<model::StaticModel>();
+    auto& part = shared->meshes.emplace_back();
+    part.vertices.resize(3);
+    for (auto& vertex : part.vertices) vertex.normal = {1, 0, 0};
+    part.indices = {0, 1, 2};
+    model::PlacedModel prop{"unit", {50, 0, 0}, {}, shared};
+    auto rotated = prop;
+    rotated.angles[1] = 90;
+    auto anchored = prop;
+    anchored.lighting.origin = std::array<float, 3>{-50, 0, 0};
+    bsp::TriangleMesh scene;
+    model::append_placed_models(scene, {prop, rotated, anchored}, &map);
+    require(scene.vertices.at(0).light[0] == 0.5F && scene.vertices.at(3).light[2] > 0.99F &&
+            scene.vertices.at(6).light[1] == 1 && scene.vertices.at(6).light[0] == 0 &&
+            scene.vertices.at(6).lightmap_uv[0] < 0 && shared->meshes[0].vertices[0].normal[0] == 1,
+            "instance lighting lost the world normal, anchor or shared model isolation");
+
+    auto cyclic = bytes;
+    patch32(cyclic, get32(cyclic, 8 + 5 * 16) + 4, 0);
+    const auto broken_tree = bsp::Map::from_bytes(std::move(cyclic), "cycle.bsp");
+    const bsp::LeafAmbientLighting fallback(broken_tree);
+    require(!fallback.sample({50, 0, 0}) && fallback.sample({50, 0, 0}, 1).value().faces[0][1] == 1 &&
+            !fallback.sample({50, 0, 0}, 2), "invalid BSP tree or fallback leaf was not handled");
+
+    auto invalid = bytes;
+    patch16(invalid, get32(invalid, 8 + 52 * 16) + 2, 0xffff);
+    const auto bad_range = bsp::Map::from_bytes(invalid, "bad_probe.bsp");
+    require(!bsp::LeafAmbientLighting(bad_range).sample({50, 0, 0}), "invalid probe range accepted");
+    patch32(invalid, 12 + 56 * 16, 27);
+    const auto truncated = bsp::Map::from_bytes(invalid, "incomplete_probe.bsp");
+    bsp::TriangleMesh unlit;
+    model::append_placed_models(unlit, {prop}, &truncated);
+    require(unlit.vertices.at(0).light == std::array<float, 3>{1, 1, 1},
+            "optional malformed lighting dropped or darkened a model");
+}
+
 void write_file(const std::filesystem::path& path, const std::vector<std::uint8_t>& bytes) {
     std::ofstream output(path, std::ios::binary);
     output.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
@@ -90,6 +168,7 @@ int main() {
     const auto compressed_path = std::filesystem::temp_directory_path() / "libresource-map-compressed.bsp";
 #endif
     try {
+        test_ambient_lighting();
         const std::string entity_text = "{\n\"classname\" \"worldspawn\"\n\"skyname\" \"test_sky\"\n\"message\" \"Test \\\"Map\\\"\"\n}\n"
             "{\"classname\" \"light\" \"_light\" \"255 200 100 200\"}\n"
             "{\"classname\" \"info_player_start\" \"origin\" \"12.5 -34 56\" \"angles\" \"0 90 0\"}\n"
@@ -137,9 +216,9 @@ int main() {
         append_lump(bytes, 7, faces);
         std::vector<std::uint8_t> lighting{
             0, 0, 0, 248,       // top left: black
-            255, 0, 0, 248,     // top right: red
-            0, 255, 0, 248,     // bottom left: green
-            0, 0, 255, 248      // bottom right: blue
+            128, 0, 0, 255,     // top right: red
+            0, 255, 0, 0,       // bottom left: green
+            0, 0, 63, 2         // bottom right: blue
         };
         append_lump(bytes, 8, lighting);
         std::vector<std::uint8_t> visibility;
@@ -186,6 +265,7 @@ int main() {
         };
         append_prop(10, 0, 3);
         append_prop(40, 1, 4);
+        static_props[static_props.size() - 56 + 31] = 2; // second prop has an explicit lighting origin
         require(static_props.size() == 4 + 128 + 4 + 4 + 4 + 112, "static-prop fixture has wrong record size");
         const auto game_directory_offset = static_cast<std::size_t>(bytes[8 + 35 * 16]) |
             (static_cast<std::size_t>(bytes[9 + 35 * 16]) << 8U) |
@@ -302,6 +382,9 @@ int main() {
         require(props[0].origin == std::array<float, 3>{10, 20, 30} &&
                 props[0].angles == std::array<float, 3>{0, 90, 0} && props[0].skin == 3,
                 "static-prop transform or skin metadata is wrong");
+        require(!props[0].lighting.origin && props[0].lighting.fallback_leaf == 0 &&
+                props[1].lighting.origin == std::array<float, 3>{10, 20, 30} && props[1].lighting.fallback_leaf == 1,
+                "static prop lighting metadata was not preserved");
         require(map.static_props(0).size() == 1 && map.static_props(0)[0].skin == 3,
                 "PVS filtering did not keep the visible static prop");
         require(map.static_props(1).size() == 1 && map.static_props(1)[0].skin == 4,
@@ -326,6 +409,24 @@ int main() {
             entity_model_bytes.begin() + original_faces_offset,
             entity_model_bytes.begin() + original_faces_offset + 56);
         append_lump(entity_model_bytes, 7, world_and_entity_faces);
+        const auto pair_map = libresource::bsp::Map::from_bytes(entity_model_bytes, "maps/atlas.bsp");
+        const auto atlas_mesh = libresource::bsp::build_triangle_mesh(pair_map, std::nullopt, {}, 8);
+        const auto& atlas = atlas_mesh.lightmap;
+        require(mesh.lightmap.rgba.empty() && mesh.vertices[0].lightmap_uv[0] < 0,
+                "default geometry unexpectedly enabled atlas lighting");
+        require(atlas.width == 8 && atlas.height == 4 && atlas.packed_faces == 2 &&
+                atlas.overflow_faces == 0 && atlas.rgba.size() == 128,
+                "two adjacent lightmap patches did not fit");
+        require(atlas_mesh.vertices[0].lightmap_uv == std::array<float, 2>{1.5F / 8, 1.5F / 4} &&
+                atlas_mesh.vertices[6].lightmap_uv == std::array<float, 2>{6.5F / 8, 2.5F / 4},
+                "lightmap UVs do not address luxel centers");
+        require(atlas.rgba[3 * 4] == 64 && atlas.rgba[4 * 4] == 0 &&
+                atlas.rgba[(3 * 8 + 3) * 4 + 2] == 252 && atlas.rgba[(3 * 8 + 4) * 4 + 1] == 255,
+                "adjacent lightmap borders or corners crossed patch boundaries");
+        const auto limited = libresource::bsp::build_triangle_mesh(pair_map, std::nullopt, {}, 4);
+        require(limited.lightmap.packed_faces == 1 && limited.lightmap.overflow_faces == 1 &&
+                limited.vertices[5].lightmap_uv[0] < 0 && limited.vertices[5].light == mesh.vertices[1].light,
+                "atlas overflow lost vertex lighting");
         std::vector<std::uint8_t> models(2 * 48, 0);
         patch32(models, 40, 0); patch32(models, 44, 1); // world model owns face zero
         patch32(models, 48 + 40, 1); patch32(models, 48 + 44, 1); // brush entity owns face one
@@ -336,17 +437,24 @@ int main() {
         require(world_only_mesh.stats.source_faces == 2 && world_only_mesh.stats.rendered_faces == 1 &&
                 world_only_mesh.stats.skipped_faces == 1 && world_only_mesh.stats.triangles == 2,
                 "brush-entity model faces leaked into the world-only BSP preview");
-        require(mesh.vertices[0].light[0] == 0.0F && mesh.vertices[1].light[0] > 0.99F &&
-                mesh.vertices[2].light[2] > 0.99F && mesh.vertices[3].light[1] > 0.99F,
+        require(mesh.vertices[0].light[0] == 0.0F && std::abs(mesh.vertices[1].light[0] - 64.0F / 255) < 1e-6F &&
+                std::abs(mesh.vertices[2].light[2] - 252.0F / 255) < 1e-6F && mesh.vertices[3].light[1] > 0.99F,
                 "RGBExp32 per-vertex lightmap sampling was not decoded");
 
         const auto texinfo_offset = get32(bytes, 8 + 6 * 16);
+        auto no_light_bytes = bytes;
+        patch32(no_light_bytes, texinfo_offset + 2 * 72 + 64, 0x0400U);
+        const auto no_light_mesh = libresource::bsp::build_render_mesh(
+            libresource::bsp::Map::from_bytes(std::move(no_light_bytes), "maps/no_light.bsp"));
+        require(no_light_mesh.lightmap.rgba.empty() && no_light_mesh.vertices.at(0).lightmap_uv[0] < 0,
+                "SURF_NOLIGHT unexpectedly used the atlas");
         for (const auto surface_flag : {0x0002U, 0x0004U, 0x0080U, 0x0200U}) {
             auto flagged_surface_bytes = bytes;
             patch32(flagged_surface_bytes, texinfo_offset + 2 * 72 + 64, surface_flag);
             const auto flagged_surface_map = libresource::bsp::Map::from_bytes(
                 std::move(flagged_surface_bytes), "maps/flagged_surface_test.bsp");
-            const auto flagged_surface_mesh = libresource::bsp::build_triangle_mesh(flagged_surface_map);
+            const auto flagged_surface_mesh = libresource::bsp::build_render_mesh(flagged_surface_map);
+            require(flagged_surface_mesh.lightmap.rgba.empty(), "hidden or sky surface used atlas space");
             require(flagged_surface_mesh.faces.empty() && flagged_surface_mesh.indices.empty() &&
                     flagged_surface_mesh.stats.skipped_faces == 1 && flagged_surface_mesh.stats.rendered_faces == 0,
                     "non-renderable BSP surface flag was emitted as ordinary world geometry");
@@ -376,7 +484,9 @@ int main() {
         append_lump(displacement_bytes, 33, dispverts);
         const auto displacement_map = libresource::bsp::Map::from_bytes(
             std::move(displacement_bytes), "maps/displacement_fixture.bsp");
-        const auto displacement_mesh = libresource::bsp::build_triangle_mesh(displacement_map);
+        const auto displacement_mesh = libresource::bsp::build_triangle_mesh(displacement_map, std::nullopt, {}, 64);
+        require(displacement_mesh.lightmap.rgba.empty() && displacement_mesh.vertices.at(0).lightmap_uv[0] < 0,
+                "displacement received planar lightmap coordinates");
         require(displacement_map.lumps()[33].name == "DispVerts" &&
                 displacement_map.lumps()[33].record_count() == 25,
                 "displacement-vertex lump metadata is wrong");
