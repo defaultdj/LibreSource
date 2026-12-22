@@ -1,6 +1,7 @@
 #include "libresource/render/offscreen_renderer.hpp"
 
 #include "material_descriptors.hpp"
+#include "texture_upload.hpp"
 
 #include <algorithm>
 #include <array>
@@ -79,6 +80,7 @@ struct Resources {
         Image image;
         Buffer staging;
         VkExtent3D extent;
+        std::uint32_t levels;
     };
     std::vector<TextureUpload> uploads;
     std::vector<VkDescriptorSet> descriptor_sets;
@@ -113,13 +115,14 @@ void create_buffer(VkDevice device, VkPhysicalDevice physical, VkDeviceSize size
 }
 
 void create_image(VkDevice device, VkPhysicalDevice physical, std::uint32_t width, std::uint32_t height,
-                  VkFormat format, VkImageUsageFlags usage, VkImageAspectFlags aspect, Image& output) {
+                  VkFormat format, VkImageUsageFlags usage, VkImageAspectFlags aspect, Image& output,
+                  std::uint32_t levels = 1) {
     VkImageCreateInfo info{};
     info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     info.imageType = VK_IMAGE_TYPE_2D;
     info.format = format;
     info.extent = {width, height, 1};
-    info.mipLevels = 1;
+    info.mipLevels = levels;
     info.arrayLayers = 1;
     info.samples = VK_SAMPLE_COUNT_1_BIT;
     info.tiling = VK_IMAGE_TILING_OPTIMAL;
@@ -142,7 +145,7 @@ void create_image(VkDevice device, VkPhysicalDevice physical, std::uint32_t widt
     view.format = format;
     view.subresourceRange.aspectMask = aspect;
     view.subresourceRange.baseMipLevel = 0;
-    view.subresourceRange.levelCount = 1;
+    view.subresourceRange.levelCount = levels;
     view.subresourceRange.baseArrayLayer = 0;
     view.subresourceRange.layerCount = 1;
     check(vkCreateImageView(device, &view, nullptr, &output.view), "vkCreateImageView");
@@ -256,21 +259,11 @@ RgbaImage OffscreenRenderer::render(
     for (const float reference : alpha_test_reference)
         if (!std::isfinite(reference) || reference < 0.0F || reference > 1.0F)
             throw std::runtime_error("alpha-test reference must be a finite value between 0 and 1");
-    for (const auto& texture_image : active_textures) {
-        if (texture_image.width == 0 || texture_image.height == 0 || texture_image.width > 16384 || texture_image.height > 16384 ||
-            static_cast<std::uint64_t>(texture_image.width) * texture_image.height * 4 != texture_image.pixels.size())
-            throw std::runtime_error("invalid decoded texture image");
-    }
-    for (const auto& secondary : secondary_textures) {
-        if (!secondary) continue;
-        const auto& image = *secondary;
-        if (image.width == 0 || image.height == 0 || image.width > 16384 || image.height > 16384 ||
-            static_cast<std::uint64_t>(image.width) * image.height * 4 != image.pixels.size())
-            throw std::runtime_error("invalid secondary decoded texture image");
-    }
-
     VkPhysicalDeviceProperties properties{};
     vkGetPhysicalDeviceProperties(context_.physical_device(), &properties);
+    const auto limit = std::min(16384U, properties.limits.maxImageDimension2D);
+    for (const auto& image : active_textures) validate_texture(image, limit);
+    for (const auto& image : secondary_textures) if (image) validate_texture(*image, limit);
     if (apply_lighting) validate_lightmap(mesh.lightmap, properties.limits.maxImageDimension2D);
     const bool use_atlas = apply_lighting && !mesh.lightmap.rgba.empty();
     const auto secondary_count = static_cast<std::size_t>(std::count_if(secondary_textures.begin(),
@@ -386,31 +379,26 @@ RgbaImage OffscreenRenderer::render(
     std::memcpy(mapped, mesh.indices.data(), static_cast<std::size_t>(index_bytes));
     vkUnmapMemory(device, resources.index_buffer.memory);
 
-    const auto stage_texture = [&](std::uint32_t w, std::uint32_t h, std::span<const std::uint8_t> pixels) {
+    const auto stage_texture = [&](std::uint32_t w, std::uint32_t h, std::size_t size,
+                                   std::uint32_t levels, auto copy) {
         auto& upload = resources.uploads.emplace_back();
         upload.extent = {w, h, 1};
-        create_buffer(device, physical, pixels.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host_memory, upload.staging);
-        check(vkMapMemory(device, upload.staging.memory, 0, pixels.size(), 0, &mapped), "vkMapMemory(texture staging)");
-        std::memcpy(mapped, pixels.data(), pixels.size());
+        upload.levels = levels;
+        create_buffer(device, physical, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host_memory, upload.staging);
+        check(vkMapMemory(device, upload.staging.memory, 0, size, 0, &mapped), "vkMapMemory(texture staging)");
+        copy(mapped);
         vkUnmapMemory(device, upload.staging.memory);
         create_image(device, physical, w, h, VK_FORMAT_R8G8B8A8_UNORM,
                      VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
-                     upload.image);
+                     upload.image, levels);
         return upload.image.view;
     };
+    const auto stage_material = [&](const texture::RgbaTexture& image) {
+        return stage_texture(image.width, image.height, image.byte_size(), image.mip_count(),
+                             [&](void* dst) { stage_rgba(dst, image); });
+    };
 
-    VkSamplerCreateInfo sampler_info{};
-    sampler_info.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
-    sampler_info.magFilter = linear_filter ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
-    sampler_info.minFilter = linear_filter ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
-    sampler_info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
-    sampler_info.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-    sampler_info.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-    sampler_info.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-    sampler_info.maxAnisotropy = 1.0F;
-    sampler_info.minLod = 0.0F;
-    sampler_info.maxLod = 0.0F;
-    sampler_info.borderColor = VK_BORDER_COLOR_INT_OPAQUE_BLACK;
+    auto sampler_info = material_sampler(linear_filter, context_.material_anisotropy());
     check(vkCreateSampler(device, &sampler_info, nullptr, &resources.sampler), "vkCreateSampler");
 
     create_image(device, physical, width, height, VK_FORMAT_R8G8B8A8_UNORM,
@@ -520,18 +508,19 @@ RgbaImage OffscreenRenderer::render(
     materials.reserve(active_textures.size());
     for (std::size_t i = 0; i < active_textures.size(); ++i) {
         const auto& base = active_textures[i];
-        MaterialImages material{resources.sampler, stage_texture(base.width, base.height, base.pixels)};
+        MaterialImages material{resources.sampler, stage_material(base)};
         if (!secondary_textures.empty() && secondary_textures[i]) {
             const auto& secondary = *secondary_textures[i];
-            material.secondary = stage_texture(secondary.width, secondary.height, secondary.pixels);
+            material.secondary = stage_material(secondary);
         }
         materials.push_back(material);
     }
     VkImageView atlas_view = VK_NULL_HANDLE;
     if (use_atlas) {
-        atlas_view = stage_texture(mesh.lightmap.width, mesh.lightmap.height, mesh.lightmap.rgba);
-        sampler_info.addressModeU = sampler_info.addressModeV = sampler_info.addressModeW =
-            VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        const auto& atlas = mesh.lightmap;
+        atlas_view = stage_texture(atlas.width, atlas.height, atlas.rgba.size(), 1,
+                                   [&](void* dst) { std::memcpy(dst, atlas.rgba.data(), atlas.rgba.size()); });
+        sampler_info = clamp_sampler_info(linear_filter);
         check(vkCreateSampler(device, &sampler_info, nullptr, &resources.clamp_sampler), "vkCreateSampler(lightmap)");
     }
     create_material_descriptors(device, materials, resources.clamp_sampler, atlas_view,
@@ -618,36 +607,8 @@ RgbaImage OffscreenRenderer::render(
     begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(vkBeginCommandBuffer(command, &begin), "vkBeginCommandBuffer");
-    for (const auto& upload : resources.uploads) {
-        VkImageMemoryBarrier to_transfer{};
-        to_transfer.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        to_transfer.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        to_transfer.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        to_transfer.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        to_transfer.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        to_transfer.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        to_transfer.image = upload.image.handle;
-        to_transfer.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             0, 0, nullptr, 0, nullptr, 1, &to_transfer);
-        VkBufferImageCopy texture_copy{};
-        texture_copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        texture_copy.imageExtent = upload.extent;
-        vkCmdCopyBufferToImage(command, upload.staging.handle, upload.image.handle,
-                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &texture_copy);
-        VkImageMemoryBarrier to_shader{};
-        to_shader.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        to_shader.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        to_shader.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        to_shader.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        to_shader.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        to_shader.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        to_shader.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        to_shader.image = upload.image.handle;
-        to_shader.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                             0, 0, nullptr, 0, nullptr, 1, &to_shader);
-    }
+    for (const auto& upload : resources.uploads)
+        upload_rgba(command, upload.staging.handle, 0, upload.image.handle, upload.extent, upload.levels);
     std::array<VkClearValue, 2> clear{};
     clear[0].color = {{0.047F, 0.063F, 0.094F, 1.0F}};
     clear[1].depthStencil = {1.0F, 0};

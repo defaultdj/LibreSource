@@ -1,6 +1,7 @@
 #include "libresource/render/offscreen_renderer.hpp"
 
 #include <array>
+#include <cstdlib>
 #include <iostream>
 #include <optional>
 #include <stdexcept>
@@ -73,6 +74,57 @@ void test_lightmap(const render::VulkanContext& context) {
     mesh.lightmap = {};
     require(draw(true).pixels == fallback.pixels, "missing atlas changed vertex lighting");
 }
+
+void test_mip_filtering(const render::VulkanContext& context) {
+    bsp::TriangleMesh mesh;
+    for (const auto& uv : std::array<std::array<float, 2>, 4>{{{0, 0}, {1, 0}, {1, 1}, {0, 1}}}) {
+        bsp::MeshVertex vertex;
+        vertex.position = {0, 1 - 2 * uv[0], 1 - 2 * uv[1]};
+        vertex.uv = uv;
+        mesh.vertices.push_back(vertex);
+    }
+    mesh.indices = {0, 1, 2, 0, 2, 3};
+    mesh.faces.push_back({0, 6, 0, 0});
+    model::SceneMaterialTextures materials;
+    const auto solid = [](unsigned side, unsigned channel) {
+        std::vector<std::uint8_t> pixels(side * side * 4);
+        for (std::size_t i = 0; i < pixels.size(); i += 4) {
+            pixels[i + channel] = 255;
+            pixels[i + 3] = 255;
+        }
+        return pixels;
+    };
+    materials.base.push_back({4, 4, 0, solid(4, 0), {solid(2, 1), solid(1, 2)}});
+    materials.secondary.push_back(texture::RgbaTexture{4, 4, 0, solid(4, 2), {solid(2, 1)}});
+    render::OffscreenRenderer renderer(context);
+    const auto check = [&](unsigned channel) {
+        const auto result = renderer.render_scene(mesh, materials, 65, 65, false, 0.0F);
+        require(result.pixels[(32 * 65 + 32) * 4 + channel] >= 250, "unexpected sampled mip level");
+    };
+    check(0);
+    if (const auto* af = std::getenv("LIBRESOURCE_ANISOTROPY"); af && std::string_view(af) == "1") {
+        require(context.material_anisotropy() == 1.0F, "anisotropy override ignored");
+        // A four-texel texture repeated 18.38 times across 52 pixels gives LOD ~0.5.
+        auto half = mesh;
+        for (auto& v : half.vertices) for (auto& coordinate : v.uv) coordinate *= 18.38F;
+        const auto mixed = renderer.render(half, materials.base, {}, {}, {}, {}, 65, 65, false,
+                                           render::OrbitCamera{0.0F, 1.0F, 1.0F});
+        const auto center = (32 * 65 + 32) * 4;
+        require(mixed.pixels[center] > 85 && mixed.pixels[center + 1] > 85 && mixed.pixels[center + 2] < 10,
+                "trilinear sampling did not blend adjacent mip levels");
+    }
+    for (auto& v : mesh.vertices) for (auto& coordinate : v.uv) coordinate *= 1024;
+    check(2);
+    for (auto& v : mesh.vertices) v.blend_alpha = 0;
+    check(1); // Partial secondary chain clamps at 2x2.
+    materials.secondary[0]->lower_mips[0].pop_back();
+    bool rejected = false;
+    try { (void)renderer.render_scene(mesh, materials, 65, 65); }
+    catch (const std::runtime_error& error) {
+        rejected = std::string_view(error.what()).find("mip payload") != std::string_view::npos;
+    }
+    require(rejected, "invalid secondary mip reached upload");
+}
 } // namespace
 
 int main() {
@@ -90,6 +142,7 @@ int main() {
     }
     try {
         test_lightmap(*context);
+        test_mip_filtering(*context);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

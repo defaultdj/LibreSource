@@ -161,7 +161,7 @@ std::string_view vtf_format_name(std::int32_t format) noexcept {
     }
 }
 
-RgbaTexture decode_vtf(std::span<const std::uint8_t> bytes, std::uint32_t max_dimension) {
+RgbaTexture decode_vtf(std::span<const std::uint8_t> bytes, std::uint32_t max_dimension, MipSelection selection) {
     require_range(bytes, 0, 63, "header");
     if (bytes[0] != 'V' || bytes[1] != 'T' || bytes[2] != 'F' || bytes[3] != 0)
         throw std::runtime_error("invalid VTF signature");
@@ -182,7 +182,7 @@ RgbaTexture decode_vtf(std::span<const std::uint8_t> bytes, std::uint32_t max_di
     if (minor >= 2 && header_size < 65) throw std::runtime_error("VTF 7.2+ header is too short for depth field");
     if (width == 0 || height == 0 || frames == 0 || depth != 1 || (flags & kEnvMapFlag) != 0)
         throw std::runtime_error("VTF decoder currently supports 2D non-cubemap textures");
-    if (mip_count == 0 || mip_count > 16) throw std::runtime_error("invalid VTF mip count");
+    if (mip_count == 0 || mip_count > std::bit_width(std::max(width, height))) throw std::runtime_error("invalid VTF mip count");
     std::uint32_t selected_mip = 0;
     if (max_dimension != 0) {
         while (selected_mip + 1 < mip_count &&
@@ -227,23 +227,25 @@ RgbaTexture decode_vtf(std::span<const std::uint8_t> bytes, std::uint32_t max_di
         if (data_offset < header_size) throw std::runtime_error("VTF high-resolution image overlaps its header");
     }
 
-    for (int mip = static_cast<int>(mip_count) - 1; mip > static_cast<int>(selected_mip); --mip) {
-        const auto mip_width = std::max<std::uint32_t>(1, width >> mip);
-        const auto mip_height = std::max<std::uint32_t>(1, height >> mip);
-        const auto one_frame_size = image_size(mip_width, mip_height, high_format);
-        const auto all_frames_size = static_cast<std::uint64_t>(one_frame_size) * frames;
-        if (all_frames_size > std::numeric_limits<std::size_t>::max())
+    RgbaTexture texture{decoded_width, decoded_height, high_format, {}};
+    if (selection == MipSelection::chain) texture.lower_mips.resize(mip_count - selected_mip - 1);
+    // VTF stores the smallest level first, with consecutive frames per level.
+    // Validate every frame of each visited level, but decode only frame zero.
+    for (std::uint32_t mip = mip_count; mip-- > selected_mip;) {
+        const auto w = std::max(1U, static_cast<std::uint32_t>(width) >> mip);
+        const auto h = std::max(1U, static_cast<std::uint32_t>(height) >> mip);
+        const auto frame_size = image_size(w, h, high_format);
+        if (frame_size > std::numeric_limits<std::size_t>::max() / frames)
             throw std::runtime_error("VTF mip payload is too large");
-        const auto size = static_cast<std::size_t>(all_frames_size);
+        const auto size = frame_size * frames;
         require_range(bytes, data_offset, size, "mip image");
+        if (mip == selected_mip || selection == MipSelection::chain) {
+            auto& pixels = mip == selected_mip ? texture.pixels : texture.lower_mips[mip - selected_mip - 1];
+            pixels.resize(static_cast<std::size_t>(w) * h * 4);
+            decode_pixels(bytes.subspan(data_offset, frame_size), w, h, high_format, pixels);
+        }
         data_offset += size;
     }
-    const auto selected_size = image_size(decoded_width, decoded_height, high_format);
-    require_range(bytes, data_offset, selected_size, "high-resolution image");
-    RgbaTexture texture{decoded_width, decoded_height, high_format,
-        std::vector<std::uint8_t>(static_cast<std::size_t>(decoded_width) * decoded_height * 4)};
-    // The first frame is sufficient for static map previews; subsequent frames are skipped.
-    decode_pixels(bytes.subspan(data_offset, selected_size), decoded_width, decoded_height, high_format, texture.pixels);
     return texture;
 }
 } // namespace libresource::texture

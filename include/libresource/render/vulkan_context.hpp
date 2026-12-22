@@ -27,6 +27,7 @@ public:
     VulkanContext& operator=(VulkanContext&&) = delete;
 
     [[nodiscard]] const std::string& device_name() const noexcept { return device_name_; }
+    [[nodiscard]] float material_anisotropy() const noexcept { return material_anisotropy_; }
     [[nodiscard]] std::uint32_t api_version() const noexcept { return api_version_; }
     [[nodiscard]] std::uint32_t graphics_queue_family() const noexcept { return graphics_queue_family_; }
     [[nodiscard]] std::uint32_t present_queue_family() const noexcept { return present_queue_family_; }
@@ -41,6 +42,7 @@ public:
 private:
     void initialize(std::span<const char* const> instance_extensions, const SurfaceFactory& create_surface);
 
+    float material_anisotropy_{1.0F};
     VkInstance instance_{VK_NULL_HANDLE};
     VkSurfaceKHR surface_{VK_NULL_HANDLE};
     VkPhysicalDevice physical_device_{VK_NULL_HANDLE};

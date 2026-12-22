@@ -839,6 +839,18 @@ int main() {
            transition_textures.secondary[0].has_value());
     require(transition_textures.base[0].pixels[0] == 255 && transition_textures.base[0].pixels[2] == 0 &&
            transition_textures.secondary[0]->pixels[0] == 0 && transition_textures.secondary[0]->pixels[2] == 255);
+    auto mip_vtf = vtf;
+    put_u16(mip_vtf, 16, 2);
+    mip_vtf[56] = 2;
+    mip_vtf.insert(mip_vtf.end(), {0, 0, 255, 255, 0, 0, 255, 255});
+    write(dir / "materials/models/test/mips.vtf", mip_vtf);
+    { std::ofstream vmt(dir / "materials/models/test/mips.vmt");
+      vmt << R"(WorldVertexTransition { "$basetexture" "models/test/mips" "$basetexture2" "models/test/mips" })"; }
+    libresource::bsp::TriangleMesh mip_mesh;
+    mip_mesh.materials.push_back({"mips", "materials/models/test/mips.vmt"});
+    const auto mip_set = libresource::model::load_offscreen_materials(mip_mesh, game_files);
+    require(mip_set.base.at(0).mip_count() == 2 && mip_set.base[0].pixels[2] == 255 &&
+            mip_set.base[0].lower_mips[0][0] == 255 && mip_set.secondary.at(0).value().mip_count() == 2);
     libresource::bsp::TriangleMesh alpha_test_mesh;
     alpha_test_mesh.materials.push_back({"alpha_test", "materials/models/test/alpha_test.vmt"});
     const auto alpha_test_textures = libresource::model::load_scene_material_texture_sets(alpha_test_mesh, game_files);

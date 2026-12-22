@@ -1,6 +1,7 @@
 #include "libresource/render/realtime_renderer.hpp"
 
 #include "material_descriptors.hpp"
+#include "texture_upload.hpp"
 
 #include <algorithm>
 #include <array>
@@ -212,14 +213,8 @@ struct RealtimeRenderer::Impl {
         if (base.size() != material_count)
             throw std::runtime_error("base texture slot count does not match scene material count");
         const std::uint32_t max_dimension = properties.limits.maxImageDimension2D;
-        const auto validate_texture = [max_dimension](const texture::RgbaTexture& image) {
-            const auto expected = static_cast<std::uint64_t>(image.width) * image.height * 4;
-            if (image.width == 0 || image.height == 0 || image.width > max_dimension || image.height > max_dimension ||
-                expected != image.pixels.size())
-                throw std::runtime_error("scene contains an invalid or device-oversized texture");
-        };
-        for (const auto& image : base) validate_texture(image);
-        for (const auto& image : textures.secondary) if (image) validate_texture(*image);
+        for (const auto& image : base) validate_texture(image, max_dimension);
+        for (const auto& image : textures.secondary) if (image) validate_texture(*image, max_dimension);
         const auto secondary_count = static_cast<std::size_t>(std::count_if(textures.secondary.begin(), textures.secondary.end(),
             [](const auto& item) { return item.has_value(); }));
         if (textures.sky) {
@@ -242,8 +237,14 @@ struct RealtimeRenderer::Impl {
         stats.texture_count = static_cast<std::uint32_t>(image_count);
         stats.texture_bytes = textures.sky ? textures.sky->pixels.size() : 0;
         stats.texture_bytes += mesh.lightmap.rgba.size();
-        for (const auto& image : base) stats.texture_bytes += image.pixels.size();
-        for (const auto& image : textures.secondary) if (image) stats.texture_bytes += image->pixels.size();
+        const auto account = [&](const texture::RgbaTexture& image) {
+            const auto bytes = image.byte_size();
+            stats.texture_bytes += bytes;
+            stats.lower_mip_bytes += bytes - image.pixels.size();
+            if (!image.lower_mips.empty()) ++stats.mipmapped_textures;
+        };
+        for (const auto& image : base) account(image);
+        for (const auto& image : textures.secondary) if (image) account(*image);
         for (const float reference : alpha_reference)
             if (!std::isfinite(reference) || reference < 0.0F || reference > 1.0F)
                 throw std::runtime_error("alpha-test reference must be finite and between zero and one");
@@ -289,13 +290,14 @@ struct RealtimeRenderer::Impl {
     }
 
     void create_image(std::uint32_t width, std::uint32_t height, VkFormat format,
-                      VkImageUsageFlags usage, VkImageAspectFlags aspect, ImageResource& output, bool cube = false) {
+                      VkImageUsageFlags usage, VkImageAspectFlags aspect, ImageResource& output,
+                      bool cube = false, std::uint32_t levels = 1) {
         VkImageCreateInfo info{};
         info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
         info.imageType = VK_IMAGE_TYPE_2D;
         info.format = format;
         info.extent = {width, height, 1};
-        info.mipLevels = 1;
+        info.mipLevels = levels;
         info.arrayLayers = cube ? 6U : 1U;
         if (cube) info.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
         info.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -317,7 +319,7 @@ struct RealtimeRenderer::Impl {
         view.image = output.image;
         view.viewType = cube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D;
         view.format = format;
-        view.subresourceRange = {aspect, 0, 1, 0, info.arrayLayers};
+        view.subresourceRange = {aspect, 0, levels, 0, info.arrayLayers};
         check(vkCreateImageView(device, &view, nullptr, &output.view), "vkCreateImageView");
     }
 
@@ -384,9 +386,9 @@ struct RealtimeRenderer::Impl {
         };
         std::vector<VkDeviceSize> base_offsets(base.size());
         std::vector<VkDeviceSize> secondary_offsets(textures.secondary.size(), 0);
-        for (std::size_t i = 0; i < base.size(); ++i) base_offsets[i] = reserve_payload(base[i].pixels.size());
+        for (std::size_t i = 0; i < base.size(); ++i) base_offsets[i] = reserve_payload(base[i].byte_size());
         for (std::size_t i = 0; i < textures.secondary.size(); ++i)
-            if (textures.secondary[i]) secondary_offsets[i] = reserve_payload(textures.secondary[i]->pixels.size());
+            if (textures.secondary[i]) secondary_offsets[i] = reserve_payload(textures.secondary[i]->byte_size());
         const auto& atlas = mesh.lightmap;
         const auto atlas_offset = reserve_payload(atlas.rgba.size());
         const auto sky_offset = textures.sky ? reserve_payload(textures.sky->pixels.size()) : 0;
@@ -412,11 +414,10 @@ struct RealtimeRenderer::Impl {
             std::memcpy(destination + atlas_offset, atlas.rgba.data(), atlas.rgba.size());
         std::memcpy(destination + stats.vertex_bytes, prepared.indices.data(), static_cast<std::size_t>(stats.index_bytes));
         for (std::size_t i = 0; i < base.size(); ++i)
-            std::memcpy(destination + base_offsets[i], base[i].pixels.data(), base[i].pixels.size());
+            stage_rgba(destination + base_offsets[i], base[i]);
         for (std::size_t i = 0; i < textures.secondary.size(); ++i)
             if (textures.secondary[i])
-                std::memcpy(destination + secondary_offsets[i], textures.secondary[i]->pixels.data(),
-                            textures.secondary[i]->pixels.size());
+                stage_rgba(destination + secondary_offsets[i], *textures.secondary[i]);
         vkUnmapMemory(device, staging.memory);
 
         create_buffer(stats.vertex_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
@@ -427,30 +428,20 @@ struct RealtimeRenderer::Impl {
         for (std::size_t i = 0; i < base.size(); ++i)
             create_image(base[i].width, base[i].height, kTextureFormat,
                          VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-                         VK_IMAGE_ASPECT_COLOR_BIT, base_textures[i]);
+                         VK_IMAGE_ASPECT_COLOR_BIT, base_textures[i], false, base[i].mip_count());
         if (!textures.secondary.empty()) {
             secondary_textures.resize(textures.secondary.size());
             for (std::size_t i = 0; i < textures.secondary.size(); ++i)
                 if (textures.secondary[i])
                     create_image(textures.secondary[i]->width, textures.secondary[i]->height, kTextureFormat,
                                  VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-                                 VK_IMAGE_ASPECT_COLOR_BIT, secondary_textures[i]);
+                                 VK_IMAGE_ASPECT_COLOR_BIT, secondary_textures[i], false, textures.secondary[i]->mip_count());
         }
 
-        VkFormatProperties filter_properties{};
-        vkGetPhysicalDeviceFormatProperties(context.physical_device(), kTextureFormat, &filter_properties);
-        VkSamplerCreateInfo sampler_info{};
-        sampler_info.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
-        const bool linear = (filter_properties.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
-        sampler_info.magFilter = linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
-        sampler_info.minFilter = linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
-        sampler_info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
-        sampler_info.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-        sampler_info.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-        sampler_info.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-        sampler_info.maxAnisotropy = 1.0F;
-        sampler_info.minLod = 0.0F;
-        sampler_info.maxLod = 0.0F;
+        const bool linear = (texture_properties.optimalTilingFeatures &
+                             VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
+        auto sampler_info = material_sampler(linear, context.material_anisotropy());
+        stats.material_anisotropy = sampler_info.maxAnisotropy;
         check(vkCreateSampler(device, &sampler_info, nullptr, &sampler), "vkCreateSampler");
 
         if (textures.sky) {
@@ -463,8 +454,7 @@ struct RealtimeRenderer::Impl {
                          VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                          VK_IMAGE_ASPECT_COLOR_BIT, lightmap);
         if (textures.sky || lightmap.image) {
-            sampler_info.addressModeU = sampler_info.addressModeV = sampler_info.addressModeW =
-                VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            sampler_info = clamp_sampler_info(linear);
             check(vkCreateSampler(device, &sampler_info, nullptr, &clamp_sampler), "vkCreateSampler(clamp)");
         }
 
@@ -502,48 +492,19 @@ struct RealtimeRenderer::Impl {
                                  0, 0, nullptr, static_cast<std::uint32_t>(buffer_barriers.size()),
                                  buffer_barriers.data(), 0, nullptr);
 
-            const auto upload_texture = [&](const ImageResource& image, VkExtent3D extent,
-                                            VkDeviceSize source_offset, std::uint32_t layers = 1) {
-                VkImageMemoryBarrier to_transfer{};
-                to_transfer.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-                to_transfer.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-                to_transfer.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-                to_transfer.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-                to_transfer.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                to_transfer.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                to_transfer.image = image.image;
-                to_transfer.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers};
-                vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                     0, 0, nullptr, 0, nullptr, 1, &to_transfer);
-                VkBufferImageCopy region{};
-                region.bufferOffset = source_offset;
-                region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, layers};
-                region.imageExtent = extent;
-                vkCmdCopyBufferToImage(command, staging.buffer, image.image,
-                                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-                VkImageMemoryBarrier to_shader{};
-                to_shader.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-                to_shader.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-                to_shader.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-                to_shader.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-                to_shader.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-                to_shader.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                to_shader.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                to_shader.image = image.image;
-                to_shader.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers};
-                vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                                     0, 0, nullptr, 0, nullptr, 1, &to_shader);
-            };
             if (lightmap.image)
-                upload_texture(lightmap, {atlas.width, atlas.height, 1}, atlas_offset);
+                upload_rgba(command, staging.buffer, atlas_offset, lightmap.image, {atlas.width, atlas.height, 1}, 1);
             if (textures.sky)
-                upload_texture(sky_texture, {textures.sky->size, textures.sky->size, 1}, sky_offset, 6);
+                upload_rgba(command, staging.buffer, sky_offset, sky_texture.image,
+                            {textures.sky->size, textures.sky->size, 1}, 1, 6);
+            const auto upload_material = [&](const texture::RgbaTexture& source, VkDeviceSize offset, VkImage image) {
+                upload_rgba(command, staging.buffer, offset, image, {source.width, source.height, 1}, source.mip_count());
+            };
             for (std::size_t i = 0; i < base.size(); ++i)
-                upload_texture(base_textures[i], {base[i].width, base[i].height, 1}, base_offsets[i]);
+                upload_material(base[i], base_offsets[i], base_textures[i].image);
             for (std::size_t i = 0; i < textures.secondary.size(); ++i)
                 if (textures.secondary[i])
-                    upload_texture(secondary_textures[i], {textures.secondary[i]->width, textures.secondary[i]->height, 1},
-                                   secondary_offsets[i]);
+                    upload_material(*textures.secondary[i], secondary_offsets[i], secondary_textures[i].image);
             check(vkEndCommandBuffer(command), "vkEndCommandBuffer(upload)");
             VkFenceCreateInfo fence_info{};
             fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
@@ -1266,6 +1227,9 @@ RealtimeRenderer::RealtimeRenderer(const VulkanContext& context, const bsp::Tria
               << "[Scene] GPU textures: " << stats_.texture_count << '\n'
               << "[Scene] Vertex buffer size MiB: " << static_cast<double>(stats_.vertex_bytes) / (1024.0 * 1024.0) << '\n'
               << "[Scene] Index buffer size MiB: " << static_cast<double>(stats_.index_bytes) / (1024.0 * 1024.0) << '\n'
+              << "[Filtering] Mipmapped textures: " << stats_.mipmapped_textures
+              << " lower levels MiB: " << static_cast<double>(stats_.lower_mip_bytes) / (1024.0 * 1024.0)
+              << " anisotropy: " << stats_.material_anisotropy << "x\n"
               << "[Scene] Uploaded texture payload MiB: " << static_cast<double>(stats_.texture_bytes) / (1024.0 * 1024.0) << '\n';
 }
 
