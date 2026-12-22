@@ -1,3 +1,4 @@
+#include "source_rotation.hpp"
 #include "libresource/model/scene.hpp"
 
 #include "libresource/bsp/ambient.hpp"
@@ -31,20 +32,7 @@
 
 namespace libresource::model {
 namespace {
-std::array<float, 3> rotate(const std::array<float, 3>& value, const std::array<float, 3>& angles) {
-    constexpr float kRadians = 0.01745329251994329577F;
-    const float pitch = angles[0] * kRadians;
-    const float yaw = angles[1] * kRadians;
-    const float roll = angles[2] * kRadians;
-    const float sp = std::sin(pitch), cp = std::cos(pitch);
-    const float sy = std::sin(yaw), cy = std::cos(yaw);
-    const float sr = std::sin(roll), cr = std::cos(roll);
-    return {
-        (cp * cy) * value[0] + (sr * sp * cy - cr * sy) * value[1] + (cr * sp * cy + sr * sy) * value[2],
-        (cp * sy) * value[0] + (sr * sp * sy + cr * cy) * value[1] + (cr * sp * sy - sr * cy) * value[2],
-        (-sp) * value[0] + (sr * cp) * value[1] + (cr * cp) * value[2]
-    };
-}
+using source::rotate;
 
 std::string safe_name(std::string name) {
     for (auto& ch : name)
@@ -459,7 +447,7 @@ std::vector<PlacedModel> load_static_prop_models(
         stats->instances_found = static_props.size();
         stats->unique_requests = requests.size();
     }
-    std::cerr << "[Models] Static prop instances found: " << static_props.size() << '\n'
+    std::cerr << "[Models] Prop instances found: " << static_props.size() << '\n'
               << "[Models] Unique model/skin requests: " << requests.size() << '\n';
     const bool verbose = [] {
         const char* value = std::getenv("LIBRESOURCE_DEBUG_MODELS");
@@ -626,8 +614,11 @@ std::vector<PlacedModel> load_static_prop_models(
         const auto model_key = normalized + "#skin=" + std::to_string(prop.skin);
         const auto found = request_indices.find(model_key);
         if (found == request_indices.end() || !loaded_models[found->second]) continue;
+        // The static path cannot pose articulated prop_dynamic parts. A shared
+        // asset can still be used by the BSP static-prop dictionary.
+        if (prop.owner && loaded_models[found->second]->bone_count > 1) continue;
         placed_models.push_back({std::filesystem::path(normalized).stem().string(),
-                                 prop.origin, prop.angles, loaded_models[found->second], prop.lighting});
+                                 prop.origin, prop.angles, loaded_models[found->second], prop.lighting, prop.owner});
     }
     if (stats) {
         stats->placed_instances = placed_models.size();
@@ -716,7 +707,7 @@ void append_placed_models(bsp::TriangleMesh& world, const std::vector<PlacedMode
                 found = material_indices.emplace(key, next).first;
             }
             const auto index_count = static_cast<std::uint32_t>(mesh.indices.size());
-            world.faces.push_back({first_index, index_count, -1, found->second});
+            world.faces.push_back({first_index, index_count, -1, found->second, prop.owner});
             const auto triangles = index_count / 3;
             if (triangles > std::numeric_limits<std::uint32_t>::max() - world.stats.triangles ||
                 world.stats.rendered_faces == std::numeric_limits<std::uint32_t>::max() ||

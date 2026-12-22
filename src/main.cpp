@@ -381,7 +381,9 @@ int main(int argc, char** argv) {
             const auto map_pakfile = map.lump_bytes(40);
             if (!map_pakfile.empty()) game_files.mount_bsp_pakfile(map_pakfile);
             auto mesh = libresource::bsp::build_render_mesh(map, pvs_cluster);
-            const auto placed_models = libresource::model::load_static_prop_models(game_files, map.static_props(pvs_cluster));
+            auto props = map.static_props(pvs_cluster);
+            props.insert(props.end(), mesh.entity_models.begin(), mesh.entity_models.end());
+            const auto placed_models = libresource::model::load_static_prop_models(game_files, props);
             libresource::model::append_placed_models(mesh, placed_models, &map);
             const auto texture_images = libresource::model::load_offscreen_materials(mesh, game_files);
             const libresource::render::VulkanContext context;
@@ -420,6 +422,7 @@ int main(int argc, char** argv) {
                 std::cerr << "[StaticProps] unavailable: " << error.what() << '\n';
             }
             std::cerr << static_prop_inspection.describe();
+            static_props.insert(static_props.end(), mesh.entity_models.begin(), mesh.entity_models.end());
             libresource::model::StaticPropLoadStats model_stats;
             const auto placed_models = libresource::model::load_static_prop_models(
                 game_files, static_props, {}, &model_stats);
@@ -438,7 +441,7 @@ int main(int argc, char** argv) {
                 progress.mark_complete();
             }
             std::cout << "[5/5] Initializing Vulkan realtime renderer...\n"
-                      << "Controls: drag to orbit, wheel to zoom, P player mode, WASD move, Space jump, R reset, Esc closes.\n"
+                      << "Controls: drag to orbit, wheel to zoom, P player mode, WASD move, Space jump, R reset, F5 toggle entity geometry, Esc closes.\n"
                       << std::flush;
             const auto title = std::filesystem::path(argv[3]).filename().string() + " — LibreSource viewer";
             return libresource::app::run_sdl_viewer(title, mesh, texture_images, std::move(map));
@@ -605,7 +608,11 @@ int main(int argc, char** argv) {
             for (std::size_t i = 0; i < map.entities().size(); ++i) {
                 std::cout << "entity " << i << " {\n";
                 std::map<std::string, std::string> sorted(map.entities()[i].properties.begin(), map.entities()[i].properties.end());
+                for (const auto& output : map.entities()[i].outputs) sorted.erase(output.first);
                 for (const auto& [key, value] : sorted) {
+                    std::cout << "  "; print_quoted(key); std::cout << ' '; print_quoted(value); std::cout << '\n';
+                }
+                for (const auto& [key, value] : map.entities()[i].outputs) {
                     std::cout << "  "; print_quoted(key); std::cout << ' '; print_quoted(value); std::cout << '\n';
                 }
                 std::cout << "}\n";

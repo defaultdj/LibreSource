@@ -333,6 +333,7 @@ StaticModel decode_static_model(std::span<const std::uint8_t> mdl_bytes,
     if (mdl_bodyparts != vtx_bodyparts) throw std::runtime_error("MDL and VTX body part counts differ");
 
     StaticModel output;
+    output.bone_count = u32(mdl, 156, "MDL bone count");
     output.skin_family_count = skin_family_count;
     output.body_parts = mdl_bodyparts;
     for (std::uint32_t body = 0; body < mdl_bodyparts; ++body) {

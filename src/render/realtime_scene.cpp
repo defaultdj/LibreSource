@@ -19,7 +19,7 @@ std::array<double, 3> project_orbit(const std::array<float, 3>& point, double si
                                     double cos_yaw, double sin_elevation, double cos_elevation) {
     const double x = point[0], y = point[1], z = point[2];
     const double horizontal_depth = cos_yaw * x + sin_yaw * y;
-    return {sin_yaw * x - cos_yaw * y,
+    return {cos_yaw * y - sin_yaw * x,
             sin_elevation * horizontal_depth - cos_elevation * z,
             cos_elevation * horizontal_depth + sin_elevation * z};
 }
@@ -47,10 +47,13 @@ PreparedRealtimeScene prepare_realtime_scene(const bsp::TriangleMesh& mesh,
         }
     }
 
-    std::map<std::uint32_t, std::vector<std::uint32_t>> opaque_indices_by_material;
+    // Keep independently switchable instances separate even for shared materials.
+    using BatchKey = std::pair<std::uint32_t, runtime::EntityId>;
+    std::map<BatchKey, std::vector<std::uint32_t>> opaque_indices;
     std::uint64_t drawable_indices = 0;
     for (const auto& face : mesh.faces) {
         if (face.index_count == 0) continue;
+        if (face.owner > mesh.entities.size()) throw std::runtime_error("invalid face owner");
         const std::uint64_t end = static_cast<std::uint64_t>(face.first_index) + face.index_count;
         if (end > mesh.indices.size() || face.index_count % 3 != 0)
             throw std::runtime_error("scene contains an invalid face index range");
@@ -67,7 +70,7 @@ PreparedRealtimeScene prepare_realtime_scene(const bsp::TriangleMesh& mesh,
         const bool is_alpha_tested = !alpha_test.empty() && alpha_test[material] != 0;
         const bool is_translucent = !is_alpha_tested && !translucent.empty() && translucent[material] != 0;
         if (!is_translucent) {
-            auto& destination = opaque_indices_by_material[material];
+            auto& destination = opaque_indices[{material, face.owner}];
             destination.insert(destination.end(), mesh.indices.begin() + face.first_index,
                                mesh.indices.begin() + static_cast<std::ptrdiff_t>(end));
             continue;
@@ -86,14 +89,15 @@ PreparedRealtimeScene prepare_realtime_scene(const bsp::TriangleMesh& mesh,
         const double inverse_count = 1.0 / face.index_count;
         prepared.transparent_faces.push_back({material, first_index, face.index_count,
             {static_cast<float>(sum[0] * inverse_count), static_cast<float>(sum[1] * inverse_count),
-             static_cast<float>(sum[2] * inverse_count)}});
+             static_cast<float>(sum[2] * inverse_count)}, face.owner});
     }
 
-    for (auto& [material, indices] : opaque_indices_by_material) {
+    for (auto& [key, indices] : opaque_indices) {
+        const auto [material, owner] = key;
         if (indices.empty()) continue;
         const auto first_index = static_cast<std::uint32_t>(prepared.indices.size());
         prepared.indices.insert(prepared.indices.end(), indices.begin(), indices.end());
-        prepared.opaque_batches.push_back({material, first_index, static_cast<std::uint32_t>(indices.size())});
+        prepared.opaque_batches.push_back({material, first_index, static_cast<std::uint32_t>(indices.size()), owner});
     }
     prepared.source_drawable_index_count = drawable_indices;
     if (prepared.indices.size() != drawable_indices)
@@ -140,8 +144,8 @@ CameraMatrix make_camera_matrix(const OrbitCamera& camera, const std::array<floa
         const double depth_span = std::max(max_depth - min_depth, 1.0);
         const double depth_scale = -0.9 / depth_span;
         const double depth_offset = 0.05 + 0.9 * max_depth / depth_span;
-        set(matrix, 0, 0, sx * sy);
-        set(matrix, 0, 1, -sx * cy);
+        set(matrix, 0, 0, -sx * sy);
+        set(matrix, 0, 1, sx * cy);
         set(matrix, 0, 3, -sx * cx);
         set(matrix, 1, 0, sy_scale * se * cy);
         set(matrix, 1, 1, sy_scale * se * sy);
@@ -167,9 +171,10 @@ CameraMatrix make_camera_matrix(const OrbitCamera& camera, const std::array<floa
     const double camera_horizontal = cy * camera.position[0] + sy * camera.position[1];
     const double camera_depth = ce * camera_horizontal + se * camera.position[2];
 
-    set(matrix, 0, 0, -sy * x_scale);
-    set(matrix, 0, 1, cy * x_scale);
-    set(matrix, 0, 3, (sy * camera.position[0] - cy * camera.position[1]) * x_scale);
+    // Source uses +X forward, +Y left and +Z up at yaw zero.
+    set(matrix, 0, 0, sy * x_scale);
+    set(matrix, 0, 1, -cy * x_scale);
+    set(matrix, 0, 3, (cy * camera.position[1] - sy * camera.position[0]) * x_scale);
     set(matrix, 1, 0, se * cy * focal);
     set(matrix, 1, 1, se * sy * focal);
     set(matrix, 1, 2, -ce * focal);

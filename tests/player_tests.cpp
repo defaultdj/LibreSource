@@ -151,6 +151,7 @@ void test_ground_acceleration_friction_and_diagonal_limit() {
 
     state = controller.spawn_at({{0, 100, 0}, 0, "info_player_start"});
     simulate(controller, map, state, {1, 1, false}, 90);
+    require(state.velocity[1] < 0, "right strafe at yaw zero must move toward negative Y");
     const float diagonal_speed = std::hypot(state.velocity[0], state.velocity[1]);
     require(diagonal_speed <= controller.config().maximum_speed + 0.1F,
             "diagonal input exceeded maximum movement speed");
@@ -172,7 +173,7 @@ void test_wall_collision_and_slide() {
     const auto map = make_map(boxes);
     Controller controller;
     auto state = controller.spawn_at({{0, -30, 0}, 0, "info_player_start"});
-    simulate(controller, map, state, {1, 0.5F, false}, 40);
+    simulate(controller, map, state, {1, -0.5F, false}, 40);
     require(state.origin[0] < 25.0F, "player passed through a solid wall");
     require(state.origin[1] > -10.0F, "player did not slide tangentially along a wall");
     require(state.last_collision.hit, "blocking wall collision was not retained for diagnostics");
@@ -492,12 +493,12 @@ void test_corner_contacts_escape_and_jump() {
     const auto map = make_map(boxes);
     Controller controller;
     auto state = controller.spawn_at({{0, 0, 0}, 0, "info_player_start"});
-    simulate(controller, map, state, {1, 1, false}, 45);
+    simulate(controller, map, state, {1, -1, false}, 45);
     require(state.origin[0] < 25 && state.origin[1] < 25,
             "player passed through the two perpendicular corner walls");
     const auto corner = state.origin;
     for (int i = 0; i < 20; ++i) {
-        controller.update(map, state, {-1, -1, false}, 1.0F / controller.config().fixed_hz);
+        controller.update(map, state, {-1, 1, false}, 1.0F / controller.config().fixed_hz);
         require(std::all_of(state.origin.begin(), state.origin.end(),
                             [](float v) { return std::isfinite(v); }),
                 "corner escape produced a non-finite position");
@@ -520,14 +521,14 @@ void test_corner_contacts_escape_and_jump() {
 
     state = controller.spawn_at({{18, 18, 0}, 0, "info_player_start"});
     controller.update(map, state, {}, 1.0F / controller.config().fixed_hz);
-    controller.update(map, state, {1, 1, true}, 1.0F / controller.config().fixed_hz);
+    controller.update(map, state, {1, -1, true}, 1.0F / controller.config().fixed_hz);
     for (int i = 0; i < 25; ++i)
-        controller.update(map, state, {1, 1, false}, 1.0F / controller.config().fixed_hz);
+        controller.update(map, state, {1, -1, false}, 1.0F / controller.config().fixed_hz);
     require(state.velocity[2] > 100.0F && state.origin[0] < 25 && state.origin[1] < 25,
             "jumping into a wall corner either passed through or lost legitimate upward motion");
     const auto airborne_corner = state.origin;
     for (int i = 0; i < 12; ++i)
-        controller.update(map, state, {-1, -1, false}, 1.0F / controller.config().fixed_hz);
+        controller.update(map, state, {-1, 1, false}, 1.0F / controller.config().fixed_hz);
     require(state.origin[0] < airborne_corner[0] && state.origin[1] < airborne_corner[1],
             "player could not escape the corner after jumping into it");
 }

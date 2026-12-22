@@ -45,6 +45,7 @@ struct StaticModel {
     std::uint32_t source_meshes{};
     std::uint32_t triangles{};
     std::uint32_t skin_family_count{};
+    std::uint32_t bone_count{};
 };
 
 // Loads studio models (MDL v44/v48, VVD v4, VTX v7), LOD 0,

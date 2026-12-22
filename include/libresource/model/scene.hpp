@@ -26,6 +26,7 @@ struct PlacedModel {
     std::array<float, 3> angles{};
     std::shared_ptr<const StaticModel> model;
     bsp::PropLightingLocation lighting{};
+    runtime::EntityId owner{};
 };
 
 struct StaticPropLoadStats {

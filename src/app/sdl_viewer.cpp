@@ -316,6 +316,7 @@ int run_sdl_viewer(const std::string& title, const bsp::TriangleMesh& mesh,
               << "[Renderer] Present queue family: " << context.present_queue_family() << '\n';
     render::RealtimeRenderer renderer(context, mesh, textures, pixel_width, pixel_height);
 
+    bool show_brushes = true;
     const player::Controller player_controller;
     const auto& movement = player_controller.config();
     render::StepSmoothingConfig step_smoothing;
@@ -606,6 +607,10 @@ int run_sdl_viewer(const std::string& title, const bsp::TriangleMesh& mesh,
                         last_debug_log = Clock::time_point{};
                     }
                     std::cerr << "[Player] Periodic diagnostics " << (show_player_debug ? "enabled" : "disabled") << '\n';
+                } else if (event.key.key == SDLK_F5) {
+                    show_brushes = !show_brushes;
+                    renderer.show_brush_entities(show_brushes);
+                    std::cerr << "[Entities] Entity geometry " << (show_brushes ? "shown" : "hidden") << '\n';
                 } else if (event.key.key == SDLK_F4) {
                     print_debug_snapshot = true;
                 } else if (event.key.key == SDLK_R && player_mode) {
@@ -654,7 +659,7 @@ int run_sdl_viewer(const std::string& title, const bsp::TriangleMesh& mesh,
                         have_absolute_mouse = true;
                     }
                 } else if (!player_mode && orbit_dragging) {
-                    orbit_camera.yaw_degrees += (event.motion.x - last_orbit_x) * 0.45F;
+                    orbit_camera.yaw_degrees -= (event.motion.x - last_orbit_x) * 0.45F;
                     orbit_camera.elevation_degrees = std::clamp(
                         orbit_camera.elevation_degrees + (event.motion.y - last_orbit_y) * 0.35F, 5.0F, 85.0F);
                     last_orbit_x = event.motion.x;
@@ -693,12 +698,13 @@ int run_sdl_viewer(const std::string& title, const bsp::TriangleMesh& mesh,
         } else {
             step_camera_smoother.advance(static_cast<float>(elapsed), step_smoothing);
         }
+        renderer.entities().advance(elapsed);
         if (player_mode) {
             // Event xrel is authoritative. Drain SDL's accumulated state, but never
             // apply it alongside events (which would double each mouse movement).
             if (relative_mouse) clear_mouse_deltas();
             if (frame_mouse_dx != 0.0F || frame_mouse_dy != 0.0F) {
-                player_state.yaw_degrees += frame_mouse_dx * 0.12F;
+                player_state.yaw_degrees -= frame_mouse_dx * 0.12F;
                 player_pitch = std::clamp(player_pitch - frame_mouse_dy * 0.12F, -85.0F, 85.0F);
             }
         }
@@ -721,7 +727,7 @@ int run_sdl_viewer(const std::string& title, const bsp::TriangleMesh& mesh,
         const bool can_simulate_player = player_mode && (noclip || collision_map != nullptr);
         const auto ticks_run = simulation_clock.advance(elapsed, [&](float dt) {
             if (!can_simulate_player) return;
-            player_state.yaw_degrees += turn * 100.0F * dt;
+            player_state.yaw_degrees -= turn * 100.0F * dt;
             player_pitch = std::clamp(player_pitch + look * 80.0F * dt, -85.0F, 85.0F);
             previous_player_state = player_state;
             if (noclip) {
@@ -729,7 +735,7 @@ int run_sdl_viewer(const std::string& title, const bsp::TriangleMesh& mesh,
                 const float pitch = player_pitch * 0.017453292519943295F;
                 const std::array<float, 3> forward{std::cos(pitch) * std::cos(yaw),
                     std::cos(pitch) * std::sin(yaw), std::sin(pitch)};
-                const std::array<float, 3> right{-std::sin(yaw), std::cos(yaw), 0.0F};
+                const std::array<float, 3> right{std::sin(yaw), -std::cos(yaw), 0.0F};
                 std::array<float, 3> direction{
                     forward[0] * move_forward + right[0] * move_right,
                     forward[1] * move_forward + right[1] * move_right,

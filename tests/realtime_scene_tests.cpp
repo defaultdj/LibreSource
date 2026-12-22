@@ -41,6 +41,18 @@ void test_opaque_material_batches() {
         require(batch.index_count == 6, "same-material opaque faces were not combined into one batch");
 }
 
+void test_entity_batches() {
+    auto mesh = make_mesh();
+    const auto owner = mesh.entities.add({});
+    mesh.faces[0].owner = owner;
+    mesh.faces[1].owner = owner;
+    const std::vector<std::uint8_t> translucent{0, 0, 1};
+    const auto prepared = libresource::render::prepare_realtime_scene(mesh, {}, translucent);
+    require(prepared.opaque_batches.size() == 3 && prepared.opaque_batches[1].owner == owner &&
+            prepared.opaque_batches[0].owner == 0 && prepared.transparent_faces[0].owner == owner &&
+            prepared.transparent_faces[1].owner == 0, "shared materials merged independent entity draws");
+}
+
 void test_transparency_and_alpha_test() {
     const auto mesh = make_mesh();
     const std::vector<std::uint8_t> alpha_test{0, 1, 0};
@@ -97,6 +109,14 @@ void test_camera_matrices() {
             "yaw zero should look along positive X");
     require(near(forward_x[2] / forward_x[3], 0.0F), "near plane should map to Vulkan depth zero");
 
+    first_person.position = {10, 20, 30};
+    const auto view = make_camera_matrix(first_person, bounds_min, bounds_max, 1920, 1080);
+    require(transform_position(view, {16, 19, 30})[0] > 0 && transform_position(view, {16, 21, 30})[0] < 0,
+            "positive world Y must project left when looking along X");
+    orbit.yaw_degrees = 0;
+    require(transform_position(make_camera_matrix(orbit, bounds_min, bounds_max, 1920, 1080), {0, 1, 0})[0] > 0,
+            "orbit looking back along negative X must project positive Y to the right");
+    first_person.position = {};
     first_person.yaw_degrees = 90.0F;
     const auto forward_y = transform_position(make_camera_matrix(first_person, bounds_min, bounds_max, 1920, 1080),
                                               {0.0F, 2.0F, 0.0F});
@@ -163,6 +183,7 @@ void test_combined_world_and_model_scene() {
 
 int main() {
     test_opaque_material_batches();
+    test_entity_batches();
     test_transparency_and_alpha_test();
     test_invalid_drawable_geometry_is_rejected();
     test_combined_world_and_model_scene();

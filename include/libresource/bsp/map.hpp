@@ -1,5 +1,7 @@
 #pragma once
 
+#include "libresource/runtime/entities.hpp"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -11,6 +13,7 @@
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace libresource::bsp {
@@ -36,6 +39,8 @@ struct LumpInfo {
 
 struct Entity {
     std::unordered_map<std::string, std::string> properties;
+    // Output keys may repeat and their order determines equal-time delivery.
+    std::vector<std::pair<std::string, std::string>> outputs;
     [[nodiscard]] std::string value(const std::string& key) const;
 };
 
@@ -56,6 +61,7 @@ struct StaticPropInstance {
     std::array<float, 3> angles{}; // Source pitch, yaw, roll in degrees
     std::int32_t skin{};
     PropLightingLocation lighting{};
+    runtime::EntityId owner{};
 };
 
 // Outcome of inspecting the BSP Game Lump static-prop (sprp) payload. A valid

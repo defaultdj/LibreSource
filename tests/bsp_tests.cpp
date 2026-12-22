@@ -431,6 +431,85 @@ int main() {
         patch32(models, 40, 0); patch32(models, 44, 1); // world model owns face zero
         patch32(models, 48 + 40, 1); patch32(models, 48 + 44, 1); // brush entity owns face one
         append_lump(entity_model_bytes, 14, models);
+        const auto brush_scene = [&](const std::string& text, std::vector<std::uint8_t> records) {
+            auto file = entity_model_bytes;
+            append_lump(file, 14, records);
+            std::vector<std::uint8_t> data(text.begin(), text.end());
+            data.push_back(0);
+            append_lump(file, 0, data);
+            auto source = libresource::bsp::Map::from_bytes(std::move(file), "maps/brush.bsp");
+            return libresource::bsp::build_render_mesh(source);
+        };
+        const std::string brush = R"({"classname" "func_brush" "model" "*1" "origin" "10 20 30"
+            "angles" "0 90 0" "StartDisabled" "1" "targetname" "Gate"})";
+        const std::string logic = R"({"classname" "logic_auto"
+            "OnMapSpawn" "gate,Disable,,1,-1" "OnMapSpawn" "Gate,Toggle,,1,1"
+            "OnMapSpawn" "gate,Enable,,0,-1" "OnMapSpawn" "gate,Kill,,2,-1"
+            "OnMapSpawn" "gate,Enable,,3,1" "OnMapSpawn" "gate,Kill,,nan,1"})";
+        auto scene = brush_scene(brush + logic, models);
+        auto& state = scene.entities;
+        require(scene.stats.brush_models == 1 && scene.stats.brush_faces == 1 &&
+                scene.faces.size() == 2 && scene.faces[0].owner == 0 && scene.faces[1].owner == 1,
+                "brush model binding lost or duplicated a world face");
+        require(scene.vertices[4].position == std::array<float, 3>{10, 20, 30} &&
+                std::abs(scene.vertices[5].position[1] - (20 + mesh.vertices[1].position[0])) < 1e-4F &&
+                scene.vertices[6].uv == mesh.vertices[2].uv && scene.lightmap.packed_faces == 2 &&
+                scene.vertices[6].light == mesh.vertices[2].light,
+                "brush transform must follow local UV and lighting evaluation");
+        require(state.pending() == 4 && state.visible(1, nullptr), "map spawn lost repeated or zero-time outputs");
+        state.advance(1);
+        require(state.visible(1, nullptr) && state.pending() == 2, "equal-time inputs ran out of order");
+        state.advance(2);
+        require(!state.visible(1, nullptr) && !state.get(1).alive && state.visible(0, nullptr),
+                "killed entity was resurrected or world faces disappeared");
+        require(!brush_scene(brush, models).entities.visible(1, nullptr), "StartDisabled ignored");
+        const std::string escaped = "{\"classname\" \"logic_auto\" \"OnMapSpawn\" \"gate\033Enable\033\0330\033-1\"}";
+        require(brush_scene(brush + escaped, models).entities.visible(1, nullptr), "escaped output separator ignored");
+        require(!brush_scene(brush + R"({"classname" "logic_auto" "GlobalState" "condition"
+                "OnMapSpawn" "gate,Enable,,0,-1"})", models).entities.visible(1, nullptr),
+                "conditional logic_auto fired without global state");
+        for (const auto& invalid : {
+            R"({"classname" "trigger_once" "model" "*1"})",
+            R"({"classname" "func_areaportal" "model" "*1"})",
+            R"({"classname" "func_illusionary" "model" "*1" "rendermode" "10"})",
+            R"({"classname" "func_brush" "model" "*0"})",
+            R"({"classname" "func_brush" "model" "*2"})",
+            R"({"classname" "func_brush" "model" "*1junk"})",
+            R"({"classname" "func_brush" "model" "*1" "origin" "0 nan 0"})"})
+            require(brush_scene(invalid, models).faces.size() == 1, "invalid or invisible brush entered scene");
+        auto door = brush_scene(R"({"classname" "func_door_rotating" "model" "*1" "targetname" "door"}
+            {"classname" "logic_auto" "OnMapSpawn" "door,Toggle,,0.5,-1" "OnMapSpawn" "door,Kill,,1,-1"})", models);
+        door.entities.advance(0.5);
+        require(!door.entities.get(1).enabled && door.entities.visible(1, nullptr),
+                "toggling a moving brush must not hide it");
+        door.entities.advance(0.5);
+        require(!door.entities.visible(1, nullptr), "killed door remained visible");
+        const auto proxy = brush_scene(brush + R"({"classname" "func_areaportalwindow" "target" "GATE"})", models);
+        require(proxy.faces.size() == 1, "portal proxy permanently sealed the opening");
+        const auto frames = brush_scene(R"({"classname" "prop_dynamic" "model" "models/frame.mdl"
+            "angles" "0 270 0" "origin" "10 20 30" "skin" "2"}
+            {"classname" "prop_dynamic" "model" "models/child.mdl" "parentname" "window"}
+            {"classname" "prop_dynamic" "model" "models/moving.mdl" "DefaultAnim" "open"}
+            {"classname" "prop_dynamic" "model" "models/scaled.mdl" "modelscale" "2"})", models);
+        require(frames.entity_models.size() == 1 && frames.entity_models[0].owner == 1 &&
+                frames.entity_models[0].origin[2] == 30 && frames.entity_models[0].angles[1] == 270 &&
+                frames.entity_models[0].skin == 2, "rigid entity placement lost pose, skin or ownership");
+        auto overlap = models;
+        patch32(overlap, 48 + 40, 0);
+        require(brush_scene(brush, overlap).faces.size() == 1, "submodel claimed a world face");
+        patch32(overlap, 48 + 40, 0x7fffffff);
+        require(brush_scene(brush, overlap).faces.size() == 1, "invalid model range claimed a face");
+        auto grouped = brush_scene(brush + brush, models);
+        require(grouped.faces.size() == 2 && grouped.entities.send("gate", libresource::runtime::Input::enable) == 2,
+                "shared targets or duplicate brush references failed");
+        auto lod_models = models;
+        patch32(lod_models, 48, std::bit_cast<std::uint32_t>(90.0F));
+        patch32(lod_models, 60, std::bit_cast<std::uint32_t>(110.0F));
+        const auto lod = brush_scene(R"({"classname" "func_lod" "model" "*1" "DisappearDist" "50"})", lod_models);
+        const std::array<float, 3> near_eye{150, 0, 0}, far_eye{151, 0, 0};
+        require(lod.entities.visible(1, &near_eye) && !lod.entities.visible(1, &far_eye) &&
+                lod.entities.visible(1, nullptr), "func_lod must use model bounds and preserve orbit views");
+
         const auto entity_model_map = libresource::bsp::Map::from_bytes(
             std::move(entity_model_bytes), "maps/entity_model_test.bsp");
         const auto world_only_mesh = libresource::bsp::build_triangle_mesh(entity_model_map);
