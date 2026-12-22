@@ -24,6 +24,9 @@ struct RealtimeRendererStats {
     std::uint64_t vertex_bytes{};
     std::uint64_t index_bytes{};
     std::uint64_t texture_bytes{};
+    std::uint64_t lower_mip_bytes{};
+    std::uint32_t mipmapped_textures{};
+    float material_anisotropy{1.0F};
     std::uint32_t opaque_batch_count{};
 };
 

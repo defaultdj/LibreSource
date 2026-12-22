@@ -95,8 +95,8 @@ class VtfTextureCache {
 public:
     template<class Loader>
     std::shared_ptr<const texture::RgbaTexture> get_or_load(
-        const std::string& path, std::uint32_t max_dimension, Loader&& loader) {
-        const auto key = cache_key(path, max_dimension);
+        const std::string& path, std::uint32_t max_dimension, texture::MipSelection selection, Loader&& loader) {
+        const auto key = cache_key(path, max_dimension) + (selection == texture::MipSelection::chain ? "#chain" : "#single");
         std::shared_future<std::shared_ptr<const texture::RgbaTexture>> future;
         std::shared_ptr<std::promise<std::shared_ptr<const texture::RgbaTexture>>> producer;
         {
@@ -117,10 +117,10 @@ public:
             {
                 std::lock_guard lock(mutex_);
                 constexpr std::size_t cache_budget = 32U * 1024U * 1024U;
-                if (image->pixels.size() <= cache_budget - cached_bytes_) {
+                if (image->byte_size() <= cache_budget - cached_bytes_) {
                     try {
                         const auto [cached, inserted] = textures_.try_emplace(key, image);
-                        if (inserted) cached_bytes_ += cached->second->pixels.size();
+                        if (inserted) cached_bytes_ += cached->second->byte_size();
                     } catch (const std::bad_alloc&) {
                         // The cache is opportunistic; inability to retain an image must not fail rendering.
                     }
@@ -231,7 +231,7 @@ std::optional<std::string> find_vmt_secondary_texture_path(
 std::optional<texture::RgbaTexture> load_vtf_texture_path(
     filesystem::GameFileSystem& game_files, VtfTextureCache& cache, std::string base_texture,
     std::string* no_texture_reason, std::string* resolved_vtf_path,
-    std::uint32_t max_decoded_dimension = 0) {
+    std::uint32_t max_decoded_dimension = 0, texture::MipSelection selection = texture::MipSelection::single) {
     std::replace(base_texture.begin(), base_texture.end(), '\\', '/');
     auto lowercase = lower_ascii(base_texture);
     if (lowercase.starts_with("materials/")) {
@@ -245,10 +245,10 @@ std::optional<texture::RgbaTexture> load_vtf_texture_path(
     if (lowercase.ends_with(".vtf")) base_texture.resize(base_texture.size() - 4);
     const auto vtf_path = "materials/" + base_texture + ".vtf";
     if (resolved_vtf_path) *resolved_vtf_path = vtf_path;
-    const auto decoded = cache.get_or_load(vtf_path, max_decoded_dimension, [&] {
+    const auto decoded = cache.get_or_load(vtf_path, max_decoded_dimension, selection, [&] {
         const auto vtf_bytes = game_files.read(vtf_path);
         if (!vtf_bytes) throw std::runtime_error("VTF is missing: " + vtf_path);
-        return texture::decode_vtf(*vtf_bytes, max_decoded_dimension);
+        return texture::decode_vtf(*vtf_bytes, max_decoded_dimension, selection);
     });
     return *decoded;
 }
@@ -320,7 +320,7 @@ std::optional<texture::RgbaTexture> load_vmt_base_texture(
     filesystem::GameFileSystem& game_files, VmtDocumentCache& cache, VtfTextureCache& texture_cache,
     const std::string& vmt_path,
     std::string* no_texture_reason = nullptr, std::string* resolved_vtf_path = nullptr,
-    std::uint32_t max_decoded_dimension = 0) {
+    std::uint32_t max_decoded_dimension = 0, texture::MipSelection selection = texture::MipSelection::single) {
     std::unordered_set<std::string> visited;
     const auto base_texture_path = find_vmt_diffuse_path(game_files, cache, vmt_path, visited, 0, no_texture_reason);
     if (!base_texture_path) {
@@ -329,7 +329,7 @@ std::optional<texture::RgbaTexture> load_vmt_base_texture(
         return std::nullopt;
     }
     return load_vtf_texture_path(game_files, texture_cache, *base_texture_path, no_texture_reason,
-                                 resolved_vtf_path, max_decoded_dimension);
+                                 resolved_vtf_path, max_decoded_dimension, selection);
 }
 
 std::optional<texture::RgbaTexture> load_vmt_base_texture2(
@@ -340,7 +340,7 @@ std::optional<texture::RgbaTexture> load_vmt_base_texture2(
     const auto base_texture_path = find_vmt_secondary_texture_path(game_files, cache, vmt_path, visited, 0);
     if (!base_texture_path) return std::nullopt;
     return load_vtf_texture_path(game_files, texture_cache, *base_texture_path, nullptr,
-                                 resolved_vtf_path, max_decoded_dimension);
+                                 resolved_vtf_path, max_decoded_dimension, texture::MipSelection::chain);
 }
 
 // VMT byte colors use braces; normalized colors use square brackets.
@@ -923,7 +923,7 @@ static SceneMaterialTextures load_scene_materials(
             std::string resolved_vtf_path;
             auto image = load_vmt_base_texture(game_files, vmt_cache, texture_cache, material_slot.vmt_path,
                                                &no_texture_reason, &resolved_vtf_path,
-                                               preview_texture_max_dimension);
+                                               preview_texture_max_dimension, texture::MipSelection::chain);
             if (!image) {
                 output.untextured = true;
                 output.detail = material_slot.name + " (" + no_texture_reason + ")" + usage;

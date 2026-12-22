@@ -77,6 +77,44 @@ int main() {
         require(preview_mip.width == 4 && preview_mip.height == 4 && preview_mip.pixels.front() == 0xee,
                 "VTF preview decode did not select the largest mip under its dimension limit");
 
+        using libresource::texture::MipSelection;
+        using libresource::texture::decode_vtf;
+        require(mip.lower_mips.empty(), "single-level decode retained other levels");
+        const auto partial = decode_vtf(mip_file, 0, MipSelection::chain);
+        require(partial.lower_mips.size() == 1 && partial.lower_mips.front().size() == 64 &&
+                partial.lower_mips.front()[0] == 0xee && partial.byte_size() == 320,
+                "partial mip chain was not retained");
+
+        // Rectangular animated chain: the second frame must be skipped at every level.
+        auto chain = header(8, 2, 0, 4);
+        set16(chain, 24, 2);
+        for (const auto pixels : {1, 2, 4, 16}) {
+            chain.insert(chain.end(), pixels * 4, static_cast<std::uint8_t>(pixels));
+            chain.insert(chain.end(), pixels * 4, 0xff);
+        }
+        const auto limited = decode_vtf(chain, 4, MipSelection::chain);
+        require(limited.width == 4 && limited.height == 1 && limited.pixels[0] == 4 &&
+                limited.mip_count() == 3 && limited.lower_mips[0][3] == 2 &&
+                limited.lower_mips[1][3] == 1 && limited.byte_size() == 28,
+                "animated VTF mip selection, order or alpha failed");
+        auto blocks = header(4, 4, 13, 3);
+        for (const auto* frame : {&dxt1_cutout_file, &dxt1_file, &dxt1_file})
+            blocks.insert(blocks.end(), frame->begin() + 80, frame->end());
+        const auto decoded = decode_vtf(blocks, 0, MipSelection::chain);
+        require(decoded.mip_count() == 3 && decoded.lower_mips[0].size() == 16 &&
+                decoded.lower_mips[0][0] == 255 && decoded.lower_mips[1].size() == 4 &&
+                decoded.lower_mips[1][3] == 0, "sub-block DXT mip decode lost alpha");
+        const auto invalid_chain = [](const auto& bytes) {
+            try { (void)decode_vtf(bytes, 0, MipSelection::chain); }
+            catch (const std::runtime_error&) { return true; }
+            return false;
+        };
+        chain.pop_back();
+        require(invalid_chain(chain), "truncated frame accepted");
+        blocks[56] = 4;
+        blocks.insert(blocks.end(), 8, 0);
+        require(invalid_chain(blocks), "mip levels beyond 1x1 accepted");
+
         auto animated_legacy = header(1, 1, 0);
         set16(animated_legacy, 24, 2);
         animated_legacy.insert(animated_legacy.end(), {255, 0, 0, 255, 0, 255, 0, 255});

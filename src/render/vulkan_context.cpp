@@ -1,7 +1,9 @@
 #include "libresource/render/vulkan_context.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
+#include <string_view>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -167,9 +169,25 @@ void VulkanContext::initialize(std::span<const char* const> instance_extensions,
             queue_infos.push_back(present_queue_info);
         }
 
+        VkPhysicalDeviceFeatures supported{}, enabled{};
+        vkGetPhysicalDeviceFeatures(physical_device_, &supported);
+        if (supported.samplerAnisotropy) {
+            float requested = 8.0F;
+            if (const char* value = std::getenv("LIBRESOURCE_ANISOTROPY")) {
+                const std::string_view setting(value);
+                if (setting == "0" || setting == "1") requested = 1.0F;
+                else if (setting == "2") requested = 2.0F;
+                else if (setting == "4") requested = 4.0F;
+                else if (setting == "16") requested = 16.0F;
+            }
+            material_anisotropy_ = std::min(requested, selected->properties.limits.maxSamplerAnisotropy);
+            enabled.samplerAnisotropy = material_anisotropy_ > 1.0F;
+        }
+
         const char* swapchain_extension = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
         VkDeviceCreateInfo device_info{};
         device_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        device_info.pEnabledFeatures = &enabled;
         device_info.queueCreateInfoCount = static_cast<std::uint32_t>(queue_infos.size());
         device_info.pQueueCreateInfos = queue_infos.data();
         if (surface_ != VK_NULL_HANDLE) {

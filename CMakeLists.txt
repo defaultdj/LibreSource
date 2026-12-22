@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(LibreSource VERSION 0.5.0 LANGUAGES CXX)
+project(LibreSource VERSION 0.6.0 LANGUAGES CXX)
 
 option(LIBRESOURCE_BUILD_TESTS "Build LibreSource tests" ON)
 option(LIBRESOURCE_ENABLE_VULKAN "Build the Vulkan device bootstrap when the SDK is available" ON)
@@ -75,7 +75,8 @@ if(LIBRESOURCE_ENABLE_VULKAN)
             endforeach()
             add_custom_target(libresource_shaders DEPENDS ${LIBRESOURCE_SHADER_OUTPUTS})
             add_dependencies(libresource_core libresource_shaders)
-            target_sources(libresource_core PRIVATE src/render/offscreen_renderer.cpp src/render/material_descriptors.cpp)
+            target_sources(libresource_core PRIVATE src/render/offscreen_renderer.cpp src/render/material_descriptors.cpp
+                src/render/texture_upload.cpp)
             target_compile_definitions(libresource_core
                 PUBLIC LIBRESOURCE_HAS_VULKAN_RENDERER=1
                 PRIVATE LIBRESOURCE_SHADER_DIR="${LIBRESOURCE_SHADER_OUTPUT_DIR}"
@@ -136,7 +137,9 @@ if(LIBRESOURCE_BUILD_TESTS)
         add_executable(libresource_lightmap_render_tests tests/lightmap_render_tests.cpp)
         target_link_libraries(libresource_lightmap_render_tests PRIVATE libresource_core)
         add_test(NAME libresource_lightmap_render_tests COMMAND libresource_lightmap_render_tests)
-        set_tests_properties(libresource_lightmap_render_tests PROPERTIES SKIP_RETURN_CODE 77)
+        add_test(NAME libresource_trilinear_tests COMMAND libresource_lightmap_render_tests)
+        set_tests_properties(libresource_trilinear_tests PROPERTIES ENVIRONMENT "LIBRESOURCE_ANISOTROPY=1")
+        set_tests_properties(libresource_lightmap_render_tests libresource_trilinear_tests PROPERTIES SKIP_RETURN_CODE 77)
     endif()
     foreach(test_name IN ITEMS vpk filesystem bsp player pakfile material vtf visibility model static_props sky water)
         add_executable(libresource_${test_name}_tests tests/${test_name}_tests.cpp)
