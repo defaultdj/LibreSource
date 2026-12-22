@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(LibreSource VERSION 0.6.0 LANGUAGES CXX)
+project(LibreSource VERSION 0.7.0 LANGUAGES CXX)
 
 option(LIBRESOURCE_BUILD_TESTS "Build LibreSource tests" ON)
 option(LIBRESOURCE_ENABLE_VULKAN "Build the Vulkan device bootstrap when the SDK is available" ON)
@@ -13,6 +13,8 @@ add_library(libresource_core
     src/libresource/bsp.cpp
     src/libresource/bsp_ambient.cpp
     src/libresource/bsp_geometry.cpp
+    src/libresource/entities.cpp
+    src/libresource/bsp_entities.cpp
     src/libresource/material.cpp
     src/libresource/vtf.cpp
     src/libresource/bsp_visibility.cpp

@@ -39,6 +39,10 @@ public:
     RealtimeRenderer(const RealtimeRenderer&) = delete;
     RealtimeRenderer& operator=(const RealtimeRenderer&) = delete;
 
+    // This scene owns a copy of the initial state. Changes affect the next draw.
+    [[nodiscard]] runtime::EntityWorld& entities() noexcept;
+    void show_brush_entities(bool show) noexcept;
+
     // Returns false when the drawable extent is zero/minimized or the frame was
     // skipped while recreating the swapchain.
     [[nodiscard]] bool draw(const OrbitCamera& camera, std::uint32_t pixel_width,

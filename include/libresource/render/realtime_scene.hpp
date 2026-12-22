@@ -14,6 +14,7 @@ struct DrawBatch {
     std::uint32_t material_index{};
     std::uint32_t first_index{};
     std::uint32_t index_count{};
+    runtime::EntityId owner{};
 };
 
 struct TransparentDraw {
@@ -21,6 +22,7 @@ struct TransparentDraw {
     std::uint32_t first_index{};
     std::uint32_t index_count{};
     std::array<float, 3> centroid{};
+    runtime::EntityId owner{};
 };
 
 struct PreparedRealtimeScene {

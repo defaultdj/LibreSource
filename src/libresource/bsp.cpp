@@ -191,6 +191,8 @@ std::vector<Entity> parse_entities(std::string_view text) {
             if (key == "{") throw std::runtime_error("unexpected nested entity brace in BSP");
             const auto value = lexer.token();
             if (value == "{" || value == "}") throw std::runtime_error("expected entity property value in BSP");
+            if (key.size() > 2 && (key[0] == 'O' || key[0] == 'o') && (key[1] == 'N' || key[1] == 'n'))
+                entity.outputs.emplace_back(key, value);
             entity.properties[key] = value;
         }
         entities.push_back(std::move(entity));

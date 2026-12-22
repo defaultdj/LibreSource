@@ -1,6 +1,7 @@
 #pragma once
 
 #include "libresource/bsp/map.hpp"
+#include "libresource/runtime/entities.hpp"
 
 #include <array>
 #include <cstdint>
@@ -25,6 +26,7 @@ struct FaceRange {
     std::uint32_t index_count{};
     std::int16_t texinfo{-1};
     std::uint32_t material_index{};
+    runtime::EntityId owner{};
 };
 
 struct MaterialSlot {
@@ -38,6 +40,8 @@ struct GeometryStats {
     std::uint32_t skipped_faces{};
     std::uint32_t displacement_faces{};
     std::uint32_t triangles{};
+    std::uint32_t brush_models{};
+    std::uint32_t brush_faces{};
 };
 
 // World-space triangles used only as depth-tested windows into the sky.
@@ -61,21 +65,25 @@ struct TriangleMesh {
     GeometryStats stats;
     SkyGeometry sky;
     LightmapAtlas lightmap;
+    runtime::EntityWorld entities;
+    std::vector<StaticPropInstance> entity_models;
 };
 
-// Reconstructs drawable world-model BSP faces and per-face texture coordinates
-// from vertices, edges, surfedges, texinfo and texdata. Brush-entity submodels and
-// NODRAW and SKIP faces are excluded. SKY and SKY2D are stored separately.
+enum class MeshScope { world, scene };
+
+// Reconstructs BSP faces and per-face texture coordinates. Exports default to
+// world geometry. Scene previews also bind supported brush entities.
+// NODRAW and SKIP are excluded. World SKY and SKY2D are stored separately.
 // Displacement faces use
 // their displacement-vertex grids and other polygons are fan-triangulated.
 // Pass a nonzero atlas limit to prepare planar LDR lightmaps (up to 4096).
 [[nodiscard]] TriangleMesh build_triangle_mesh(const Map& map,
     std::optional<std::uint32_t> visibility_cluster = std::nullopt, std::stop_token cancellation = {},
-    std::uint32_t atlas_limit = 0);
+    std::uint32_t atlas_limit = 0, MeshScope scope = MeshScope::world);
 // Only rendering paths need to decode and pack the lightmap pixels.
 [[nodiscard]] inline TriangleMesh build_render_mesh(const Map& map,
     std::optional<std::uint32_t> visibility_cluster = std::nullopt, std::stop_token cancellation = {}) {
-    return build_triangle_mesh(map, visibility_cluster, cancellation, 4096);
+    return build_triangle_mesh(map, visibility_cluster, cancellation, 4096, MeshScope::scene);
 }
 
 // Writes BSP world geometry and UVs as OBJ with a simple companion MTL.

@@ -100,6 +100,7 @@ PreparedMapPreview prepare_map_preview(filesystem::GameFileSystem& files, std::s
     model::StaticPropLoadStats model_stats;
     const auto triangles_before_props = mesh.stats.triangles;
     try {
+        static_props.insert(static_props.end(), mesh.entity_models.begin(), mesh.entity_models.end());
         placed_models = model::load_static_prop_models(files, static_props, cancellation, &model_stats);
     } catch (...) {
         if (cancellation.stop_requested()) throw MapPreviewCancelled{};

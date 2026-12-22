@@ -117,6 +117,8 @@ struct RealtimeRenderer::Impl {
     const VulkanContext& context;
     VkDevice device{VK_NULL_HANDLE};
     PreparedRealtimeScene prepared;
+    runtime::EntityWorld entities;
+    bool show_brushes{true};
     RealtimeRendererStats stats;
     std::vector<std::uint8_t> alpha_test;
     std::vector<float> alpha_reference;
@@ -188,6 +190,10 @@ struct RealtimeRenderer::Impl {
         alpha_test = textures.alpha_test;
         alpha_reference = textures.alpha_test_reference;
         translucent = textures.translucent;
+        entities = mesh.entities;
+        std::cout << "[Entities] Total: " << entities.size()
+                  << " brush models: " << mesh.stats.brush_models << " faces: " << mesh.stats.brush_faces
+                  << " pending events: " << entities.pending() << '\n';
         prepared = prepare_realtime_scene(mesh, alpha_test, translucent);
         transparent_order.resize(prepared.transparent_faces.size());
         std::iota(transparent_order.begin(), transparent_order.end(), 0U);
@@ -727,7 +733,7 @@ struct RealtimeRenderer::Impl {
             raster.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
             raster.polygonMode = VK_POLYGON_MODE_FILL;
             raster.cullMode = VK_CULL_MODE_NONE;
-            raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+            raster.frontFace = VK_FRONT_FACE_CLOCKWISE;
             raster.lineWidth = 1.0F;
             VkPipelineMultisampleStateCreateInfo multisample{};
             multisample.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
@@ -1037,7 +1043,11 @@ struct RealtimeRenderer::Impl {
                                sizeof(settings), &settings);
         };
         vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, opaque_pipeline);
+        const auto visible = [&](runtime::EntityId id) {
+            return !id || (show_brushes && entities.visible(id, camera.first_person ? &camera.position : nullptr));
+        };
         for (const auto& batch : prepared.opaque_batches) {
+            if (!visible(batch.owner)) continue;
             push_material(batch.material_index, false);
             vkCmdDrawIndexed(command, batch.index_count, 1, batch.first_index, 0, 0);
         }
@@ -1086,6 +1096,7 @@ struct RealtimeRenderer::Impl {
             VkPipeline active = VK_NULL_HANDLE;
             for (const auto index : transparent_order) {
                 const auto& draw = prepared.transparent_faces[index];
+                if (!visible(draw.owner)) continue;
                 const auto slot = draw.material_index;
                 const auto side = water.empty() ? model::WaterSide::none : water[slot];
                 const auto next = side == model::WaterSide::none ? transparent_pipeline : water_pipeline;
@@ -1234,6 +1245,10 @@ RealtimeRenderer::RealtimeRenderer(const VulkanContext& context, const bsp::Tria
 }
 
 RealtimeRenderer::~RealtimeRenderer() = default;
+
+runtime::EntityWorld& RealtimeRenderer::entities() noexcept { return impl_->entities; }
+
+void RealtimeRenderer::show_brush_entities(bool show) noexcept { impl_->show_brushes = show; }
 
 bool RealtimeRenderer::draw(const OrbitCamera& camera, std::uint32_t pixel_width, std::uint32_t pixel_height) {
     const bool rendered = impl_->draw(camera, pixel_width, pixel_height);

@@ -381,7 +381,7 @@ void Controller::update(const bsp::Map& map, State& state, const Input& input, f
 
     const float yaw = state.yaw_degrees * std::numbers::pi_v<float> / 180.0F;
     const Vec3 forward{std::cos(yaw), std::sin(yaw), 0.0F};
-    const Vec3 right{-std::sin(yaw), std::cos(yaw), 0.0F};
+    const Vec3 right{std::sin(yaw), -std::cos(yaw), 0.0F};
     float wish_x = forward[0] * std::clamp(input.forward, -1.0F, 1.0F) +
                    right[0] * std::clamp(input.right, -1.0F, 1.0F);
     float wish_y = forward[1] * std::clamp(input.forward, -1.0F, 1.0F) +

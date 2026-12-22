@@ -296,12 +296,12 @@ RgbaImage OffscreenRenderer::render(
             const double dy = y - camera.position[1];
             const double dz = z - camera.position[2];
             const double horizontal = cos_yaw * dx + sin_yaw * dy;
-            px = -sin_yaw * dx + cos_yaw * dy;
+            px = sin_yaw * dx - cos_yaw * dy;
             py = -sin_elevation * horizontal + cos_elevation * dz;
             depth = cos_elevation * horizontal + sin_elevation * dz;
         } else {
             const double horizontal_depth = cos_yaw * x + sin_yaw * y;
-            px = sin_yaw * x - cos_yaw * y;
+            px = cos_yaw * y - sin_yaw * x;
             py = sin_elevation * horizontal_depth - cos_elevation * z;
             depth = cos_elevation * horizontal_depth + sin_elevation * z;
         }
@@ -626,6 +626,9 @@ RgbaImage OffscreenRenderer::render(
     const auto material_for_face = [&](const bsp::FaceRange& face) {
         return face.material_index < resources.descriptor_sets.size() ? face.material_index : 0U;
     };
+    const auto visible = [&](const bsp::FaceRange& face) {
+        return mesh.entities.visible(face.owner, camera.first_person ? &camera.position : nullptr);
+    };
     const auto face_is_translucent = [&](const bsp::FaceRange& face) {
         const auto material_index = material_for_face(face);
         return !translucent.empty() && translucent[material_index] != 0 &&
@@ -646,7 +649,7 @@ RgbaImage OffscreenRenderer::render(
     };
     vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, resources.pipeline);
     for (const auto& face : mesh.faces) {
-        if (face.index_count == 0 || face_is_translucent(face)) continue;
+        if (face.index_count == 0 || !visible(face) || face_is_translucent(face)) continue;
         if (static_cast<std::uint64_t>(face.first_index) + face.index_count > mesh.indices.size())
             throw std::runtime_error("face draw range exceeds mesh index buffer");
         draw_face(face, false);
@@ -654,7 +657,7 @@ RgbaImage OffscreenRenderer::render(
     std::vector<std::pair<double, std::size_t>> translucent_faces;
     for (std::size_t face_index = 0; face_index < mesh.faces.size(); ++face_index) {
         const auto& face = mesh.faces[face_index];
-        if (face.index_count == 0 || !face_is_translucent(face)) continue;
+        if (face.index_count == 0 || !visible(face) || !face_is_translucent(face)) continue;
         if (static_cast<std::uint64_t>(face.first_index) + face.index_count > mesh.indices.size())
             throw std::runtime_error("translucent face draw range exceeds mesh index buffer");
         double center_depth = 0.0;

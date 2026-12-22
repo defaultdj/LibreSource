@@ -40,6 +40,13 @@ void test_lightmap(const render::VulkanContext& context) {
     require(lit.pixels[center + 1] >= 54 && lit.pixels[center + 1] <= 58,
             "dark lightmap channel lost its inspection fill");
     require(lit.pixels[center - 35 * 4] < 170, "lightmap UVs did not vary across the quad");
+    runtime::Entity panel;
+    panel.name = "panel";
+    mesh.faces[0].owner = mesh.entities.add(panel);
+    mesh.entities.send("panel", runtime::Input::disable);
+    require(draw(true).pixels[center] < 100, "disabled brush still rendered");
+    mesh.entities.send("panel", runtime::Input::enable);
+    require(draw(true).pixels == lit.pixels, "re-enabled brush lost its lighting");
     const auto albedo = draw(false);
     require(albedo.pixels[center] >= 250 && albedo.pixels[center + 1] >= 250,
             "albedo preview still applied scene lighting");

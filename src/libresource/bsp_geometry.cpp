@@ -1,5 +1,8 @@
 #include "libresource/bsp/geometry.hpp"
 
+#include "bsp_entities.hpp"
+#include "source_rotation.hpp"
+
 #include <algorithm>
 #include <bit>
 #include <cctype>
@@ -115,7 +118,7 @@ void pack_lightmaps(TriangleMesh& mesh, std::vector<LightmapPatch>& patches,
 } // namespace
 
 TriangleMesh build_triangle_mesh(const Map& map, std::optional<std::uint32_t> visibility_cluster,
-                                 std::stop_token cancellation, std::uint32_t atlas_limit) {
+                                 std::stop_token cancellation, std::uint32_t atlas_limit, MeshScope scope) {
     atlas_limit = std::min(atlas_limit, 4096U);
     std::vector<LightmapPatch> patches;
     const auto vertex_data = map.lump_bytes(3);
@@ -148,6 +151,34 @@ TriangleMesh build_triangle_mesh(const Map& map, std::optional<std::uint32_t> vi
         world_first_face = static_cast<std::uint32_t>(first_face);
         world_face_end = world_first_face + static_cast<std::uint32_t>(model_face_count);
     }
+    TriangleMesh mesh;
+    std::vector<runtime::EntityId> owners;
+    if (scope == MeshScope::scene) {
+        owners.resize(face_count);
+        for (const auto& binding : load_entities(map, mesh.entities, mesh.entity_models, cancellation)) {
+            if (binding.model >= model_data.size() / 48) continue;
+            const auto* model = model_data.data() + binding.model * 48;
+            const auto first = i32(model + 40), count = i32(model + 44);
+            if (first < 0 || count <= 0 || static_cast<std::uint64_t>(first) + count > face_count) continue;
+            const auto begin = static_cast<std::uint32_t>(first);
+            const auto end = begin + static_cast<std::uint32_t>(count);
+            // A malformed or duplicate binding must never claim world faces or
+            // amplify the mesh by repeatedly appending the same BSP polygon.
+            if (begin < world_face_end && end > world_first_face) continue;
+            if (std::any_of(owners.begin() + begin, owners.begin() + end, [](auto id) { return id != 0; }))
+                continue;
+            const auto& entity = mesh.entities.get(binding.entity);
+            runtime::Position center{};
+            for (std::size_t axis = 0; axis < 3; ++axis)
+                center[axis] = f32(model + axis * 4) * 0.5F + f32(model + 12 + axis * 4) * 0.5F;
+            center = source::rotate(center, entity.angles);
+            for (std::size_t axis = 0; axis < 3; ++axis) center[axis] += entity.origin[axis];
+            if (!std::all_of(center.begin(), center.end(), [](float v) { return std::isfinite(v); })) continue;
+            mesh.entities.set_center(binding.entity, center);
+            std::fill(owners.begin() + begin, owners.begin() + end, binding.entity);
+            ++mesh.stats.brush_models;
+        }
+    }
     std::vector<std::uint8_t> visible_face(face_count, 1);
     if (visibility_cluster) {
         std::fill(visible_face.begin(), visible_face.end(), 0);
@@ -176,7 +207,6 @@ TriangleMesh build_triangle_mesh(const Map& map, std::optional<std::uint32_t> vi
         source_vertices.push_back(vertex);
     }
 
-    TriangleMesh mesh;
     for (const auto& entity : map.entities()) {
         if (lower(entity.value("classname")) == "worldspawn") {
             mesh.sky.name = entity.value("skyname");
@@ -195,11 +225,12 @@ TriangleMesh build_triangle_mesh(const Map& map, std::optional<std::uint32_t> vi
         if ((face_index & 0xFFU) == 0 && cancellation.stop_requested())
             throw std::runtime_error("BSP geometry build cancelled");
         const auto* face = face_data.data() + static_cast<std::size_t>(face_index) * 56;
-        if (face_index < world_first_face || face_index >= world_face_end) {
+        const auto owner = owners.empty() ? 0U : owners[face_index];
+        // Leaf PVS references world faces. Brush entities have independent visibility.
+        if (!owner && (face_index < world_first_face || face_index >= world_face_end || !visible_face[face_index])) {
             ++mesh.stats.skipped_faces;
             continue;
         }
-        if (visible_face[face_index] == 0) { ++mesh.stats.skipped_faces; continue; }
         const auto first_edge = i32(face + 4);
         const auto edge_total = u16(face + 8);
         const auto texinfo = std::bit_cast<std::int16_t>(u16(face + 10));
@@ -222,6 +253,7 @@ TriangleMesh build_triangle_mesh(const Map& map, std::optional<std::uint32_t> vi
                 continue;
             }
         }
+        if (owner && (sky || dispinfo >= 0)) { ++mesh.stats.skipped_faces; continue; }
         if (edge_total < 3) { ++mesh.stats.skipped_faces; continue; }
         if (first_edge < 0 || static_cast<std::uint64_t>(first_edge) + edge_total > surfedge_count)
             throw std::runtime_error("BSP face references surfedges outside the lump");
@@ -352,6 +384,16 @@ TriangleMesh build_triangle_mesh(const Map& map, std::optional<std::uint32_t> vi
                 if (!std::isfinite(vertex.uv[0]) || !std::isfinite(vertex.uv[1]))
                     throw std::runtime_error("non-finite UV coordinate in BSP texinfo");
             }
+            // Texture and lightmap vectors refer to model space.
+            if (owner) {
+                const auto& entity = mesh.entities.get(owner);
+                vertex.position = source::rotate(position, entity.angles);
+                for (std::size_t axis = 0; axis < 3; ++axis) {
+                    vertex.position[axis] += entity.origin[axis];
+                    if (!std::isfinite(vertex.position[axis]))
+                        throw std::runtime_error("non-finite transformed brush vertex");
+                }
+            }
             return vertex;
         };
 
@@ -462,7 +504,8 @@ TriangleMesh build_triangle_mesh(const Map& map, std::optional<std::uint32_t> vi
             mesh.indices.push_back(polygon_indices[corner + 1]);
         }
         const auto index_count = static_cast<std::uint32_t>(mesh.indices.size()) - first_index;
-        mesh.faces.push_back({first_index, index_count, texinfo, material_index});
+        mesh.faces.push_back({first_index, index_count, texinfo, material_index, owner});
+        if (owner) ++mesh.stats.brush_faces;
         ++mesh.stats.rendered_faces;
         mesh.stats.triangles += index_count / 3;
     }

@@ -332,9 +332,11 @@ void render_map_preview(const libresource::bsp::Map& map,
     ScopedBspPakfileMount pakfile_mount(files);
     pakfile_mount.mount(map_pakfile);
     auto mesh = libresource::bsp::build_render_mesh(map);
+    auto preview_props = static_props;
+    preview_props.insert(preview_props.end(), mesh.entity_models.begin(), mesh.entity_models.end());
     std::vector<libresource::model::PlacedModel> placed_models;
     if (static_props_error.empty())
-        placed_models = libresource::model::load_static_prop_models(files, static_props);
+        placed_models = libresource::model::load_static_prop_models(files, preview_props);
     else
         std::cerr << "warning: static props omitted from preview: " << static_props_error << '\n';
     libresource::model::append_placed_models(mesh, placed_models, &map);
